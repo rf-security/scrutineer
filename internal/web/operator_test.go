@@ -226,3 +226,21 @@ func TestUnauthorizedNamesTokenFile(t *testing.T) {
 		t.Errorf("status %d body %q, want 401 naming %s", w.Code, w.Body.String(), s.OperatorTokenFile)
 	}
 }
+
+func TestRequireOperatorDisabledServesWithoutToken(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	s.DisableOperatorToken = true
+
+	r := httptest.NewRequest("GET", "/repositories", nil)
+	r.Host = testHost
+	if w := serve(s, r); w.Code != http.StatusOK {
+		t.Errorf("status %d, want 200", w.Code)
+	}
+	// The host check still applies when the token gate is off.
+	r = httptest.NewRequest("GET", "/repositories", nil)
+	r.Host = "evil.example:8080"
+	if w := serve(s, r); w.Code != http.StatusForbidden {
+		t.Errorf("foreign host: status %d, want 403", w.Code)
+	}
+}

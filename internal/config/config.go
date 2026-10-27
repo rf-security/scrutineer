@@ -287,6 +287,11 @@ type Config struct {
 	// defence; the POST checks (same-site/cross-site rejection, Origin must
 	// match Host) still apply. Defaults to false. Config-file-only.
 	AllowRemote bool `yaml:"allow_remote"`
+	// RequireOperatorToken gates the browser UI and /api/v1 on the operator
+	// token (see docs/api.md). Unset or true keeps the gate on. Set false only
+	// when a trusted front end (IAP, an OAuth proxy) already authenticates
+	// every request, since it leaves the UI open to anyone who can reach it.
+	RequireOperatorToken *bool `yaml:"require_operator_token"`
 
 	// Sharing holds settings specific to the external maintainer portal
 	// (cmd/sharing). It is optional; unset values fall back to the matching

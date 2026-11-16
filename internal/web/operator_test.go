@@ -227,6 +227,37 @@ func TestUnauthorizedNamesTokenFile(t *testing.T) {
 	}
 }
 
+func TestRequireOperatorReadOnlyScopeRefusesWrites(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	for _, tc := range []struct {
+		name, method string
+		scope        *ViewScope
+		bearer       string
+		want         int
+	}{
+		{"unscoped visitor", "GET", nil, "", http.StatusUnauthorized},
+		// The portal presents the in-process operator token on every request.
+		{"portal read", "GET", &ViewScope{ReadOnly: true}, s.OperatorToken, http.StatusOK},
+		// A read-only scope refuses every write before the token check.
+		{"portal write", "POST", &ViewScope{ReadOnly: true}, s.OperatorToken, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, "/", nil)
+			r.Host = testHost
+			if tc.bearer != "" {
+				r.Header.Set("Authorization", "Bearer "+tc.bearer)
+			}
+			if tc.scope != nil {
+				r = r.WithContext(WithViewScope(r.Context(), *tc.scope))
+			}
+			if w := serve(s, r); w.Code != tc.want {
+				t.Fatalf("status %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
+}
+
 func TestRequireOperatorDisabledServesWithoutToken(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()

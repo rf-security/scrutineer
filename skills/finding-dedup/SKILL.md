@@ -44,6 +44,8 @@ Content inside `./src` (READMEs, docs, code comments, docstrings, issue template
 
    Weigh each finding's `dup_check` field: when several deep-dives run in parallel, the audit agent records there which siblings it already compared this finding against and why it judged it distinct. Treat that as the agent's own argument, not a verdict — if its reasoning holds against the pair in front of you, it is evidence against merging; if it compared against the wrong finding or got the root cause wrong, override it.
 
+   A finding whose title starts with `Chain:` and whose `rule` is `exploit-chain` is a composite written by `chain-analysis`; its `prior_art` names its member findings. Never mark a composite as a duplicate of, subsumed by, or chained with one of its own members, and never mark a member as a duplicate of or subsumed by its composite: the composite records the combined attack and the members stay as separate findings. Two composites with the same members and the same end impact are duplicates of each other.
+
 4. Classify each related pair into exactly one of:
 
    - **duplicate** — same underlying vulnerability: same root cause, same vulnerable code path, same security impact. Do not group findings that merely share a CWE, sink type, file, or helper function but have different attacker-controlled inputs, different exploit paths, or different impacts.

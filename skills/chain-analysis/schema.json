@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "chain-analysis findings report",
+  "description": "Composite findings, each a validated exploit chain built from two or more existing active findings in one repository.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "findings"
+  ],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "markdown": {
+      "type": "string",
+      "minLength": 1
+    },
+    "location": {
+      "type": "string",
+      "pattern": "^[^:]+:[1-9][0-9]*$"
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "severity",
+        "confidence",
+        "cwe",
+        "location",
+        "locations",
+        "reachability",
+        "quality_tier",
+        "trace",
+        "boundary",
+        "validation",
+        "prior_art",
+        "discovered_via",
+        "rating"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^F[0-9]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^Chain: #[0-9]+( -> #[0-9]+)+: \\S",
+          "description": "Chain: then member database ids in exploit order, then the end impact."
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "Critical",
+            "High",
+            "Medium",
+            "Low"
+          ]
+        },
+        "confidence": {
+          "type": "string",
+          "enum": [
+            "high"
+          ]
+        },
+        "cwe": {
+          "type": "string",
+          "pattern": "^CWE-[1-9][0-9]*$"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "locations": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "$ref": "#/$defs/location"
+          },
+          "description": "Every member finding's location, in exploit order."
+        },
+        "affected": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reachability": {
+          "type": "string",
+          "enum": [
+            "reachable"
+          ]
+        },
+        "quality_tier": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "rule": {
+          "type": "string",
+          "enum": [
+            "exploit-chain"
+          ],
+          "description": "Always exploit-chain for composite findings."
+        },
+        "anchor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Optional short name for the hand-off that makes the chain work, written so it survives file moves and line drift, e.g. the upload directory an authenticated write reaches is the plugin directory the loader imports from. No file paths, line numbers or finding ids."
+        },
+        "instance": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Optional, only when one root cause is independently attackable at several sites: names this site, e.g. the endpoint or parameter, so it stays apart from the other sites with the same rule and anchor."
+        },
+        "trace": {
+          "$ref": "#/$defs/markdown"
+        },
+        "boundary": {
+          "$ref": "#/$defs/markdown"
+        },
+        "validation": {
+          "$ref": "#/$defs/markdown"
+        },
+        "prior_art": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/markdown"
+            },
+            {
+              "pattern": "^Chain analysis of findings #[0-9]+(, #[0-9]+)+"
+            }
+          ]
+        },
+        "discovered_via": {
+          "type": "string",
+          "enum": [
+            "source"
+          ]
+        },
+        "reach": {
+          "$ref": "#/$defs/markdown"
+        },
+        "rating": {
+          "$ref": "#/$defs/markdown"
+        }
+      }
+    }
+  }
+}

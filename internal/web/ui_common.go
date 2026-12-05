@@ -14,6 +14,7 @@ import (
 
 	"scrutineer/internal/coverage"
 	"scrutineer/internal/db"
+	"scrutineer/internal/queue"
 )
 
 // Shared plumbing for the /api/v1/ui JSON surface the Svelte UI uses
@@ -465,6 +466,7 @@ func uiScanRow(sc db.Scan, sizes scanBlobSizes) map[string]any {
 	m["log_bytes"] = sizes.LogBytes
 	m["report_bytes"] = sizes.ReportBytes
 	m["prompt_bytes"] = sizes.PromptBytes
+	m["lane"] = queue.ParseLane(sc.Lane).String()
 	return m
 }
 

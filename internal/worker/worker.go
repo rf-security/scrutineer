@@ -1502,7 +1502,7 @@ func (w *Worker) resumeAccountPaused(ctx context.Context) (int, error) {
 		if sc.FindingID != nil {
 			priority = PrioFinding
 		}
-		if err := w.Queue.Enqueue(ctx, sc.Kind, sc.ID, priority); err != nil {
+		if err := w.Queue.EnqueueLane(ctx, queue.ParseLane(sc.Lane), sc.Kind, sc.ID, priority); err != nil {
 			now := w.now().UTC()
 			restored := sc
 			restored.Error, restored.FinishedAt = appendAutoResumeFailure(sc.Error, err), &now

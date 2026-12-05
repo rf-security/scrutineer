@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/queue"
 )
 
 // groupSpend tracks the live spend of scans that share a scan group. The
@@ -303,7 +304,7 @@ func (w *Worker) deferUnreadGroupBudget(ctx context.Context, scan *db.Scan, atte
 	if scan.FindingID != nil {
 		prio = PrioFinding
 	}
-	if err := w.Queue.EnqueueRetry(ctx, scan.Kind, scan.ID, prio, attempt, groupBudgetRetryDelay); err != nil {
+	if err := w.Queue.EnqueueRetryLane(ctx, queue.ParseLane(scan.Lane), scan.Kind, scan.ID, prio, attempt, groupBudgetRetryDelay); err != nil {
 		return errors.Join(cause, fmt.Errorf("requeue scan %d: %w", scan.ID, err))
 	}
 	return nil

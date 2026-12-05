@@ -74,17 +74,67 @@ type Queue struct {
 	maxConcurrency atomic.Int64
 
 	mu        sync.Mutex
-	runner    *jobs.Runner
 	handlers  map[string]jobs.Func
 	parentCtx context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+
+	// The reserved lane is a second goqite queue with its own runner, so a
+	// scan an operator launches from UI v2 never waits for a general slot.
+	// Its limit is added to concurrency. Zero, or any maxConcurrency cap,
+	// turns it off: reserved enqueues then go to the general lane, and
+	// messages already waiting on the reserved lane are moved there.
+	sqldb               *sql.DB
+	dialect             Dialect
+	reservedQ           *goqite.Queue
+	reservedConcurrency atomic.Int64
+	reservedCancel      context.CancelFunc
+	reservedWG          sync.WaitGroup
 }
 
 const (
 	visibilityTimeout        = 30 * time.Second
 	DefaultWorkerConcurrency = 4
+	// DefaultReservedConcurrency is the reserved-lane size used when the
+	// config file does not set reserved_concurrency.
+	DefaultReservedConcurrency = 2
+
+	generalQueueName  = "scans"
+	reservedQueueName = "scans_reserved"
 )
+
+// Lane picks which runner a job waits for. LaneGeneral is the shared pool
+// sized by concurrency; LaneReserved is the manual-scan pool sized by
+// reserved_concurrency.
+type Lane int
+
+const (
+	LaneGeneral Lane = iota
+	LaneReserved
+)
+
+// Lane names as stored in scans.lane.
+const (
+	LaneGeneralName  = "general"
+	LaneReservedName = "reserved"
+)
+
+func (l Lane) String() string {
+	if l == LaneReserved {
+		return LaneReservedName
+	}
+	return LaneGeneralName
+}
+
+// ParseLane maps a stored scans.lane value back to a Lane. Anything other
+// than "reserved", including the empty value of rows written before the
+// column existed, is the general lane.
+func ParseLane(s string) Lane {
+	if s == LaneReservedName {
+		return LaneReserved
+	}
+	return LaneGeneral
+}
 
 // New builds a queue wired to goqite on the given dialect. concurrency
 // controls how many jobs the runner processes in parallel; pass 0 to use
@@ -114,13 +164,18 @@ func newQueue(sqldb *sql.DB, log *slog.Logger, concurrency int, dialect Dialect)
 	if concurrency <= 0 {
 		concurrency = DefaultWorkerConcurrency
 	}
-	q := goqite.New(goqite.NewOpts{
-		DB:        sqldb,
-		Name:      "scans",
-		Timeout:   visibilityTimeout,
-		SQLFlavor: dialect.goqiteFlavor(),
-	})
-	queue := &Queue{q: q, log: log, handlers: map[string]jobs.Func{}}
+	newGoqite := func(name string) *goqite.Queue {
+		return goqite.New(goqite.NewOpts{
+			DB:        sqldb,
+			Name:      name,
+			Timeout:   visibilityTimeout,
+			SQLFlavor: dialect.goqiteFlavor(),
+		})
+	}
+	queue := &Queue{
+		q: newGoqite(generalQueueName), log: log, handlers: map[string]jobs.Func{},
+		sqldb: sqldb, dialect: dialect, reservedQ: newGoqite(reservedQueueName),
+	}
 	queue.concurrency.Store(int64(concurrency))
 	return queue
 }
@@ -176,6 +231,49 @@ func (q *Queue) EffectiveConcurrency(requested int) int {
 func (q *Queue) SetMaxConcurrency(maximum int) {
 	q.maxConcurrency.Store(int64(max(0, maximum)))
 	q.Reconfigure(q.Concurrency())
+	q.reconfigureReserved()
+}
+
+// ConfiguredReservedConcurrency reports the reserved-lane size as set,
+// before the maxConcurrency cap.
+func (q *Queue) ConfiguredReservedConcurrency() int {
+	return int(q.reservedConcurrency.Load())
+}
+
+// ReservedConcurrency reports the reserved-lane limit in effect: zero when
+// the lane is disabled or a maxConcurrency cap serializes every scan.
+func (q *Queue) ReservedConcurrency() int {
+	if q.maxConcurrency.Load() > 0 {
+		return 0
+	}
+	return int(q.reservedConcurrency.Load())
+}
+
+// SetReservedConcurrency sizes the reserved lane. Before Start it only
+// records the value; after Start it swaps the reserved runner, which aborts
+// in-flight reserved jobs the same way Reconfigure does for the general one.
+// The general runner is never touched.
+func (q *Queue) SetReservedConcurrency(n int) {
+	q.reservedConcurrency.Store(int64(max(0, n)))
+	q.reconfigureReserved()
+}
+
+func (q *Queue) reconfigureReserved() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	// Same not-started / shutting-down guard as Reconfigure.
+	if q.parentCtx == nil || q.parentCtx.Err() != nil {
+		return
+	}
+	if q.reservedCancel != nil {
+		q.reservedCancel()
+		q.reservedCancel = nil
+	}
+	q.reservedWG.Wait()
+	if q.parentCtx.Err() != nil {
+		return
+	}
+	q.startReservedLocked()
 }
 
 func (q *Queue) Register(name string, fn jobs.Func) {
@@ -191,12 +289,14 @@ func (q *Queue) Start(ctx context.Context) {
 	q.mu.Lock()
 	q.parentCtx = ctx
 	q.startRunnerLocked()
+	q.startReservedLocked()
 	q.mu.Unlock()
 
 	<-ctx.Done()
 	// Reconfigure must finish adding its replacement before shutdown waits.
 	q.mu.Lock()
 	q.wg.Wait()
+	q.reservedWG.Wait()
 	q.mu.Unlock()
 }
 
@@ -204,10 +304,29 @@ func (q *Queue) Start(ctx context.Context) {
 // registers the known handlers, and starts it on a child of parentCtx. The
 // caller must hold q.mu.
 func (q *Queue) startRunnerLocked() {
+	q.cancel = q.runLocked(q.q, int(q.concurrency.Load()), &q.wg)
+}
+
+// startReservedLocked starts the reserved runner, or, when the lane is
+// disabled, moves anything still waiting on it to the general lane so a
+// restart with reserved_concurrency: 0 strands nothing. The caller must hold
+// q.mu.
+func (q *Queue) startReservedLocked() {
+	n := q.ReservedConcurrency()
+	if n <= 0 {
+		q.foldReservedLocked()
+		return
+	}
+	q.reservedCancel = q.runLocked(q.reservedQ, n, &q.reservedWG)
+}
+
+// runLocked builds a goqite runner over gq, registers the known handlers and
+// starts it on a child of parentCtx tracked by wg. The caller must hold q.mu.
+func (q *Queue) runLocked(gq *goqite.Queue, limit int, wg *sync.WaitGroup) context.CancelFunc {
 	r := jobs.NewRunner(jobs.NewRunnerOpts{
-		Queue:        q.q,
+		Queue:        gq,
 		Log:          slogAdapter{q.log},
-		Limit:        int(q.concurrency.Load()),
+		Limit:        limit,
 		PollInterval: time.Second,
 		Extend:       visibilityTimeout,
 	})
@@ -215,9 +334,18 @@ func (q *Queue) startRunnerLocked() {
 		r.Register(name, fn)
 	}
 	ctx, cancel := context.WithCancel(q.parentCtx)
-	q.runner = r
-	q.cancel = cancel
-	q.wg.Go(func() { r.Start(ctx) })
+	wg.Go(func() { r.Start(ctx) })
+	return cancel
+}
+
+func (q *Queue) foldReservedLocked() {
+	stmt := "UPDATE goqite SET queue = ? WHERE queue = ?"
+	if q.dialect == Postgres {
+		stmt = "UPDATE goqite SET queue = $1 WHERE queue = $2"
+	}
+	if _, err := q.sqldb.ExecContext(q.parentCtx, stmt, generalQueueName, reservedQueueName); err != nil {
+		q.log.Warn("move reserved-lane jobs to general lane", "err", err)
+	}
 }
 
 // Reconfigure swaps the runner for one with a new parallelism limit without
@@ -249,26 +377,46 @@ func (q *Queue) Reconfigure(concurrency int) {
 	q.startRunnerLocked()
 }
 
-// Enqueue puts a job on the queue. Higher priority is received first; use 0
-// for long-running scans and >0 for quick housekeeping that should jump them.
+// Enqueue puts a job on the general lane. Higher priority is received first;
+// use 0 for long-running scans and >0 for quick housekeeping that should jump
+// them.
 func (q *Queue) Enqueue(ctx context.Context, jobName string, scanID uint, priority int) error {
+	return q.EnqueueLane(ctx, LaneGeneral, jobName, scanID, priority)
+}
+
+// EnqueueLane is Enqueue on a chosen lane. LaneReserved falls back to the
+// general lane while the reserved lane is disabled.
+func (q *Queue) EnqueueLane(ctx context.Context, lane Lane, jobName string, scanID uint, priority int) error {
 	body, err := json.Marshal(Payload{ScanID: scanID})
 	if err != nil {
 		return err
 	}
-	_, err = jobs.Create(ctx, q.q, jobName, goqite.Message{Body: body, Priority: priority})
+	_, err = jobs.Create(ctx, q.goqiteFor(lane), jobName, goqite.Message{Body: body, Priority: priority})
 	return err
+}
+
+func (q *Queue) goqiteFor(lane Lane) *goqite.Queue {
+	if lane == LaneReserved && q.ReservedConcurrency() > 0 {
+		return q.reservedQ
+	}
+	return q.q
 }
 
 // EnqueueRetry re-puts a job on the queue with an attempt count and a delay
 // before it becomes visible. Used by the prereq gate to back off a scan
 // whose upstream skills have not yet completed.
 func (q *Queue) EnqueueRetry(ctx context.Context, jobName string, scanID uint, priority, attempt int, delay time.Duration) error {
+	return q.EnqueueRetryLane(ctx, LaneGeneral, jobName, scanID, priority, attempt, delay)
+}
+
+// EnqueueRetryLane is EnqueueRetry on a chosen lane, so a backed-off scan
+// keeps the lane it was launched on.
+func (q *Queue) EnqueueRetryLane(ctx context.Context, lane Lane, jobName string, scanID uint, priority, attempt int, delay time.Duration) error {
 	body, err := json.Marshal(Payload{ScanID: scanID, Attempt: attempt})
 	if err != nil {
 		return err
 	}
-	_, err = jobs.Create(ctx, q.q, jobName, goqite.Message{Body: body, Priority: priority, Delay: delay})
+	_, err = jobs.Create(ctx, q.goqiteFor(lane), jobName, goqite.Message{Body: body, Priority: priority, Delay: delay})
 	return err
 }
 

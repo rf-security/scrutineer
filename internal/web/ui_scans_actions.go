@@ -95,7 +95,7 @@ func (s *Server) uiScanAction(w http.ResponseWriter, r *http.Request) {
 		uiBadParam(w, "unknown action "+action)
 		return
 	}
-	out := s.runUIScanAction(r.Context(), action, id)
+	out := s.runUIScanAction(withReservedLane(r.Context()), action, id)
 	if !out.ok() {
 		writeUIError(w, out.status, out.code, out.msg, nil)
 		return

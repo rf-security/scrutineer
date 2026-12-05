@@ -469,6 +469,12 @@ type Scan struct {
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
+
+	// Lane is the queue lane the scan runs on: "reserved" for scans an
+	// operator launched from UI v2 (see queue.LaneReserved), "general"
+	// otherwise. Every re-enqueue (retry backoff, resume, auto-resume)
+	// reads it so the scan keeps its lane. Empty on older rows = general.
+	Lane string `gorm:"not null;default:general"`
 }
 
 // Resumable reports whether a retry can reuse this scan's harness session and

@@ -49,7 +49,7 @@ func (s *Server) uiRepoScanAction(w http.ResponseWriter, r *http.Request) {
 	switch mode {
 	case "", db.ScanRescanModeFull:
 	case db.ScanRescanModeDiff:
-		ids, err := s.enqueueDiffRescanGroupIDs(r.Context(), repo.ID, body.Model, subPath)
+		ids, err := s.enqueueDiffRescanGroupIDs(withReservedLane(r.Context()), repo.ID, body.Model, subPath)
 		if err != nil {
 			mapEnqueueErr(w, err)
 			return
@@ -65,7 +65,7 @@ func (s *Server) uiRepoScanAction(w http.ResponseWriter, r *http.Request) {
 		mapEnqueueErr(w, errDeepDiveMissing)
 		return
 	}
-	scanID, err := s.enqueueSkillWith(r.Context(), repo.ID, skill.ID, ScanOpts{
+	scanID, err := s.enqueueSkillWith(withReservedLane(r.Context()), repo.ID, skill.ID, ScanOpts{
 		Model:      body.Model,
 		SubPath:    subPath,
 		RescanMode: mode,
@@ -189,7 +189,7 @@ func (s *Server) uiRepoVerifyAllAction(w http.ResponseWriter, r *http.Request) {
 			res.Skipped++
 			continue
 		}
-		id, err := s.enqueueSkillScoped(r.Context(), repo.ID, skill.ID, new(f.ID), body.Model)
+		id, err := s.enqueueSkillScoped(withReservedLane(r.Context()), repo.ID, skill.ID, new(f.ID), body.Model)
 		if err != nil {
 			res.Errored++
 			continue
@@ -229,7 +229,7 @@ func (s *Server) uiRepoThreatModelRunAction(w http.ResponseWriter, r *http.Reque
 		mapEnqueueErr(w, errDeepDiveMissing)
 		return
 	}
-	scanID, err := s.enqueueSkillWith(r.Context(), repo.ID, skill.ID, ScanOpts{})
+	scanID, err := s.enqueueSkillWith(withReservedLane(r.Context()), repo.ID, skill.ID, ScanOpts{})
 	if err != nil {
 		mapEnqueueErr(w, err)
 		return
@@ -264,7 +264,7 @@ func (s *Server) uiRepoRunSkillAction(w http.ResponseWriter, r *http.Request) {
 		writeUIFields(w, uiFieldErrors{"max_cost_usd": err.Error()})
 		return
 	}
-	scanID, err := s.enqueueSkillWith(r.Context(), repo.ID, skill.ID, ScanOpts{
+	scanID, err := s.enqueueSkillWith(withReservedLane(r.Context()), repo.ID, skill.ID, ScanOpts{
 		Model:        body.Model,
 		EgressPolicy: strings.TrimSpace(body.EgressPolicy),
 		MaxCostUSD:   body.MaxCostUSD,
@@ -302,7 +302,7 @@ func (s *Server) uiRepoValidateFixAction(w http.ResponseWriter, r *http.Request)
 	if !uiDecodeBody(w, r, &body) {
 		return
 	}
-	res, err := s.enqueueValidateFix(r.Context(), repo.ID, strings.TrimSpace(body.Ref), uniqueIDs(body.FindingIDs), body.Model)
+	res, err := s.enqueueValidateFix(withReservedLane(r.Context()), repo.ID, strings.TrimSpace(body.Ref), uniqueIDs(body.FindingIDs), body.Model)
 	var input validateFixInputError
 	switch {
 	case errors.As(err, &input):

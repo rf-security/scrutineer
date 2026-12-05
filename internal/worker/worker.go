@@ -1384,7 +1384,7 @@ func (w *Worker) resumeAccountPaused(ctx context.Context) (int, error) {
 		return 0, errors.New("queue not configured")
 	}
 	var scans []db.Scan
-	if err := w.DB.Select("id", "kind", "finding_id", errorColumn, "paused_until").
+	if err := w.DB.Select("id", "kind", "finding_id", errorColumn, "paused_until", "lane").
 		Where("status = ? AND (error LIKE ? OR error LIKE ?) AND paused_until IS NOT NULL AND paused_until <= ?",
 			db.ScanPaused, AccountPausePrefix+"%", OveragePauseReason+"%", w.now().UTC()).
 		Order("id").
@@ -1411,7 +1411,7 @@ func (w *Worker) resumeAccountPaused(ctx context.Context) (int, error) {
 		if sc.FindingID != nil {
 			priority = PrioFinding
 		}
-		if err := w.Queue.Enqueue(ctx, sc.Kind, sc.ID, priority); err != nil {
+		if err := w.Queue.EnqueueLane(ctx, queue.ParseLane(sc.Lane), sc.Kind, sc.ID, priority); err != nil {
 			now := w.now().UTC()
 			restoreErr := w.DB.Model(&db.Scan{}).Where("id = ?", sc.ID).Updates(map[string]any{
 				"status":          db.ScanPaused,

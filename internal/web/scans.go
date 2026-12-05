@@ -13,6 +13,7 @@ import (
 
 	"scrutineer/internal/coverage"
 	"scrutineer/internal/db"
+	"scrutineer/internal/queue"
 	"scrutineer/internal/worker"
 
 	"gorm.io/gorm"
@@ -683,7 +684,7 @@ func (s *Server) bulkResumePaused(base *gorm.DB) ([]db.Scan, error) {
 		// Opted-out repositories are excluded from both the read and the claim:
 		// recording an opt-out cancels the paused scans it finds, but a scan the
 		// worker pauses while that sweep runs would otherwise stay resumable.
-		if err := tx.Select("id", "repository_id", "kind", "finding_id", "error", "paused_until").
+		if err := tx.Select("id", "repository_id", "kind", "finding_id", "error", "paused_until", "lane").
 			Where("status = ?", db.ScanPaused).
 			Where("repository_id NOT IN (?)", s.optedOutRepoIDs()).
 			Find(&paused).Error; err != nil {
@@ -737,7 +738,18 @@ func (s *Server) enqueueResumedScan(ctx context.Context, scan db.Scan) error {
 	if scan.FindingID != nil {
 		priority = worker.PrioFinding
 	}
-	if err := s.Queue.Enqueue(ctx, scan.Kind, scan.ID, priority); err != nil {
+	// A UI v2 resume moves the scan onto the reserved lane; any other
+	// resume keeps the lane the scan was launched on.
+	lane, marked := scanLaneFromContext(ctx)
+	if marked && scan.Lane != lane.String() {
+		if err := s.DB.Model(&db.Scan{}).Where("id = ?", scan.ID).Update("lane", lane.String()).Error; err != nil {
+			return errors.Join(err, s.restorePausedAfterResumeEnqueueFailure(scan, err))
+		}
+		scan.Lane = lane.String()
+	} else if !marked {
+		lane = queue.ParseLane(scan.Lane)
+	}
+	if err := s.Queue.EnqueueLane(ctx, lane, scan.Kind, scan.ID, priority); err != nil {
 		return errors.Join(err, s.restorePausedAfterResumeEnqueueFailure(scan, err))
 	}
 	s.publishScanRow(&scan)

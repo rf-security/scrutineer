@@ -122,6 +122,12 @@ type Config struct {
 	// Concurrency controls how many scans the worker runs in parallel.
 	// 0 or negative leaves the built-in default (see queue.DefaultWorkerConcurrency).
 	Concurrency int `yaml:"concurrency"`
+	// ReservedConcurrency is the number of extra scan slots kept for scans
+	// an operator launches by hand from UI v2 (verify, triage, disclosure,
+	// rescans, retries). They run on their own queue lane, on top of
+	// Concurrency, so they never wait behind background work. Unset uses
+	// queue.DefaultReservedConcurrency; 0 disables the lane. Config-only.
+	ReservedConcurrency *int `yaml:"reserved_concurrency"`
 	// Clone selects the clone-depth strategy: "shallow" (default, --depth 1)
 	// or "full" (no depth limit). Empty means use the built-in default.
 	Clone string `yaml:"clone"`

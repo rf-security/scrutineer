@@ -150,6 +150,10 @@ type flags struct {
 	// set records which flags were passed on the command line so merge
 	// knows not to let the config file override them.
 	set map[string]bool
+
+	// reservedConcurrency is config-only (reserved_concurrency): the UI v2
+	// manual-scan lane size, applied on top of concurrency.
+	reservedConcurrency int
 }
 
 // validateFederation refuses a federation salt without a contact:
@@ -368,6 +372,10 @@ func (f *flags) merge(cfg *config.Config) {
 	}
 	if cfg.Concurrency > 0 && !f.set["concurrency"] {
 		f.concurrency = cfg.Concurrency
+	}
+	f.reservedConcurrency = queue.DefaultReservedConcurrency
+	if cfg.ReservedConcurrency != nil {
+		f.reservedConcurrency = max(0, *cfg.ReservedConcurrency)
 	}
 	if cfg.Clone != "" && !f.set["clone"] {
 		f.cloneMode = cfg.Clone
@@ -931,6 +939,7 @@ func openRunQueue(f *flags, cfg *config.Config, log *slog.Logger) (*gorm.DB, *qu
 	if err != nil {
 		return nil, nil, fmt.Errorf("queue: %w", err)
 	}
+	q.SetReservedConcurrency(f.reservedConcurrency)
 	if f.codexAuthFile != "" {
 		q.SetMaxConcurrency(codexAccountAuthConcurrency)
 	}
@@ -1362,6 +1371,10 @@ func applyModelProxy(f *flags, log *slog.Logger, apiHost string, runner *worker.
 // limit SetMaxConcurrency retains across later settings-driven runner swaps.
 // The runner semaphore remains the credential-level backstop for chat turns.
 func enforceCodexAccountAuthConcurrency(f *flags, log *slog.Logger) {
+	if f.codexAuthFile != "" && f.reservedConcurrency > 0 {
+		// SetMaxConcurrency turns the reserved lane off so one slot means one.
+		log.Warn("codex account auth requires serialized scans; disabling the reserved manual-scan lane", "configured", f.reservedConcurrency)
+	}
 	if f.codexAuthFile == "" || f.concurrency == codexAccountAuthConcurrency {
 		return
 	}

@@ -428,6 +428,8 @@ plugin's and 1Password's responsibility. See
 [docs/encrypted-sharing.md](docs/encrypted-sharing.md#age-identity-plugins) for
 interactive and headless-use details.
 
+`reserved_concurrency` (config-only, default `2`) adds scan slots on top of `concurrency` for scans an operator launches by hand from UI v2: finding actions such as verify, triage and disclose, a repository's scan, diff rescan, run-skill, threat-model run and verify-all, validate-fix, exposure, a single scan retry or resume, and investigations. These run on a separate queue lane so they never wait behind background work. Bulk actions, the legacy UI, scheduled scans and follow-up scans stay on the shared pool. `0` disables the lane, and `codex.auth_file` forces it off. The Settings page shows the value read-only.
+
 The config file can also replace the model pick list and pin the fallback default model used by the high tier:
 
     default_model: claude-sonnet-5

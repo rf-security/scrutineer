@@ -1175,7 +1175,7 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 		log.Warn("--hardened-runtime-only has no effect with --no-container (no container to harden)")
 	}
 	if capped := worker.CappedEffort(h, f.effort); capped != f.effort {
-		log.Warn("backend caps the effort level", "backend", f.backend, "requested", f.effort, "using", capped)
+		log.Info("backend maps the effort level", "backend", f.backend, "requested", f.effort, "using", capped)
 	}
 	local := worker.LocalClaude{Effort: f.effort, FullClone: f.fullClone(), MaxTurns: f.maxTurns}
 	if f.noContainer {

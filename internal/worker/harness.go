@@ -50,12 +50,22 @@ func DefaultModelsFor(h Harness) []ModelDefault {
 // copilotTopEffort is the strongest level `copilot --effort` accepts.
 const copilotTopEffort = "xhigh"
 
-// CappedEffort lowers an effort level the backend's CLI would reject. harness
-// forwards Job.Effort straight to `copilot --effort`, whose choices stop at
-// xhigh, so scrutineer's "max" fails the scan on flag parsing.
+// codexTopEffort is the strongest codex model_reasoning_effort level.
+const codexTopEffort = "ultra"
+
+// CappedEffort maps scrutineer's top effort level ("max") onto the backend's
+// own top level. harness forwards Job.Effort verbatim: `copilot --effort`
+// stops at xhigh, so "max" would fail the scan on flag parsing, and codex's
+// strongest model_reasoning_effort is "ultra".
 func CappedEffort(h Harness, effort string) string {
-	if effort == "max" && HarnessName(h) == "copilot" {
+	if effort != "max" {
+		return effort
+	}
+	switch HarnessName(h) {
+	case "copilot":
 		return copilotTopEffort
+	case "codex":
+		return codexTopEffort
 	}
 	return effort
 }

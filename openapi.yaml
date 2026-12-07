@@ -7896,6 +7896,7 @@ components:
       - log_bytes
       - report_bytes
       - prompt_bytes
+      - lane
       properties:
         id:
           type: integer
@@ -8024,6 +8025,11 @@ components:
         prompt_bytes:
           type: integer
           format: int64
+        lane:
+          type: string
+          enum: [general, reserved]
+          description: Queue lane. `reserved` scans were launched by hand from UI v2 and run on the
+            reserved_concurrency slots on top of `concurrency`.
     ScanStats:
       type: object
       required:
@@ -12376,7 +12382,7 @@ components:
             enum: [default_model, default_effort]
         concurrency:
           type: object
-          required: [saved, input, effective, live, capped_note]
+          required: [saved, input, effective, live, capped_note, reserved]
           properties:
             saved:
               type: integer
@@ -12392,6 +12398,18 @@ components:
               description: What the runner runs now.
             capped_note:
               type: string
+            reserved:
+              type: object
+              description: The reserved_concurrency lane for scans launched by hand from UI v2. Config-only,
+                read-only here; its slots add to `concurrency`.
+              required: [configured, live]
+              properties:
+                configured:
+                  type: integer
+                  description: reserved_concurrency as configured.
+                live:
+                  type: integer
+                  description: Slots in effect; 0 when disabled or a backend credential caps concurrency.
         default_max_turns:
           type: integer
           description: 0 when unset (builtin_max_turns applies).

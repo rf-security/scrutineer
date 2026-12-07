@@ -211,7 +211,7 @@ func (s *Server) uiFindingAction(w http.ResponseWriter, r *http.Request) {
 		writeUIFields(w, uiFieldErrors{uiActKeyFeedback: err.Error()})
 		return
 	}
-	res, err := s.enqueueFindingSkillAction(r.Context(), f, findingSkillLaunch{
+	res, err := s.enqueueFindingSkillAction(withReservedLane(r.Context()), f, findingSkillLaunch{
 		Skill: action.skill, Model: body.Model, Feedback: feedback, SkipOpen: action.skipOpen,
 	})
 	if err != nil {
@@ -262,7 +262,7 @@ func (s *Server) uiFindingExposure(w http.ResponseWriter, r *http.Request) {
 	if !decodeUIActionBody(w, r, &body, uiActionBodyMax, true) {
 		return
 	}
-	res, err := s.enqueueExposure(r.Context(), f, body.Model)
+	res, err := s.enqueueExposure(withReservedLane(r.Context()), f, body.Model)
 	switch {
 	case errors.Is(err, errFindingScanMissing):
 		uiInternal(w, err)
@@ -310,7 +310,7 @@ func (s *Server) uiFindingValidateFix(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	res, err := s.enqueueValidateFix(r.Context(), f.RepositoryID, strings.TrimSpace(body.Ref), ids, body.Model)
+	res, err := s.enqueueValidateFix(withReservedLane(r.Context()), f.RepositoryID, strings.TrimSpace(body.Ref), ids, body.Model)
 	var input validateFixInputError
 	switch {
 	case errors.As(err, &input):

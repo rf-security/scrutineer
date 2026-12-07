@@ -98,6 +98,11 @@ func (s *Server) uiSettingsConcurrency() map[string]any {
 		"effective":   effective,
 		"live":        s.Queue.Concurrency(),
 		"capped_note": cappedConcurrencyNote(input, effective),
+		// reserved_concurrency is config-only, so the SPA shows it read-only.
+		"reserved": map[string]int{
+			"configured": s.Queue.ConfiguredReservedConcurrency(),
+			"live":       s.Queue.ReservedConcurrency(),
+		},
 	}
 }
 

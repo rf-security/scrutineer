@@ -3679,6 +3679,8 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 		SkillsRepoSHA:        s.SkillsRepoSHA,
 		APIToken:             NewAPIToken(),
 	}
+	lane, _ := scanLaneFromContext(ctx)
+	scan.Lane = lane.String()
 	if err := s.validateExploratoryEnqueue(&scan, &sk); err != nil {
 		return 0, err
 	}
@@ -3711,7 +3713,7 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 	if opts.FindingID != nil {
 		prio = worker.PrioFinding
 	}
-	if err := s.Queue.Enqueue(ctx, kind, scan.ID, prio); err != nil {
+	if err := s.Queue.EnqueueLane(ctx, lane, kind, scan.ID, prio); err != nil {
 		return 0, s.scanEnqueueFailure(scan, err, opts.AuditRetry)
 	}
 	s.DB.Model(&db.Repository{}).Where("id = ?", repoID).Update("updated_at", time.Now())

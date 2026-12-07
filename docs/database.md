@@ -210,6 +210,7 @@ One row per skill execution or external import. `skill_name` / `skill_version` p
 | findings_count | integer | Denormalised count of findings parsed from the report. |
 | created_at | datetime | |
 | updated_at | datetime | |
+| lane | text | Queue lane: `reserved` for scans launched by hand from UI v2 (runs on the `reserved_concurrency` slots), `general` otherwise. Retry backoff, resume and auto-resume re-enqueue on this lane; a single UI v2 resume moves the scan to `reserved`. |
 
 ## scan_preflight_receipts
 

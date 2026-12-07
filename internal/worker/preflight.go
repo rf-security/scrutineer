@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/queue"
 	"scrutineer/internal/skills"
 )
 
@@ -100,7 +101,7 @@ func (w *Worker) deferSkillPrereqs(ctx context.Context, scan *db.Scan, skill *db
 		"pending", pending,
 		"attempt", attempt+1,
 		"delay", delay)
-	if err := w.Queue.EnqueueRetry(ctx, JobSkill, scan.ID, prio, attempt+1, delay); err != nil {
+	if err := w.Queue.EnqueueRetryLane(ctx, queue.ParseLane(scan.Lane), JobSkill, scan.ID, prio, attempt+1, delay); err != nil {
 		return false, fmt.Errorf("requeue scan %d on prereq wait: %w", scan.ID, err)
 	}
 	return true, nil

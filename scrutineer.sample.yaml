@@ -290,6 +290,17 @@
 # lower if you want model calls serialised.
 # concurrency: 4
 
+# Extra scan slots kept for scans you launch by hand from UI v2: finding
+# actions (verify, triage, disclose, ...), exposure, validate-fix, a repo's
+# scan / diff rescan / run-skill / threat-model / verify-all, a single scan
+# retry or resume, and investigations. They run on their own queue lane on
+# top of `concurrency`, so they never wait behind background work. Bulk
+# actions (repo add and imports, scan-all, bulk retry/resume), the legacy
+# UI, scheduled scans and follow-up scans stay on the shared pool.
+# Default is 2; 0 disables the lane. Config-only. Forced off with
+# codex.auth_file, which serializes every scan.
+# reserved_concurrency: 2
+
 # Most queued or running scans one repository may have before a running
 # skill's enqueue through the scan API is refused. Default is 20.
 # max_agent_api_open_scans_per_repository: 20

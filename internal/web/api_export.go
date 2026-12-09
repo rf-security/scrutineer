@@ -210,8 +210,27 @@ func (s *Server) apiExportFinding(w http.ResponseWriter, r *http.Request) {
 }
 
 // repositoryExportQuery selects the repositoryExportRow projection shared by
-// the repositories export and the single-repository read.
+// the repositories export and the single-repository read. last_scan is the
+// repository's newest scan in any status.
 func (s *Server) repositoryExportQuery() *gorm.DB {
+	return s.repositoryRowQuery(`(
+			SELECT id FROM scans
+			WHERE repository_id = repositories.id
+			ORDER BY id DESC
+			LIMIT 1
+		)`)
+}
+
+// uiRepositoryQuery is repositoryExportQuery for the /api/v1/ui repository
+// lists (operator SPA and sharing portal): last_scan is the newest completed
+// scan, so a queued, running or failed rescan never replaces it.
+func (s *Server) uiRepositoryQuery() *gorm.DB {
+	return s.repositoryRowQuery(lastCompletedScanIDSQL)
+}
+
+// repositoryRowQuery selects the repositoryExportRow projection, joining
+// last_scans on the scan id lastScanIDSQL picks for each repository.
+func (s *Server) repositoryRowQuery(lastScanIDSQL string) *gorm.DB {
 	return s.DB.Table("repositories").
 		Select(`repositories.id,
 			repositories.url,
@@ -230,12 +249,7 @@ func (s *Server) repositoryExportQuery() *gorm.DB {
 			last_scans.created_at AS last_scan_created_at,
 			last_scans.finished_at AS last_scan_finished_at,
 			(` + deepDiveFindingsCountSQL + `) AS findings_count`).
-		Joins(`LEFT JOIN scans AS last_scans ON last_scans.id = (
-			SELECT id FROM scans
-			WHERE repository_id = repositories.id
-			ORDER BY id DESC
-			LIMIT 1
-		)`)
+		Joins(`LEFT JOIN scans AS last_scans ON last_scans.id = ` + lastScanIDSQL)
 }
 
 func (s *Server) apiExportRepoFindings(w http.ResponseWriter, r *http.Request) {

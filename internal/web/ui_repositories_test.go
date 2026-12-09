@@ -168,3 +168,42 @@ func TestAPIDeleteRepository_inFlightBody(t *testing.T) {
 	}
 	requireRepoEvent(t, c, idle.ID, uiChangeDeleted)
 }
+
+// TestUIRepoList_lastScanIsLatestCompleted: last_scan and the "scanned" sort
+// follow the newest done scan, so a later queued or failed scan does not
+// replace it, and a repo with no done scan reports last_scan null.
+func TestUIRepoList_lastScanIsLatestCompleted(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	older := seedUIRepo(t, s.DB, "older-done")
+	olderDone := seedUIScan(t, s.DB, older, db.ScanDone, deepDiveSkillName)
+	newer := seedUIRepo(t, s.DB, "newer-done")
+	newerDone := seedUIScan(t, s.DB, newer, db.ScanDone, deepDiveSkillName)
+	seedUIScan(t, s.DB, newer, db.ScanFailed, deepDiveSkillName)
+	seedUIScan(t, s.DB, older, db.ScanQueued, deepDiveSkillName)
+	never := seedUIRepo(t, s.DB, "never-done")
+	seedUIScan(t, s.DB, never, db.ScanFailed, deepDiveSkillName)
+
+	body := getUI(t, s, "/api/v1/ui/repositories?sort=scanned")
+	items := body["items"].([]any)
+	want := []struct {
+		id   uint
+		scan *uint
+	}{{newer.ID, &newerDone.ID}, {older.ID, &olderDone.ID}, {never.ID, nil}}
+	if len(items) != len(want) {
+		t.Fatalf("got %d rows, want %d: %v", len(items), len(want), items)
+	}
+	for i, w := range want {
+		row := items[i].(map[string]any)
+		if uint(row["id"].(float64)) != w.id {
+			t.Fatalf("row %d id = %v, want %d (scanned sort must use completed scans)", i, row["id"], w.id)
+		}
+		last, _ := row["last_scan"].(map[string]any)
+		switch {
+		case w.scan == nil && row["last_scan"] != nil:
+			t.Errorf("repo %d last_scan = %v, want null (no completed scan)", w.id, row["last_scan"])
+		case w.scan != nil && (last == nil || uint(last["id"].(float64)) != *w.scan):
+			t.Errorf("repo %d last_scan = %v, want scan %d", w.id, row["last_scan"], *w.scan)
+		}
+	}
+}

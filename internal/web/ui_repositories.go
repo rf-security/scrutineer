@@ -105,7 +105,7 @@ func (s *Server) uiRepoRows(ids []uint) ([]map[string]any, error) {
 		return out, nil
 	}
 	var exports []repositoryExportRow
-	if err := s.repositoryExportQuery().Where("repositories.id IN ?", ids).Scan(&exports).Error; err != nil {
+	if err := s.uiRepositoryQuery().Where("repositories.id IN ?", ids).Scan(&exports).Error; err != nil {
 		return nil, err
 	}
 	var repos []db.Repository
@@ -261,7 +261,7 @@ func uiRepoListOrder(q *gorm.DB, token string) *gorm.DB {
 	case uiKeyFindings:
 		return q.Order(orderByExpr("("+deepDiveFindingsCountSQL+")", dir, true)).Order("updated_at desc")
 	case "scanned":
-		return q.Order(orderByExpr("(SELECT MAX(id) FROM scans WHERE scans.repository_id = repositories.id)", dir, true)).Order("updated_at desc")
+		return q.Order(orderByExpr(lastCompletedScanIDSQL, dir, true)).Order("updated_at desc")
 	case statusKey:
 		return q.Order(orderByExpr("COALESCE((SELECT MIN(status_priority) FROM scans WHERE scans.repository_id = repositories.id), 99)", dir, false)).Order("updated_at desc")
 	default:

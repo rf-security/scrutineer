@@ -939,6 +939,15 @@ func (s *Server) redirect(w http.ResponseWriter, r *http.Request, path string) {
 	http.Redirect(w, r, path, http.StatusSeeOther)
 }
 
+// lastCompletedScanIDSQL is a correlated subquery for the repository's most
+// recent completed (done) scan id: the scan the repo lists' Last scan column
+// shows and its "scanned" sort orders by. Queued, running, failed, cancelled
+// and skipped scans do not count, nor do candidate scans; NULL when the repo
+// has no completed scan.
+var lastCompletedScanIDSQL = fmt.Sprintf(
+	`(SELECT MAX(id) FROM scans WHERE scans.repository_id = repositories.id AND scans.status = '%s' AND scans.candidate_of_scan_id IS NULL)`,
+	db.ScanDone)
+
 // portalRepoStatusOrderExpr ranks repositories by their latest scan's status so
 // the sharing portal's default repository listing surfaces completed repos
 // first, then queued, then failed, then anything else, with never-scanned repos
@@ -1145,10 +1154,11 @@ func (s *Server) repoList(w http.ResponseWriter, r *http.Request) {
 		// orderByExpr keeps the request out of the raw-subquery clause.
 		q = q.Order(orderByExpr("("+deepDiveFindingsCountSQL+")", dir, true)).Order("updated_at desc")
 	case "scanned":
-		// Order by each repo's latest scan id (the row the Last scan column
-		// renders), most-recent first by default; never-scanned repos (NULL)
-		// sort last under DESC. Correlated subquery, like the findings case.
-		q = q.Order(orderByExpr("(SELECT MAX(id) FROM scans WHERE scans.repository_id = repositories.id AND scans.candidate_of_scan_id IS NULL)", dir, true)).Order("updated_at desc")
+		// Order by each repo's latest completed scan id (the row the Last
+		// scan column renders), most-recent first by default; repos with no
+		// completed scan (NULL) sort last under DESC. Correlated subquery,
+		// like the findings case.
+		q = q.Order(orderByExpr(lastCompletedScanIDSQL, dir, true)).Order("updated_at desc")
 	case statusKey:
 		// Order by the same rank the scans index uses: the denormalised
 		// status_priority column (0=running .. 3=terminal), lowest-first by
@@ -1205,15 +1215,15 @@ func (s *Server) repoList(w http.ResponseWriter, r *http.Request) {
 	}
 	lastScans := map[uint]*db.Scan{}
 	if len(repoIDs) > 0 {
-		// For each repo, the latest scan. A single query using a grouped
-		// subquery avoids one-query-per-row.
+		// For each repo, the latest completed scan (see lastCompletedScanIDSQL).
+		// A single query using a grouped subquery avoids one-query-per-row.
 		var scans []db.Scan
 		s.DB.Raw(`
 			SELECT s.* FROM scans s
 			JOIN (SELECT repository_id, MAX(id) AS max_id FROM scans
-				WHERE repository_id IN ? AND candidate_of_scan_id IS NULL GROUP BY repository_id) latest
+				WHERE repository_id IN ? AND status = ? AND candidate_of_scan_id IS NULL GROUP BY repository_id) latest
 			ON latest.max_id = s.id
-		`, repoIDs).Scan(&scans)
+		`, repoIDs, db.ScanDone).Scan(&scans)
 		for i := range scans {
 			lastScans[scans[i].RepositoryID] = &scans[i]
 		}

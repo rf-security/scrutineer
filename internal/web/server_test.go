@@ -4522,6 +4522,7 @@ func TestRepoList_statusScanPrecedence(t *testing.T) {
 		scans      []scanSeed
 		wantBadge  string
 		wantAbsent string
+		// wantLatest is the Last scan cell: the newest done scan, else "never".
 		wantLatest string
 	}{
 		{
@@ -4532,7 +4533,7 @@ func TestRepoList_statusScanPrecedence(t *testing.T) {
 			},
 			wantBadge:  "running",
 			wantAbsent: "queued",
-			wantLatest: "2026-07-01 09:47",
+			wantLatest: ">never<",
 		},
 		{
 			name: "queued beats newer paused",
@@ -4541,7 +4542,7 @@ func TestRepoList_statusScanPrecedence(t *testing.T) {
 				{status: db.ScanPaused, at: time.Date(2026, time.July, 1, 10, 2, 0, 0, time.UTC)},
 			},
 			wantBadge:  "queued",
-			wantLatest: "2026-07-01 10:02",
+			wantLatest: ">never<",
 		},
 		{
 			name: "paused beats newer terminal",
@@ -4559,7 +4560,7 @@ func TestRepoList_statusScanPrecedence(t *testing.T) {
 				{status: db.ScanFailed, at: time.Date(2026, time.July, 1, 10, 6, 0, 0, time.UTC)},
 			},
 			wantBadge:  "failed",
-			wantLatest: "2026-07-01 10:06",
+			wantLatest: "2026-07-01 10:05",
 		},
 	}
 	for _, tc := range cases {
@@ -4591,7 +4592,7 @@ func TestRepoList_statusScanPrecedence(t *testing.T) {
 				t.Errorf("repo row should not render %s: %s", tc.wantAbsent, row)
 			}
 			if !strings.Contains(row, tc.wantLatest) {
-				t.Errorf("last scan timestamp should still come from the newest scan: %s", row)
+				t.Errorf("last scan should come from the newest done scan (%q): %s", tc.wantLatest, row)
 			}
 		})
 	}

@@ -64,7 +64,7 @@ func (s *Server) inventoryRepoPage(w http.ResponseWriter, p listPage, where func
 		return
 	}
 	var rows []repositoryExportRow
-	q := where(s.repositoryExportQuery()).Order("repositories.name").Order("repositories.id").
+	q := where(s.uiRepositoryQuery()).Order("repositories.name").Order("repositories.id").
 		Limit(p.PageSize).Offset(p.offset())
 	if err := q.Scan(&rows).Error; err != nil {
 		uiInternal(w, err)

@@ -48,7 +48,6 @@
         {{template "th-sort" (dict "Sorter" .Sorter "Key" "language" "Def" "asc" "Label" "Language" "Class" "")}}
         {{template "th-sort" (dict "Sorter" .Sorter "Key" "findings" "Def" "desc" "Label" "Findings" "Class" "")}}
         {{template "th-sort" (dict "Sorter" .Sorter "Key" "size" "Def" "desc" "Label" "Size" "Class" "")}}
-        <th></th>
       </tr>
     </thead>
     <tbody>
@@ -60,12 +59,6 @@
         <td class="text-muted-foreground">{{if .Languages}}{{.Languages}}{{else}}-{{end}}</td>
         <td>{{template "findings-badge" .FindingsTotal}}</td>
         <td class="text-muted-foreground">{{if .DiskBytes}}{{bytes .DiskBytes}}{{else}}-{{end}}</td>
-        <td>
-          <form method="post" action="/repositories/{{.ID}}/scan"
-                hx-post="/repositories/{{.ID}}/scan" hx-swap="none">
-            <button type="submit" class="btn-sm-outline"><i data-lucide="refresh-cw"></i> Rescan</button>
-          </form>
-        </td>
       </tr>
     {{end}}
     </tbody>

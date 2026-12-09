@@ -47,7 +47,14 @@ usermod -aG docker "$APP_USER"
 # $APP_DIR is a git checkout of this repo (populated by deploy.sh). bin/ holds
 # the compiled binaries + rendered secret env files.
 mkdir -p "$APP_DIR/bin"
-chown -R "$APP_USER:$APP_GROUP" "$APP_DIR"
+# Only touch entries not already owned by the service account. A blanket
+# `chown -R` rewrites every inode under $APP_DIR (data dir, repo cache, Go
+# caches) and took ~10m; most entries are already correct, so filtering with
+# find leaves just the root-owned stragglers (git fetch as root, container
+# output) to fix. -h / no -L: change symlinks themselves, never follow them.
+echo "fixing ownership under $APP_DIR"
+find "$APP_DIR" \( ! -user "$APP_USER" -o ! -group "$APP_GROUP" \) \
+  -exec chown -h "$APP_USER:$APP_GROUP" {} +
 
 # --- systemd units ----------------------------------------------------------
 for unit in scrutineer.service scrutineer-sharing.service; do

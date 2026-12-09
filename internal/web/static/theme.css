@@ -471,6 +471,14 @@ pre.skill-src code { background: none; padding: 0; }
 }
 .alert-warning > svg { color: oklch(0.66 0.15 60); }
 
+/* ── scanned badge ── */
+/* Green variant of badge-outline (use both classes) for the sharing portal's repo list. */
+.badge-outline.badge-scanned {
+  background-color: oklch(0.62 0.17 150);
+  border-color: transparent;
+  color: white;
+}
+
 /* ── sidebar groups ── */
 /* Tighter than basecoat's defaults so the four labelled groups and their thirteen
    links stay visible in a 900px-tall window. */

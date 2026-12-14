@@ -154,6 +154,10 @@ type flags struct {
 	// reservedConcurrency is config-only (reserved_concurrency): the UI v2
 	// manual-scan lane size, applied on top of concurrency.
 	reservedConcurrency int
+
+	// codexModelCyberAccessPrograms is config-only (models[].cyber_access_program):
+	// per-model-id overrides of codexCyberAccessProgram.
+	codexModelCyberAccessPrograms map[string]string
 }
 
 // validateFederation refuses a federation salt without a contact:
@@ -334,6 +338,7 @@ func (f *flags) merge(cfg *config.Config) {
 		f.codexAuthFile = cfg.Codex.AuthFile
 	}
 	f.codexCyberAccessProgram = cfg.Codex.CyberAccessProgram
+	f.codexModelCyberAccessPrograms = modelCyberAccessPrograms(cfg.Models)
 	if cfg.Runtime != "" && !f.set["runtime"] {
 		f.runtime = cfg.Runtime
 	}
@@ -598,6 +603,14 @@ func validateCodexFlags(f *flags) error {
 		}
 		if err := worker.ValidateCodexCyberAccessProgram(f.codexCyberAccessProgram); err != nil {
 			return err
+		}
+	}
+	for id, program := range f.codexModelCyberAccessPrograms {
+		if f.backend != "codex" {
+			return fmt.Errorf("models[%s].cyber_access_program requires backend %q", id, "codex")
+		}
+		if err := worker.ValidateCodexCyberAccessProgram(program); err != nil {
+			return fmt.Errorf("models[%s]: %w", id, err)
 		}
 	}
 	if f.codexAuthFile == "" {
@@ -1326,6 +1339,7 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 		CodexAccountAuth:        worker.NewCodexAccountAuth(f.codexAuthFile),
 		CodexCyberAccessProgram: f.codexCyberAccessProgram,
 	}
+	runner.CodexModelCyberAccessPrograms = f.codexModelCyberAccessPrograms
 	if err := applyModelProxy(f, log, apiHost, &runner); err != nil {
 		return nil, "", err
 	}
@@ -2014,4 +2028,20 @@ func ossScannerRegistry(cfg *config.Config) string {
 		return cfg.OSSScannerRegistry
 	}
 	return ossscanner.DefaultRegistryURL
+}
+
+// modelCyberAccessPrograms maps each configured model id that names a
+// cyber_access_program to that program; nil when none do.
+func modelCyberAccessPrograms(models []config.Model) map[string]string {
+	var out map[string]string
+	for _, m := range models {
+		if m.CyberAccessProgram == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[m.ID] = m.CyberAccessProgram
+	}
+	return out
 }

@@ -113,6 +113,9 @@ type ContainerRunner struct {
 	// --cyber-access-program (the Responses API's access_programs.cyber).
 	// Ignored by non-codex harnesses.
 	CodexCyberAccessProgram string
+	// CodexModelCyberAccessPrograms overrides CodexCyberAccessProgram per
+	// model id, so only the models that need a program send one.
+	CodexModelCyberAccessPrograms map[string]string
 	// ModelProxy, when set, keeps ANTHROPIC_API_KEY on the host. Each RunSkill
 	// issues a scan token the container presents to ModelProxyURL instead.
 	ModelProxy *ModelProxy
@@ -897,7 +900,7 @@ func (d ContainerRunner) agentArgv(j harness.Job) []string {
 	h := d.harness()
 	args := h.Args(j)
 	if HarnessName(h) == "codex" {
-		args = withCodexCyberAccessProgram(args, d.CodexCyberAccessProgram)
+		args = withCodexCyberAccessProgram(args, d.codexCyberAccessProgram(j.Model))
 	}
 	return append([]string{h.Binary()}, args...)
 }

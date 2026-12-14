@@ -22,6 +22,15 @@ func ValidateCodexCyberAccessProgram(program string) error {
 	return fmt.Errorf("codex.cyber_access_program %q: want one of %v", program, CodexCyberAccessPrograms)
 }
 
+// codexCyberAccessProgram resolves the program for a run of model: the
+// model's own entry wins, then the runner-wide default.
+func (d ContainerRunner) codexCyberAccessProgram(model string) string {
+	if p, ok := d.CodexModelCyberAccessPrograms[model]; ok {
+		return p
+	}
+	return d.CodexCyberAccessProgram
+}
+
 // withCodexCyberAccessProgram inserts --cyber-access-program right after the
 // `exec` subcommand so it applies to both fresh `codex exec` runs and
 // `codex exec resume` turns. Any earlier `-c key=value` globals stay ahead of

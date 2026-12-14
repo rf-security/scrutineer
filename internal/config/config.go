@@ -643,6 +643,10 @@ type Model struct {
 	Name string `yaml:"name"`
 	ID   string `yaml:"id"`
 	Tier string `yaml:"tier"`
+
+	// CyberAccessProgram selects the codex --cyber-access-program for scans
+	// that run this model, overriding codex.cyber_access_program. Codex only.
+	CyberAccessProgram string `yaml:"cyber_access_program"`
 }
 
 // WebConfig configures the Svelte UI v2 served under /ui/.

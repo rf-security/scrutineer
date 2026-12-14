@@ -45,6 +45,32 @@ func TestCyberAccessProgramOnlyForCodex(t *testing.T) {
 	}
 }
 
+func TestCyberAccessProgramPerModel(t *testing.T) {
+	d := ContainerRunner{
+		Harness:                       CodexHarness{},
+		CodexCyberAccessProgram:       "daybreak_blue",
+		CodexModelCyberAccessPrograms: map[string]string{"gpt-cyber": "daybreak_red"},
+	}
+	program := func(model string) string {
+		sj := SkillJob{Name: "demo", WorkRoot: t.TempDir(), OutputFile: "report.json", Model: model}
+		args := d.harnessArgv(sj)
+		if i := slices.Index(args, codexCyberAccessProgramFlag); i >= 0 && i+1 < len(args) {
+			return args[i+1]
+		}
+		return ""
+	}
+	if got := program("gpt-cyber"); got != "daybreak_red" {
+		t.Errorf("model override: got %q, want daybreak_red", got)
+	}
+	if got := program("gpt-mainline"); got != "daybreak_blue" {
+		t.Errorf("fallback: got %q, want daybreak_blue", got)
+	}
+	d.CodexCyberAccessProgram = ""
+	if got := program("gpt-mainline"); got != "" {
+		t.Errorf("model without a program sent %q", got)
+	}
+}
+
 func TestValidateCodexCyberAccessProgram(t *testing.T) {
 	for _, ok := range append([]string{""}, CodexCyberAccessPrograms...) {
 		if err := ValidateCodexCyberAccessProgram(ok); err != nil {

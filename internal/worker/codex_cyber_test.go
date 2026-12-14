@@ -49,6 +49,35 @@ func TestCyberAccessProgramOnlyForCodex(t *testing.T) {
 	}
 }
 
+// TestCyberAccessProgramPerModel checks a model's own program wins over the
+// codex-wide default, the default covers other models, and a model with
+// neither sends no flag.
+func TestCyberAccessProgramPerModel(t *testing.T) {
+	d := ContainerRunner{
+		Harness:                       CodexHarness{},
+		CodexCyberAccessProgram:       "daybreak_blue",
+		CodexModelCyberAccessPrograms: map[string]string{"gpt-cyber": "daybreak_red"},
+	}
+	program := func(model string) string {
+		sj := SkillJob{Name: "demo", WorkRoot: t.TempDir(), OutputFile: "report.json", Model: model}
+		args := d.harnessArgv(sj)
+		if i := slices.Index(args, codexCyberAccessProgramFlag); i >= 0 && i+1 < len(args) {
+			return args[i+1]
+		}
+		return ""
+	}
+	if got := program("gpt-cyber"); got != "daybreak_red" {
+		t.Errorf("model override: got %q, want daybreak_red", got)
+	}
+	if got := program("gpt-mainline"); got != "daybreak_blue" {
+		t.Errorf("fallback: got %q, want daybreak_blue", got)
+	}
+	d.CodexCyberAccessProgram = ""
+	if got := program("gpt-mainline"); got != "" {
+		t.Errorf("model without a program sent %q", got)
+	}
+}
+
 // TestValidateCodexCyberAccessProgram checks the empty value and every known
 // program are accepted and near-miss values are rejected.
 func TestValidateCodexCyberAccessProgram(t *testing.T) {

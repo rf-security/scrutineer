@@ -21,6 +21,9 @@ func TestCostFromUsage_gpt6Family(t *testing.T) {
 		{[]string{modelGPT6AstraID, "openai/gpt-6-astra[1m]"}, 59.60},
 		{[]string{modelGPT6SolID, "openai/gpt-6-sol[1m]"}, 11.92},
 		{[]string{modelGPT6LunaID, "openai/gpt-6-luna[1m]"}, 0.596},
+		{[]string{modelGPT63AstraID, modelGPT62AstraID, "openai/gpt-6.3-astra[1m]"}, 47.64},
+		{[]string{modelGPT62SolID, "openai/gpt-6.2-sol[1m]"}, 11.91},
+		{[]string{modelGPT6CyberID, "openai/gpt-6-cyber[1m]"}, 119.20},
 	} {
 		for _, model := range tt.models {
 			if got := CostFromUsage(model, usage); math.Abs(got-tt.want) > 1e-9 {

@@ -1694,6 +1694,10 @@ const (
 	// findings belong in the curated Findings bucket alongside the deep-dive
 	// audit rather than the Scanners tab full of cheap tool output (#458).
 	vulnScanSkillName = "vuln-scan"
+	// auditUnsafeRustSkillName is the model-driven unsafe-Rust soundness audit.
+	// Its findings are curated audit output, not cheap tool results, so it
+	// sits in the Findings bucket and isLLMAuditSkill with the deep dives.
+	auditUnsafeRustSkillName = "audit-unsafe-rust"
 	// threatModelSkillName is the skill whose report feeds the Threat Model
 	// tab when present; repos that predate it fall back to the boundaries
 	// section of the deep-dive report so older scans keep rendering.
@@ -1712,7 +1716,7 @@ var (
 	// maintainer index also embeds it in a correlated ORDER BY subquery, where
 	// GORM cannot bind values. The `s.skill_name IS NULL` arm also keeps empty
 	// LEFT JOIN groups at zero. Keep this in lockstep with findingsBucketSkillSQL.
-	aliasedFindingsScanFilter = "(s.skill_name IN (" + db.SQLStringLiteral(deepDiveSkillName) + ", " + db.SQLStringLiteral(vulnScanSkillName) + ", " + db.SQLStringLiteral(advisoryDeepDiveSkillName) + ") OR s.skill_name = '' OR s.skill_name IS NULL OR s.kind = 'import')"
+	aliasedFindingsScanFilter = "(s.skill_name IN (" + db.SQLStringLiteral(deepDiveSkillName) + ", " + db.SQLStringLiteral(vulnScanSkillName) + ", " + db.SQLStringLiteral(advisoryDeepDiveSkillName) + ", " + db.SQLStringLiteral(auditUnsafeRustSkillName) + ") OR s.skill_name = '' OR s.skill_name IS NULL OR s.kind = 'import')"
 	// findingsBucketSkillSQL is the single source of truth for which scans'
 	// findings populate the curated Findings bucket: the LLM audit skills
 	// (security-deep-dive, vuln-scan, advisory-deep-dive), legacy claude jobs
@@ -1728,7 +1732,7 @@ var (
 	// rather than able to break out (see TestDeepDiveSkillNameSafeForSplicing).
 	// Parenthesised so it can be embedded in larger expressions without
 	// precedence surprises.
-	findingsBucketSkillSQL = "(skill_name IN (" + db.SQLStringLiteral(deepDiveSkillName) + ", " + db.SQLStringLiteral(vulnScanSkillName) + ", " + db.SQLStringLiteral(advisoryDeepDiveSkillName) + ", " + db.SQLStringLiteral(investigateSkillName) + ") OR skill_name = '' OR skill_name IS NULL OR kind = 'import')"
+	findingsBucketSkillSQL = "(skill_name IN (" + db.SQLStringLiteral(deepDiveSkillName) + ", " + db.SQLStringLiteral(vulnScanSkillName) + ", " + db.SQLStringLiteral(advisoryDeepDiveSkillName) + ", " + db.SQLStringLiteral(investigateSkillName) + ", " + db.SQLStringLiteral(auditUnsafeRustSkillName) + ") OR skill_name = '' OR skill_name IS NULL OR kind = 'import')"
 	// nonScannerScanFilter selects findings whose parent scan populates the
 	// Findings bucket (findingsBucketSkillSQL) — every finding the UI shows by
 	// default. scannerScanFilter is its structural inverse: the cheap tool
@@ -1774,7 +1778,7 @@ func findingsScanIDs(gdb *gorm.DB) *gorm.DB {
 // llmAuditSkillNames are the curated model-driven audits: the skills whose
 // findings are a repository's working set rather than scanner output.
 func llmAuditSkillNames() []string {
-	return []string{deepDiveSkillName, vulnScanSkillName, advisoryDeepDiveSkillName, investigateSkillName}
+	return []string{deepDiveSkillName, vulnScanSkillName, advisoryDeepDiveSkillName, investigateSkillName, auditUnsafeRustSkillName}
 }
 
 func isLLMAuditSkill(skillName string) bool {

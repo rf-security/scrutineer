@@ -2802,7 +2802,7 @@ paths:
       operationId: runUIFindingAction
       tags:
       - ui-finding-actions
-      description: '**Enqueues model work.** 202 {scan_id}. verify, critic, disclose and reattack are deduplicated:
+      description: '**Enqueues model work.** 202 {scan_id}. verify, critic, disclose, reattack and revalidate are deduplicated:
         an open scan of the same skill (and remediation attempt) answers 409 in_flight {scan_id}. 412 when the skill
         is not installed, the finding is NON_VIABLE (disclose, public-issue) or reattack has no gated patch / base
         commit; 409 federation_claimed {contacts} when a peer holds the finding for an outreach skill; 409 conflict
@@ -2824,6 +2824,7 @@ paths:
           - patch
           - reattack
           - mitigate
+          - revalidate
         required: true
       requestBody:
         required: true

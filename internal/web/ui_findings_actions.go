@@ -178,6 +178,7 @@ var uiFindingActionSkills = map[string]uiFindingActionSkill{
 	"patch":        {patchSkillName, false},
 	"reattack":     {reattackSkillName, true},
 	"mitigate":     {mitigateSkillName, false},
+	"revalidate":   {revalidateSkillName, true},
 }
 
 type uiFindingActionBody struct {

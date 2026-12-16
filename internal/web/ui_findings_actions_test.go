@@ -264,6 +264,7 @@ func TestUIFindingActionsLaunchers(t *testing.T) {
 		{"public-issue", publicIssueSkillName, false},
 		{"patch", patchSkillName, false},
 		{"mitigate", mitigateSkillName, false},
+		{"revalidate", revalidateSkillName, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.action, func(t *testing.T) {

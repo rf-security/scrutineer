@@ -122,11 +122,11 @@ a model with neither sends no flag:
     models:
       - name: GPT-6 Cyber
         id:   gpt-6-cyber
-        tier: max
         cyber_access_program: daybreak_red
       - name: GPT-6.3 Astra
         id:   gpt-6.3-astra
-        tier: high
+        tier: max
+        cyber_access_program: daybreak_blue
 
 The codex backend requires the containerised runner. `--no-container` with
 `-backend codex` is rejected at startup: the codex binary lives in the runner

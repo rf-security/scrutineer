@@ -185,8 +185,11 @@
 # models:
 #   - name: GPT-6 Cyber
 #     id:   gpt-6-cyber
-#     tier: max
 #     cyber_access_program: daybreak_red
+#   - name: GPT-6.3 Astra
+#     id:   gpt-6.3-astra
+#     tier: max
+#     cyber_access_program: daybreak_blue
 
 # Provider-scoped OpenCode settings. The key matches the provider prefix in a
 # model id. api_key_env is read from Scrutineer's host environment and converted

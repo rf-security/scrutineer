@@ -1567,7 +1567,7 @@ func TestDeepDiveSkillNameSafeForSplicing(t *testing.T) {
 	// take a bind parameter), so none may ever carry a SQL metacharacter. This
 	// tripwire fails loudly if a refactor changes a constant or makes a value
 	// dynamic.
-	for _, name := range []string{deepDiveSkillName, vulnScanSkillName, advisoryDeepDiveSkillName} {
+	for _, name := range []string{deepDiveSkillName, vulnScanSkillName, advisoryDeepDiveSkillName, auditUnsafeRustSkillName} {
 		if strings.ContainsAny(name, "'\";\\\x00") {
 			t.Errorf("skill name %q must stay free of SQL metacharacters; it is spliced into findingsBucketSkillSQL", name)
 		}
@@ -1581,6 +1581,12 @@ func TestDeepDiveSkillNameSafeForSplicing(t *testing.T) {
 		if !strings.Contains(findingsBucketSkillSQL, quoted) {
 			t.Errorf("findingsBucketSkillSQL %q must splice %s as %q", findingsBucketSkillSQL, name, quoted)
 		}
+		if !strings.Contains(aliasedFindingsScanFilter, quoted) {
+			t.Errorf("aliasedFindingsScanFilter %q must splice %s as %q", aliasedFindingsScanFilter, name, quoted)
+		}
+	}
+	if !isLLMAuditSkill(auditUnsafeRustSkillName) {
+		t.Errorf("%s findings are curated audit output; isLLMAuditSkill must include it", auditUnsafeRustSkillName)
 	}
 }
 

@@ -10,7 +10,7 @@ metadata:
   scrutineer.output_kind: findings
   scrutineer.poc_field: validation
   scrutineer.max_turns: 48
-  scrutineer.model: high
+  scrutineer.model: gpt-6-cyber
   scrutineer.min_confidence: high
 ---
 

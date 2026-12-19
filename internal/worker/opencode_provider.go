@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -48,6 +49,61 @@ type opencodeAuthEntry struct {
 	Type     string            `json:"type"`
 	Key      string            `json:"key"`
 	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// OpencodeAPIKeyVar carries an api_key_env credential into the scan
+// container. OpenCode 2 keeps credentials in its database and ignores
+// OPENCODE_AUTH_CONTENT, so the provider config names this variable with an
+// {env:} placeholder instead.
+const OpencodeAPIKeyVar = "SCRUTINEER_OPENCODE_API_KEY"
+
+// OpencodeConfigWithAPIKey sets the provider's API key to an {env:}
+// reference to OpencodeAPIKeyVar. content must be plain JSON, since a rewrite
+// would drop JSONC comments.
+func OpencodeConfigWithAPIKey(content, id string) (string, error) {
+	doc := map[string]any{}
+	if strings.TrimSpace(content) != "" {
+		if err := json.Unmarshal([]byte(content), &doc); err != nil {
+			return "", fmt.Errorf("config_file must be plain JSON when api_key_env is set: %w", err)
+		}
+		if doc == nil {
+			return "", fmt.Errorf("config_file must be plain JSON when api_key_env is set: the root is null, not an object")
+		}
+	}
+	section := func(parent map[string]any, key string) (map[string]any, error) {
+		switch v := parent[key].(type) {
+		case nil:
+			child := map[string]any{}
+			parent[key] = child
+			return child, nil
+		case map[string]any:
+			return v, nil
+		default:
+			return nil, fmt.Errorf("config_file field %q is not an object", key)
+		}
+	}
+	// OpenCode 2 keeps a native providers.<id> entry over a legacy
+	// provider.<id> one, so the key goes in whichever the operator wrote.
+	path := []string{"provider", id, "options"}
+	if native, ok := doc["providers"].(map[string]any); ok && native[id] != nil {
+		path = []string{"providers", id, "settings"}
+	}
+	target := doc
+	for _, key := range path {
+		next, err := section(target, key)
+		if err != nil {
+			return "", err
+		}
+		target = next
+	}
+	if _, set := target["apiKey"]; !set {
+		target["apiKey"] = "{env:" + OpencodeAPIKeyVar + "}"
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }
 
 const (
@@ -154,6 +210,7 @@ func (d ContainerRunner) resolveOpencodeProvider(model string) (opencodeProvider
 			return resolved, fmt.Errorf("encode OpenCode provider %q auth: %w", resolved.ID, err)
 		}
 		resolved.Env["OPENCODE_AUTH_CONTENT"] = string(auth)
+		resolved.Env[OpencodeAPIKeyVar] = key
 		resolved.ExternalCredentials = true
 	}
 	for _, name := range cfg.PassEnv {
@@ -167,7 +224,13 @@ func (d ContainerRunner) resolveOpencodeProvider(model string) (opencodeProvider
 	return resolved, nil
 }
 
-func (d ContainerRunner) configureOpencodeProviderEgress(provider opencodeProvider) (ContainerRunner, func(), error) {
+// configureOpencodeProviderEgress widens the allowlists for the selected
+// provider and, on the host-proxy path, starts a scoped proxy for the scan.
+// When proxyDeferred is set the skill has egress grants and applyEgressPolicy
+// starts the single scoped proxy afterwards, from the allowlists widened here,
+// so this function must not start a second one. A refusal there fails the scan,
+// so deferring never lets a scan run without a proxy.
+func (d ContainerRunner) configureOpencodeProviderEgress(provider opencodeProvider, proxyDeferred bool) (ContainerRunner, func(), error) {
 	noop := func() {}
 	if !provider.Configured {
 		return d, noop, nil
@@ -181,7 +244,7 @@ func (d ContainerRunner) configureOpencodeProviderEgress(provider opencodeProvid
 				"provider", provider.ID, "port", provider.HostPort)
 		}
 	}
-	if d.usesEgressSidecar() {
+	if proxyDeferred || d.usesEgressSidecar() {
 		return d, noop, nil
 	}
 	if d.ProviderProxy.ContainerHost == "" {
@@ -203,7 +266,7 @@ func (d ContainerRunner) configureOpencodeProviderEgress(provider opencodeProvid
 	return d, cleanup, nil
 }
 
-func (d ContainerRunner) prepareOpencodeExecution(ctx context.Context, model string) (ContainerRunner, opencodeProvider, SkillResult, func(), error) {
+func (d ContainerRunner) prepareOpencodeExecution(ctx context.Context, model string, proxyDeferred bool) (ContainerRunner, opencodeProvider, SkillResult, func(), error) {
 	noop := func() {}
 	provider, err := d.resolveOpencodeProvider(model)
 	result := SkillResult{Backend: HarnessName(d.harness())}
@@ -229,7 +292,7 @@ func (d ContainerRunner) prepareOpencodeExecution(ctx context.Context, model str
 	// Provider images are bases for the existing language profiles, so replace
 	// the copied runner's default image before profile resolution.
 	d.Image = provider.RunnerImage
-	d, closeProxy, err := d.configureOpencodeProviderEgress(provider)
+	d, closeProxy, err := d.configureOpencodeProviderEgress(provider, proxyDeferred)
 	if err != nil {
 		unlock()
 		return d, provider, result, noop, err
@@ -237,22 +300,20 @@ func (d ContainerRunner) prepareOpencodeExecution(ctx context.Context, model str
 	return d, provider, result, func() { closeProxy(); unlock() }, nil
 }
 
-func (d ContainerRunner) prepareHarnessState(ctx context.Context, stateDir string, provider opencodeProvider, absWork, image string, hnet hardenedNet) (string, string, error) {
+func (d ContainerRunner) prepareHarnessState(ctx context.Context, stateDir string, provider opencodeProvider, absWork, image string, hnet hardenedNet) (string, error) {
 	// A non-absolute bind source is a runtime-managed volume, so resolve the
 	// scan state path the same way as the workspace before building arguments.
 	var absState string
 	if stateDir != "" {
 		absState, _ = filepath.Abs(stateDir)
 		if err := os.MkdirAll(absState, dirPerm); err != nil {
-			return "", "", fmt.Errorf("create harness state dir: %w", err)
+			return "", fmt.Errorf("create harness state dir: %w", err)
 		}
 	}
 	if err := prepareOpencodeScanState(provider, absState); err != nil {
-		return "", "", err
+		return "", err
 	}
-	readinessErr := d.checkOpencodeReadiness(ctx, provider, absWork, image, hnet, absState)
-	digest := d.opencodeRunnerImageDigest(ctx, d.image())
-	return absState, digest, readinessErr
+	return absState, d.checkOpencodeReadiness(ctx, provider, absWork, image, hnet, absState)
 }
 
 func (d ContainerRunner) appendOpencodeStateArgs(args []string, harnessStateDir string, provider opencodeProvider) []string {
@@ -307,7 +368,10 @@ func ensureOpencodeProviderState(provider opencodeProvider) error {
 	if !info.IsDir() {
 		return fmt.Errorf("OpenCode provider %q state path is not a directory", provider.ID)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	// Windows reports a directory as 0o777 (0o555 with the read-only
+	// attribute): its ACLs never surface as POSIX bits, so there is nothing
+	// for this check to read there.
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return fmt.Errorf("OpenCode provider %q state directory permissions %04o expose credentials; require 0700 or stricter", provider.ID, info.Mode().Perm())
 	}
 	authPath := opencodeProviderAuthPath(provider.StateDir)
@@ -403,7 +467,7 @@ func (d ContainerRunner) checkOpencodeReadiness(ctx context.Context, provider op
 	probe := func(argv ...string) ([]byte, error) {
 		args := d.buildRunArgsForProvider(absWork, image, hnet, harnessStateDir, provider, "/tmp")
 		cmd := exec.CommandContext(ctx, runtimeBin(d.Runtime), append(args, argv...)...)
-		cmd.Env = environmentWith(os.Environ(), provider.Env)
+		cmd.Env = environmentWith(os.Environ(), d.containerProcessEnv(provider.Env))
 		return cmd.CombinedOutput()
 	}
 	cacheKey := image + "\x00" + provider.Model + "\x00" + provider.Env["OPENCODE_CONFIG_CONTENT"] + "\x00" + provider.StateDir + "\x00" + provider.HostPort + "\x00" + strings.Join(provider.RequiredBinaries, "\x00") + "\x00" + strings.Join(provider.EgressHosts, "\x00")
@@ -427,7 +491,9 @@ func (d ContainerRunner) checkOpencodeReadiness(ctx context.Context, provider op
 			return fmt.Errorf("OpenCode provider %q readiness failed while reaching configured egress host %q: %w: %s", provider.ID, readinessFailTarget(out), err, cappedProviderOutput(out))
 		}
 	}
-	out, err := probe("opencode", "models", provider.ID)
+	// OpenCode 2 lists every configured model and rejects a provider
+	// argument, so match the full provider/model id against the whole list.
+	out, err := probe("opencode", "models")
 	if err != nil {
 		return classifyOpencodeReadinessError(provider, cappedProviderOutput(out), err)
 	}

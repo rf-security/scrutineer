@@ -9,8 +9,9 @@
 | `internal/db/` | GORM models + helpers |
 | `internal/db/db.go` | Repository, Scan, Skill, Finding + sibling tables (FindingLabel, FindingNote, FindingCommunication, FindingReference, FindingHistory), Dependency, Package, Dependent, Advisory, Maintainer, Subproject, SBOMUpload, SBOMPackage, CNA |
 | `internal/db/finding_helpers.go` | WriteFindingField, AddFindingNote, AddFindingCommunication, AddFindingReference, SetFindingLabels, SeedDefaultLabels |
-| `internal/queue/` | goqite wrapper, embedded sqlite schema |
+| `internal/queue/` | goqite wrapper, embedded SQLite and PostgreSQL schemas |
 | `internal/ingest/` | format-neutral parsers for external finding reports (SARIF, CSV, markdown, minimal JSON) used by `POST /api/v1/import` |
+| `internal/osscrs/` | bounded streaming reader for `oss-crs archive` tarballs used by `POST /api/v1/import/oss-crs` |
 | `internal/skills/` | SKILL.md parser + loader for local dirs and remote git repos |
 | `internal/worker/` | one job kind (JobSkill) and the runner plumbing |
 | `internal/worker/claude.go` | LocalClaude runner (bare-metal) |
@@ -19,7 +20,7 @@
 | `internal/worker/container.go` | ContainerRunner (ephemeral container per scan; docker or podman) |
 | `internal/worker/clone.go` | git clone/fetch helpers, URL validation |
 | `internal/worker/skill.go` | doSkill: stage skill + context, invoke claude, dispatch output to the right parser |
-| `internal/worker/skill_parsers.go` | one parser per output_kind: findings, maintainers, packages, advisories, dependencies, finding_dedup, repo_metadata, verify, revalidate, breaking_change, mitigation, release_watch, subprojects, repo_overview, posture, patch (plus `exposure` handled by `exposure.go`, `reattack` by `remediation.go`, and `threat_model` stored as-is for the threat-model tab) |
+| `internal/worker/skill_parsers.go` | one parser per output_kind: findings, maintainers, packages, advisories, dependencies, finding_dedup, repo_metadata, verify, revalidate, breaking_change, mitigation, minimize, release_watch, subprojects, repo_overview, posture, compliance, patch (plus `exposure` handled by `exposure.go`, `reattack` by `remediation.go`, and `threat_model` stored as-is for the threat-model tab) |
 | `internal/worker/stream.go` | claude stream-json line parser |
 | `internal/worker/findings.go` | structured report parser used by `output_kind=findings` |
 | `internal/worker/ecosystems.go` | ecosyste.ms cache refresh and dependent-package persistence |
@@ -86,6 +87,8 @@ Tailwind, basecoat, htmx, lucide and highlight.js are vendored under `internal/w
 
     ./scripts/vendor-assets.sh
 
+Buttons that queue a scan must include the `model_job_marker` partial and the `data-model-job` attribute. `TestModelJobButtonsAreMarked` enforces this from a route list in `internal/web/model_job_marker_test.go`, so add any new scan-queuing route there.
+
 ## SSE architecture
 
 The `Broker` in `sse.go` fans events from the worker and from the web handlers to connected browsers. Clients subscribe via `GET /events?scan={id}&repo={id}&conv={id}&events={names}` (all optional). The scope parameters filter by subject; `events` is a comma-separated list of event names, so a page that only reacts to job status is not sent the log line of every running scan on the instance. The event types are:
@@ -116,7 +119,7 @@ Mutable fields on `Finding` (status, severity, resolution, CVE/CVSS fields, etc.
 
 See [threatmodel.md](../threatmodel.md) for the full model. Key mitigations in the code:
 
-- `securityHeaders` middleware on browser routes: host header check (localhost only) + `Sec-Fetch-Site` on POST
+- `securityHeaders` middleware on browser routes: host header check (loopback plus `allowed_hosts`) + `Sec-Fetch-Site`, or `Origin` without it, on POST
 - `/api/*` skips browser CSRF but requires a per-scan bearer token (random 32-byte hex)
 - `validateGitURL`: https-only, `--` separator, `GIT_PROTOCOL_FROM_USER=0`
 - `io.LimitReader` on the one remaining upstream HTTP call (10 MB cap); skills do their own fetching

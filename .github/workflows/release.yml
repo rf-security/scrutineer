@@ -18,7 +18,7 @@ concurrency:
 jobs:
   preflight:
     name: preflight
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
       actions: read # required for stable version dates and Runner Image status
@@ -73,7 +73,7 @@ jobs:
 
       - name: Set up Go
         if: steps.due.outputs.release_due == 'true'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -152,7 +152,7 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.due.outputs.release_due == 'true'
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Resolve commit-matched runner image
         id: runner
@@ -190,6 +190,12 @@ jobs:
             goarch: amd64
             runner: macos-26
             run_binary: false
+          # Cross-compiled: CGO is off, and the Windows CI leg already runs a
+          # natively built scrutineer.exe.
+          - goos: windows
+            goarch: amd64
+            runner: ubuntu-24.04
+            run_binary: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -205,7 +211,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -218,11 +224,16 @@ jobs:
           RUNNER_IMAGE: ${{ needs.preflight.outputs.runner_image }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
+          BINARY=scrutineer
+          if [[ "${GOOS}" == "windows" ]]; then
+            BINARY=scrutineer.exe
+          fi
+          echo "BINARY=${BINARY}" >> "${GITHUB_ENV}"
           BUILD_DATE=$(git show -s --format=%cI "${COMMIT_SHA}")
           mkdir -p dist
           CGO_ENABLED=0 go build -trimpath \
             -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT_SHA} -X main.buildDate=${BUILD_DATE} -X main.defaultRunnerImage=${RUNNER_IMAGE}" \
-            -o dist/scrutineer ./cmd/scrutineer
+            -o "dist/${BINARY}" ./cmd/scrutineer
 
       - name: Validate executable
         if: matrix.run_binary
@@ -230,7 +241,7 @@ jobs:
           VERSION: ${{ needs.preflight.outputs.version }}
           RUNNER_IMAGE: ${{ needs.preflight.outputs.runner_image }}
         run: |
-          OUTPUT=$(dist/scrutineer --version)
+          OUTPUT=$("dist/${BINARY}" --version)
           grep -F "scrutineer ${VERSION}" <<< "${OUTPUT}"
           grep -F "runner: ${RUNNER_IMAGE}" <<< "${OUTPUT}"
 
@@ -239,13 +250,18 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
-          file dist/scrutineer
+          file "dist/${BINARY}"
           if [[ "${GOOS}" == "linux" ]]; then
-            if readelf -l dist/scrutineer | grep -q 'Requesting program interpreter'; then
+            if readelf -l "dist/${BINARY}" | grep -q 'Requesting program interpreter'; then
               echo "::error::${GOOS}-${GOARCH} binary is dynamically linked"
               exit 1
             fi
-          elif [[ "${GOARCH}" == "amd64" ]] && ! file dist/scrutineer | grep -q 'x86_64'; then
+          elif [[ "${GOOS}" == "windows" ]]; then
+            if ! file "dist/${BINARY}" | grep -q 'PE32+'; then
+              echo "::error::${GOOS}-${GOARCH} artifact is not a PE32+ executable"
+              exit 1
+            fi
+          elif [[ "${GOARCH}" == "amd64" ]] && ! file "dist/${BINARY}" | grep -q 'x86_64'; then
             echo "::error::darwin-amd64 artifact is not an x86_64 Mach-O binary"
             exit 1
           fi
@@ -253,7 +269,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p package
-          cp dist/scrutineer LICENSE README.md package/
+          cp "dist/${BINARY}" LICENSE README.md package/
           TAR_FLAGS=(--no-xattrs)
           if [[ "${RUNNER_OS}" == "macOS" ]]; then
             TAR_FLAGS+=(--no-mac-metadata)
@@ -266,7 +282,7 @@ jobs:
           subject-path: ${{ env.ARTIFACT }}.tar.gz
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.ARTIFACT }}
           path: ${{ env.ARTIFACT }}.tar.gz
@@ -282,7 +298,7 @@ jobs:
       contents: write # required to create the version tag and GitHub release
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           pattern: scrutineer-*

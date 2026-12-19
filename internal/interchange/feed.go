@@ -66,7 +66,8 @@ type FeedKeys struct {
 }
 
 // Recipient is an age recipient paired with the public key it was parsed
-// from. Only age's own X25519 recipient can render itself back as text; the
+// from. Only age's own X25519 and post-quantum recipients can render
+// themselves back as text; the
 // SSH types keep no handle on their key, and SSH is what scrutineer
 // documents as the default, so the fingerprint the rotation check needs has
 // to be carried from the parse site or a membership change on an SSH-keyed
@@ -339,6 +340,14 @@ func readRecord(path string, identities []age.Identity) (Statement, []byte, erro
 	var s Statement
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return Statement{}, nil, fmt.Errorf("decode record: %w", err)
+	}
+	// Case-insensitive decoding can replace validated fields with envelope extensions.
+	decoded, err := json.Marshal(s)
+	if err != nil {
+		return Statement{}, nil, fmt.Errorf("encode decoded record: %w", err)
+	}
+	if err := Validate(decoded); err != nil {
+		return Statement{}, nil, fmt.Errorf("invalid decoded record: %w", err)
 	}
 	return s, raw, nil
 }

@@ -157,14 +157,18 @@ func parseFindingIDs(r *http.Request) ([]uint, error) {
 // onScanFinalized is the single OnScanFinalized hook: it computes the
 // fix-validation report for anchor scans and runs the existing post-deep-dive
 // dedup pass for everything else. Both inspect committed state, so order does
-// not matter; autoEnqueueFindingDedup already skips anchor scans.
+// not matter; autoEnqueueFindingDedup already skips anchor scans. Candidate
+// scans go last, so the baseline's own follow-ups are enqueued first.
 func (s *Server) onScanFinalized(scan *db.Scan) {
+	s.autoResolveGeneratedSBOM(scan)
 	s.autoUpdateThreatModel(scan)
 	s.autoSeedRepoScanConfig(scan)
 	s.autoEnqueueFocusAreaDeepDives(scan)
 	s.autoComputeFixValidation(scan)
 	s.autoEnqueueFindingDedup(scan)
 	s.autoEnqueueAdvisoryAudit(scan)
+	s.autoEnqueueReflection(scan)
+	s.autoEnqueueCandidateScans(scan)
 }
 
 // autoComputeFixValidation is the anchor half of onScanFinalized. For a scan

@@ -133,6 +133,25 @@ func TestParseMinimal_normalisesReachabilityAndTier(t *testing.T) {
 	}
 }
 
+// Imported identity gets the scan path's normalization. An already
+// normalized archival value passes through unchanged.
+func TestParseMinimal_normalisesIdentity(t *testing.T) {
+	body := []byte(`{"repository":"https://x/y","findings":[
+		{"title":"a","rule":" SQL Injection! ","anchor":" filter\n  concatenated ","instance":"  search  endpoint "},
+		{"title":"b","rule":"path-traversal","anchor":"entry names joined to the root","instance":"extract API"}]}`)
+	results, _, err := Parse(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := results[0].Findings
+	if got[0].Rule != "sql-injection" || got[0].Anchor != "filter concatenated" || got[0].Instance != "search endpoint" {
+		t.Errorf("normalized identity = %q / %q / %q", got[0].Rule, got[0].Anchor, got[0].Instance)
+	}
+	if got[1].Rule != "path-traversal" || got[1].Anchor != "entry names joined to the root" || got[1].Instance != "extract API" {
+		t.Errorf("archival identity changed: %q / %q / %q", got[1].Rule, got[1].Anchor, got[1].Instance)
+	}
+}
+
 func TestParseMinimalDefaultsTool(t *testing.T) {
 	body := []byte(`{"findings":[{"title":"x"}]}`)
 	results, _, err := Parse(body)
@@ -447,5 +466,22 @@ func TestSarifSeverity(t *testing.T) {
 		if got := sarifSeverity(tc.level, tc.score); got != tc.want {
 			t.Errorf("sarifSeverity(%q, %q) = %q, want %q", tc.level, tc.score, got, tc.want)
 		}
+	}
+}
+
+func TestParseSARIF_attachments(t *testing.T) {
+	body := []byte(`{"runs":[{"tool":{"driver":{"name":"x"}},"results":[
+		{"message":{"text":"with"},"attachments":[{"artifactLocation":{"uri":"povs/abc"}},{"artifactLocation":{}}]},
+		{"message":{"text":"without"}}]}]}`)
+	results, _, err := Parse(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	with, without := results[0].Findings[0], results[0].Findings[1]
+	if len(with.Attachments) != 1 || with.Attachments[0] != "povs/abc" {
+		t.Errorf("attachments = %q, want [povs/abc]", with.Attachments)
+	}
+	if without.Attachments != nil {
+		t.Errorf("attachments = %q, want none", without.Attachments)
 	}
 }

@@ -6,7 +6,7 @@ Scrutineer records model usage on each scan and aggregates completed and failed 
 
 The **Cost drivers** view compares scan cost with three inexpensive workload proxies:
 
-- **SLOC** is `lines.total_lines` from the latest successful `repo-overview` report for the repository.
+- **SLOC** (source lines of code) is `lines.total_lines` from the latest successful `repo-overview` report for the repository.
 - **Dependency manifests** is the current number of distinct non-empty `Dependency.ManifestPath` values stored for the repository.
 - **Phase 1 sinks** is the number of entries in the latest positive-cost completed `security-deep-dive` report for the repository.
 
@@ -19,3 +19,13 @@ Correlations are calculated independently per skill over positive-cost runs. A r
 The outlier table lists every positive-cost scan whose cost is at least ten times the positive-cost median for that skill. Each row links to the scan and repository and includes model, runner profile, turns and any matched driver measurements. Inspect the linked scan's transcript, report and runtime settings before assigning a cause; common explanations include a larger-than-usual analysis surface, a large sink inventory, repeated tool work, retries or a different model configuration.
 
 Zero-cost rows are retained in the normal usage totals but excluded from correlation and outlier baselines. This prevents historical rows without captured billing data and genuinely free runs from forcing the outlier median to zero.
+
+## Rate limits and quotas
+
+Large batches pause automatically at an account-level rate limit or quota wall. When claude-code is running on a subscription token it emits a `rate_limit_event` carrying the reset time, and scrutineer re-queues the paused batch after that reset; API-key accounts and the codex/opencode/copilot backends report the error without a reset time, so those batches stay paused for manual resume from the `/usage` page, which also shows the most recent per-window status.
+
+Set `downgrade_on_overage: true` to use the mid model tier for new max/high-tier scans while a Claude subscription reports paid overage. Scrutineer reports the downgrade in the log, on the Scans page and on `/usage`; the configured tiers apply again when overage clears. `pause_on_overage` takes precedence over downgrading.
+
+## Pausing on subscription overage
+
+Set `pause_on_overage: true` in `scrutineer.yaml` or pass `-pause-on-overage` to pause active and queued model scans when Claude reports paid subscription overage, preserving their resume state. It defaults to false and takes precedence over `downgrade_on_overage`. Work resumes after the latest reliable reset plus the auto-resume buffer; missing or implausible reset times require manual action. To permit overage, disable the option, restart Scrutineer and resume the scans. This relies on provider signals, not a hard monetary budget.

@@ -19,6 +19,49 @@ func write(t *testing.T, content string) string {
 	return path
 }
 
+func TestLoadDatabase(t *testing.T) {
+	for _, tc := range []struct {
+		name, block, driver string
+		wantError           bool
+	}{
+		{name: "default", block: "{}"},
+		{name: "sqlite", block: "database: {driver: sqlite}", driver: "sqlite"},
+		{name: "postgres", block: "database: {driver: postgres, dsn: 'host=localhost dbname=scrutineer'}", driver: "postgres"},
+		{name: "missing dsn", block: "database: {driver: postgres}", wantError: true},
+		{name: "unknown driver", block: "database: {driver: mysql}", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(write(t, tc.block))
+			if (err != nil) != tc.wantError {
+				t.Fatalf("Load error = %v", err)
+			}
+			if err == nil && cfg.Database.Driver != tc.driver {
+				t.Fatalf("driver = %q, want %q", cfg.Database.Driver, tc.driver)
+			}
+		})
+	}
+}
+
+func TestLoadAkrites(t *testing.T) {
+	c, err := Load(write(t, "akrites:\n  submission_token: secret\n  base_url: https://intake.example\n  email: reporter@example.com\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint, err := c.Akrites.Endpoint()
+	if err != nil || !c.Akrites.Enabled() || endpoint != "https://intake.example/v1/reports" || c.Akrites.Email != "reporter@example.com" {
+		t.Fatalf("incorrect Akrites config, endpoint=%q err=%v", endpoint, err)
+	}
+	for _, base := range []string{"http://intake.example", "http://localhost", "https://user:password@intake.example", "https://intake.example/path", "https://intake.example?token=secret", "https://intake.example#fragment", "://invalid"} {
+		if _, err := Load(write(t, "akrites:\n  base_url: "+base+"\n")); err == nil {
+			t.Errorf("accepted base_url %q", base)
+		}
+	}
+	c, err = Load(write(t, "akrites: {}\n"))
+	if err != nil || c.Akrites.Enabled() {
+		t.Fatalf("empty config enabled, err=%v", err)
+	}
+}
+
 func TestLoad_absentDefaultPathIsNoError(t *testing.T) {
 	// ./scrutineer.yaml doesn't exist in a t.TempDir CWD. Switch into one.
 	cwd, err := os.Getwd()
@@ -55,6 +98,23 @@ identity_plugins:
 	want := []string{"1p", "provider-b"}
 	if !slices.Equal(c.IdentityPlugins, want) {
 		t.Errorf("identity_plugins = %v, want %v", c.IdentityPlugins, want)
+	}
+}
+
+func TestLoad_modelProxy(t *testing.T) {
+	c, err := Load(write(t, "model_proxy: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ModelProxy == nil || !*c.ModelProxy {
+		t.Errorf("model_proxy: %v", c.ModelProxy)
+	}
+	c, err = Load(write(t, "addr: 127.0.0.1:8080\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ModelProxy != nil {
+		t.Errorf("model_proxy unset in the file but parsed as %v", *c.ModelProxy)
 	}
 }
 
@@ -149,16 +209,35 @@ vince:
 	}
 }
 
-func TestLoad_codexAuthFile(t *testing.T) {
-	c, err := Load(write(t, `
-codex:
-  auth_file: /var/lib/scrutineer/codex-rubygems/auth.json
-`))
+func TestLoad_maxAgentAPIOpenScansPerRepository(t *testing.T) {
+	c, err := Load(write(t, "max_agent_api_open_scans_per_repository: 32\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Codex.AuthFile != "/var/lib/scrutineer/codex-rubygems/auth.json" {
-		t.Errorf("codex.auth_file: %q", c.Codex.AuthFile)
+	if c.MaxAgentAPIOpenScansPerRepository != 32 {
+		t.Errorf("max_agent_api_open_scans_per_repository: %d", c.MaxAgentAPIOpenScansPerRepository)
+	}
+}
+
+func TestLoad_codexFields(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		get  func(*Config) string
+		want string
+	}{
+		{"auth_file", "codex:\n  auth_file: /var/lib/scrutineer/codex-rubygems/auth.json\n", func(c *Config) string { return c.Codex.AuthFile }, "/var/lib/scrutineer/codex-rubygems/auth.json"},
+		{"cyber_access_program", "codex:\n  cyber_access_program: daybreak_blue\n", func(c *Config) string { return c.Codex.CyberAccessProgram }, "daybreak_blue"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Load(write(t, tc.yaml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tc.get(c); got != tc.want {
+				t.Errorf("codex.%s: %q", tc.name, got)
+			}
+		})
 	}
 }
 
@@ -221,8 +300,8 @@ func TestLoad_rejectsInvalidOpencodeProviders(t *testing.T) {
 			want: "managed by scrutineer",
 		},
 		{
-			name: "harness safety env",
-			yaml: "opencode:\n  providers:\n    groq:\n      pass_env: [OPENCODE_DISABLE_AUTOUPDATE]\n",
+			name: "api key variable",
+			yaml: "opencode:\n  providers:\n    groq:\n      api_key_env: GROQ_API_KEY\n      pass_env: [SCRUTINEER_OPENCODE_API_KEY]\n      egress_allow: [api.groq.com]\n",
 			want: "managed by scrutineer",
 		},
 		{
@@ -260,27 +339,13 @@ func TestLoad_rejectsInvalidOpencodeProviders(t *testing.T) {
 	}
 }
 
-func TestValidateOpencodeRejectsHarnessSafetyEnvironment(t *testing.T) {
+func TestValidateOpencodeRejectsManagedEnvironment(t *testing.T) {
 	for _, name := range []string{
 		"OPENCODE_DISABLE_AUTOUPDATE",
 		"OPENCODE_DISABLE_MODELS_FETCH",
 		"OPENCODE_DISABLE_SHARE",
 		"OPENCODE_PRINT_LOGS",
 		"OPENCODE_LOG_LEVEL",
-	} {
-		t.Run(name, func(t *testing.T) {
-			err := ValidateOpencode(Opencode{Providers: map[string]OpencodeProvider{
-				"groq": {PassEnv: []string{name}, EgressAllow: []string{"api.groq.com"}},
-			}})
-			if err == nil || !strings.Contains(err.Error(), "managed by scrutineer") {
-				t.Fatalf("ValidateOpencode error = %v", err)
-			}
-		})
-	}
-}
-
-func TestValidateOpencodeRejectsManagedProxyEnvironment(t *testing.T) {
-	for _, name := range []string{
 		"HTTPS_PROXY", "https_proxy",
 		"HTTP_PROXY", "http_proxy",
 		"ALL_PROXY", "all_proxy",
@@ -311,6 +376,42 @@ func TestLoad_hostSkills(t *testing.T) {
 	}
 	if len(c.HostSkills) != 0 {
 		t.Errorf("host_skills omitted: %v, want empty", c.HostSkills)
+	}
+}
+
+func TestLoad_allowedHosts(t *testing.T) {
+	c, err := Load(write(t, "allowed_hosts:\n  - scrutineer.internal\n  - Scrutineer-1.Example.com\n  - 10.0.0.5\n  - fd00::5\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"scrutineer.internal", "Scrutineer-1.Example.com", "10.0.0.5", "fd00::5"}; !slices.Equal(c.AllowedHosts, want) {
+		t.Errorf("allowed_hosts = %q, want %q", c.AllowedHosts, want)
+	}
+
+	for _, entry := range []string{"10.0.0.0/8", "scrutineer.internal:8080", "*.example.com", "[fd00::5]", "", "-bad.example"} {
+		_, err := Load(write(t, "allowed_hosts:\n  - '"+entry+"'\n"))
+		if err == nil || !strings.Contains(err.Error(), "allowed_hosts") {
+			t.Errorf("allowed_hosts %q: err = %v, want an allowed_hosts error", entry, err)
+		}
+	}
+}
+
+// allow_remote defaults off and loads alongside allowed_hosts, which keeps
+// its own value: the override lives in the web layer, not in config.
+func TestLoad_allowRemote(t *testing.T) {
+	c, err := Load(write(t, "addr: 0.0.0.0:8080\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AllowRemote {
+		t.Error("allow_remote omitted: got true, want false")
+	}
+	c, err = Load(write(t, "addr: 0.0.0.0:8080\nallow_remote: true\nallowed_hosts:\n  - scrutineer.internal\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.AllowRemote || !slices.Equal(c.AllowedHosts, []string{"scrutineer.internal"}) {
+		t.Errorf("allow_remote = %v, allowed_hosts = %q; want true, [scrutineer.internal]", c.AllowRemote, c.AllowedHosts)
 	}
 }
 
@@ -437,6 +538,24 @@ func TestLoad_rejectsInvalidClone(t *testing.T) {
 	}
 }
 
+func TestLoad_submoduleCredentialURLs(t *testing.T) {
+	c, err := Load(write(t, "submodule_credential_urls:\n  - https://github.com/my-org\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"https://github.com/my-org"}; !slices.Equal(c.SubmoduleCredentialURLs, want) {
+		t.Errorf("submodule_credential_urls = %q, want %q", c.SubmoduleCredentialURLs, want)
+	}
+
+	_, err = Load(write(t, "submodule_credential_urls:\n  - https://user:secret@github.com/my-org\n"))
+	if err == nil {
+		t.Fatal("expected error for credential URL with userinfo")
+	}
+	if !strings.Contains(err.Error(), "submodule_credential_urls") || strings.Contains(err.Error(), "secret") {
+		t.Errorf("error = %v, want the key named and the secret redacted", err)
+	}
+}
+
 func TestValidateRuntime(t *testing.T) {
 	for _, name := range []string{"", "docker", "podman", "apple"} {
 		if err := ValidateRuntime(name); err != nil {
@@ -480,14 +599,25 @@ func TestLoad_rejectsInvalidTheme(t *testing.T) {
 	}
 }
 
-func TestLoad_parsesTheme(t *testing.T) {
-	path := write(t, "theme: catppuccin\n")
-	c, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Theme != "catppuccin" {
-		t.Errorf("theme=%q, want catppuccin", c.Theme)
+func TestLoad_parsesThemeAndEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		get  func(*Config) string
+		want string
+	}{
+		{"theme", "theme: catppuccin\n", func(c *Config) string { return c.Theme }, "catppuccin"},
+		{"effort", "effort: max\n", func(c *Config) string { return c.Effort }, "max"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Load(write(t, tc.yaml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tc.get(c); got != tc.want {
+				t.Errorf("%s=%q, want %q", tc.name, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -509,13 +639,177 @@ func TestLoad_rejectsInvalidEffort(t *testing.T) {
 	}
 }
 
-func TestLoad_parsesEffort(t *testing.T) {
-	path := write(t, "effort: max\n")
-	c, err := Load(path)
+func TestLoad_parsesEgressPolicies(t *testing.T) {
+	c, err := Load(write(t, `
+egress_policies:
+  metadata:
+    allow:
+      - API.Ecosyste.ms:443
+      - "*.example.com:8443"
+`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Effort != "max" {
-		t.Errorf("effort=%q, want max", c.Effort)
+	got := c.EgressPolicies["metadata"].Allow
+	if len(got) != 2 || got[0] != "API.Ecosyste.ms:443" || got[1] != "*.example.com:8443" {
+		t.Errorf("egress_policies.metadata.allow = %v", got)
+	}
+}
+
+func TestLoad_rejectsInvalidEgressPolicies(t *testing.T) {
+	entry := func(e string) string {
+		return "egress_policies:\n  metadata:\n    allow: ['" + e + "']\n"
+	}
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"missing port", entry("api.ecosyste.ms"), "host:port"},
+		{"scheme", entry("https://api.ecosyste.ms:443"), "without a scheme"},
+		{"path", entry("api.ecosyste.ms:443/x"), "without a scheme"},
+		{"userinfo", entry("user@api.ecosyste.ms:443"), "without a scheme"},
+		{"ipv4", entry("10.0.0.1:443"), "IP"},
+		{"ipv4 shorthand", entry("127.1:443"), "IP"},
+		{"ipv6", entry("[::1]:443"), "host:port"},
+		{"bare ipv6", entry("::1:443"), "host:port"},
+		{"localhost", entry("localhost:443"), "local or host"},
+		{"localhost suffix", entry("app.localhost:443"), "local or host"},
+		{"host gateway", entry("Host.Docker.Internal:8080"), "local or host"},
+		{"wildcard covering host gateway", entry("*.docker.internal:443"), "local or host"},
+		{"wildcard internal", entry("*.internal:443"), "local or host"},
+		{"wildcard localhost", entry("*.localhost:443"), "local or host"},
+		{"port zero", entry("api.ecosyste.ms:0"), "invalid port"},
+		{"port range", entry("api.ecosyste.ms:70000"), "invalid port"},
+		{"port text", entry("api.ecosyste.ms:https"), "invalid port"},
+		{"bad host", entry("bad_host.example.com:443"), "DNS hostname"},
+		{"empty skill", "egress_policies:\n  '':\n    allow: ['a.example.com:443']\n", "skill name"},
+		{"empty allow", "egress_policies:\n  metadata:\n    allow: []\n", "at least one"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(write(t, tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load error = %v, want text %q", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), "egress_policies.") && tc.name != "empty skill" {
+				t.Errorf("error %q lacks the egress_policies.<skill>.allow prefix", err)
+			}
+		})
+	}
+}
+
+func TestLoad_parsesScanEgressPolicies(t *testing.T) {
+	c, err := Load(write(t, `
+scan_egress_policies:
+  registries:
+    allow:
+      - registry.npmjs.org:443
+      - "*.pythonhosted.org:443"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := c.ScanEgressPolicies["registries"].Allow
+	if len(got) != 2 || got[0] != "registry.npmjs.org:443" {
+		t.Errorf("scan_egress_policies.registries.allow = %v", got)
+	}
+}
+
+func TestLoad_rejectsInvalidScanEgressPolicies(t *testing.T) {
+	policy := func(name, e string) string {
+		return "scan_egress_policies:\n  " + name + ":\n    allow: ['" + e + "']\n"
+	}
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"empty allow", "scan_egress_policies:\n  net:\n    allow: []\n", "at least one"},
+		{"uppercase name", policy("Net", "a.example.com:443"), "policy name"},
+		{"space in name", policy("'my net'", "a.example.com:443"), "policy name"},
+		{"empty name", policy("''", "a.example.com:443"), "policy name"},
+		{"name too long", policy(strings.Repeat("a", 65), "a.example.com:443"), "policy name"},
+		{"ip literal", policy("net", "10.0.0.1:443"), "IP"},
+		{"missing port", policy("net", "a.example.com"), "host:port"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(write(t, tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load error = %v, want text %q", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), "scan_egress_policies") {
+				t.Errorf("error %q lacks the scan_egress_policies key", err)
+			}
+		})
+	}
+}
+
+func TestLoad_parsesCandidateExperiments(t *testing.T) {
+	prompt := filepath.Join(t.TempDir(), "prompt.md")
+	c, err := Load(write(t, `
+candidate_experiments:
+  opus-trial:
+    skill: security-deep-dive
+    sample_one_in: 10
+    model: claude-opus-4-1
+    effort: high
+    max_cost_usd: 2.5
+    prompt_file: '`+prompt+`'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := CandidateExperiment{Skill: "security-deep-dive", SampleOneIn: 10, Model: "claude-opus-4-1", Effort: "high", MaxCostUSD: 2.5, PromptFile: prompt}
+	if got := c.CandidateExperiments["opus-trial"]; got != want {
+		t.Errorf("candidate_experiments.opus-trial = %+v, want %+v", got, want)
+	}
+}
+
+func TestLoad_rejectsInvalidCandidateExperiments(t *testing.T) {
+	entry := func(name, body string) string {
+		return "candidate_experiments:\n  " + name + ":\n    skill: security-deep-dive\n" + body
+	}
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"bad name", entry("Trial", "    sample_one_in: 1\n    model: m\n"), "candidate_experiments: experiment name"},
+		{"missing skill", "candidate_experiments:\n  trial:\n    sample_one_in: 1\n    model: m\n", "candidate_experiments.trial.skill"},
+		{"missing sample_one_in", entry("trial", "    model: m\n"), "candidate_experiments.trial.sample_one_in"},
+		{"zero sample_one_in", entry("trial", "    sample_one_in: 0\n    model: m\n"), "candidate_experiments.trial.sample_one_in"},
+		{"unknown effort", entry("trial", "    sample_one_in: 1\n    effort: superhigh\n"), "candidate_experiments.trial.effort"},
+		{"nan max_cost_usd", entry("trial", "    sample_one_in: 1\n    model: m\n    max_cost_usd: .nan\n"), "candidate_experiments.trial.max_cost_usd"},
+		{"infinite max_cost_usd", entry("trial", "    sample_one_in: 1\n    model: m\n    max_cost_usd: .inf\n"), "candidate_experiments.trial.max_cost_usd"},
+		{"negative max_cost_usd", entry("trial", "    sample_one_in: 1\n    model: m\n    max_cost_usd: -1\n"), "candidate_experiments.trial.max_cost_usd"},
+		{"relative prompt_file", entry("trial", "    sample_one_in: 1\n    prompt_file: prompt.md\n"), "candidate_experiments.trial.prompt_file"},
+		{"nothing varied", entry("trial", "    sample_one_in: 1\n"), "candidate_experiments.trial.model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(write(t, tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load error = %v, want text %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateOSSScannerRegistry(t *testing.T) {
+	for _, s := range []string{"", "https://github.com/anthropics/oss-scanner"} {
+		if err := ValidateOSSScannerRegistry(s); err != nil {
+			t.Errorf("ValidateOSSScannerRegistry(%q) = %v, want nil", s, err)
+		}
+	}
+	for _, s := range []string{"http://github.com/x/y", "https://", "https://user:pw@github.com/x/y", "/local/path", "git@github.com:x/y.git"} {
+		if err := ValidateOSSScannerRegistry(s); err == nil {
+			t.Errorf("ValidateOSSScannerRegistry(%q) = nil, want error", s)
+		}
+	}
+}
+
+func TestLoad_rejectsInvalidOSSScannerRegistry(t *testing.T) {
+	path := write(t, "oss_scanner_registry: http://example.com/x\n")
+	if _, err := Load(path); err == nil {
+		t.Error("expected error for non-https registry")
 	}
 }

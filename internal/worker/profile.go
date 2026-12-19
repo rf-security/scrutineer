@@ -17,9 +17,11 @@ import (
 
 // Internal selector category names that BriefMatch.Category can reference.
 // package_manager and language map to brief's top-level package_managers and
-// languages arrays; everything else is a key under brief's tools object.
+// languages arrays; manifest selects a root manifest's ecosystem.
+// Other categories are keys under brief's tools object.
 const (
 	briefPackageManager  = "package_manager"
+	briefManifest        = "manifest"
 	briefLanguage        = "language"
 	briefBuild           = "build"
 	briefNativeExtension = "native_extension"
@@ -125,8 +127,11 @@ var builtinProfiles = []Profile{
 		FallbackProfile: "ruby",
 		Detect:          []BriefMatch{{briefBuild, []string{"Rails"}}},
 	},
-	{Name: "ruby", Detect: pm("Bundler")},
-	{Name: "node", Detect: pm("npm", "pnpm", "Yarn", "Bun")},
+	{Name: "ruby", Detect: pm("Bundler", "RubyGems")},
+	{Name: "node", Detect: []BriefMatch{
+		{briefPackageManager, []string{"npm", "pnpm", "Yarn", "Bun"}},
+		{briefManifest, []string{"npm"}},
+	}},
 	{
 		// Before python: brief's setuptools-Extension detector keys on
 		// setup.py declaring Extension()/ext_modules or a .pyx file, so
@@ -150,6 +155,15 @@ var builtinProfiles = []Profile{
 			{briefPackageManager, []string{"sbt"}},
 			{briefLanguage, []string{"Scala"}},
 		},
+	},
+	{
+		// Before java: a Kotlin build reports Gradle plus Kotlin as the
+		// dominant language. There is no Kotlin-specific package manager,
+		// so the language selector is the only route in.
+		Name:            "kotlin",
+		BaseProfile:     "java",
+		FallbackProfile: "java",
+		Detect:          []BriefMatch{{briefLanguage, []string{"Kotlin"}}},
 	},
 	{Name: "java", Detect: pm("Maven", "Gradle")},
 	{Name: "dotnet", Detect: pm("NuGet", "dotnet CLI")},
@@ -257,6 +271,11 @@ func briefDetections(out []byte) map[string]map[string]bool {
 		PackageManagers []detection            `json:"package_managers"`
 		Languages       []detection            `json:"languages"`
 		Tools           map[string][]detection `json:"tools"`
+		Manifests       []struct {
+			Ecosystem string `json:"ecosystem"`
+			Path      string `json:"path"`
+			Kind      string `json:"kind"`
+		} `json:"manifests"`
 	}
 	_ = json.Unmarshal(out, &r)
 	det := map[string]map[string]bool{}
@@ -271,6 +290,12 @@ func briefDetections(out []byte) map[string]map[string]bool {
 	}
 	for _, d := range r.PackageManagers {
 		add(briefPackageManager, d.Name)
+	}
+	for _, m := range r.Manifests {
+		// Nested frontend packages must not select a runner for their parent.
+		if m.Kind == "manifest" && m.Path == "package.json" {
+			add(briefManifest, m.Ecosystem)
+		}
 	}
 	for _, d := range r.Languages {
 		// Skip data/markup/prose entries the same way parseRepoOverviewOutput
@@ -323,31 +348,41 @@ func (p Profile) matches(det map[string]map[string]bool) bool {
 // --selinux setting so the read-only /src mount is relabeled (":ro,z")
 // on an SELinux host, just like the real scan's /work mount.
 func DetectProfile(ctx context.Context, rt ContainerRuntime, runnerImage, srcDir string, relabel bool) Profile {
-	absSrc, err := filepath.Abs(srcDir)
+	out, err := runBrief(ctx, rt, runnerImage, srcDir, relabel)
 	if err != nil {
 		return Profile{}
 	}
+	return matchProfile(out)
+}
+
+func runBrief(ctx context.Context, rt ContainerRuntime, runnerImage, srcDir string, relabel bool) ([]byte, error) {
+	absSrc, err := filepath.Abs(srcDir)
+	if err != nil {
+		return nil, err
+	}
 	args := runtimeRunArgs(rt, "--rm",
 		"--network", "none",
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+	)
+	args = append(args, containerUserArgs()...)
+	args = append(args,
 		"-v", bindMount(absSrc, "/src", relabel, "ro"),
 		"--entrypoint", "brief",
 		runnerImage, "/src",
 	)
 	cmd := exec.CommandContext(ctx, runtimeBin(rt), args...)
-	out, err := cmd.Output()
-	if err != nil {
-		// A brief failure degrades to the default runner image; the scan
-		// still runs, without profile-specific tooling.
-		return Profile{}
-	}
-	return matchProfile(out)
+	return cmd.Output()
 }
 
 // ErrNoProfilesDir is returned by EnsureImage when the worker has no
 // configured docker/profiles/ directory (e.g. tests, or a misconfigured
 // deployment). The caller falls back to the default runner image.
 var ErrNoProfilesDir = errors.New("profiles dir not configured")
+
+// profileBuildTimeout caps one profile `docker build`. Sized for the heaviest
+// from-source profile; var so the integration tests lower it.
+var profileBuildTimeout = 30 * time.Minute
+
+const profileDigestTimeout = 15 * time.Second
 
 // profileBuildLocks serialises the image build per tag. Two scans
 // that both detect the same profile must not race on the local image
@@ -468,7 +503,9 @@ func (p Profile) EnsureImage(ctx context.Context, rt ContainerRuntime, profilesD
 			return "", fmt.Errorf("profile %s: build base %s: %w", p.Name, p.BaseProfile, err)
 		}
 	} else {
-		baseDigest = resolveBaseDigest(ctx, rt, runnerImage)
+		digestCtx, cancel := context.WithTimeout(ctx, profileDigestTimeout)
+		baseDigest = resolveBaseDigest(digestCtx, rt, runnerImage)
+		cancel()
 	}
 
 	dockerfile := filepath.Join(profilesDir, p.Name, "Dockerfile")
@@ -504,8 +541,13 @@ func (p Profile) EnsureImage(ctx context.Context, rt ContainerRuntime, profilesD
 	emit(Event{Kind: KindText, Text: "profile: building " + tag + " (first build can take several minutes)"})
 	start := time.Now()
 	args := profileBuildArgs(p, tag, dockerfile, filepath.Join(profilesDir, p.Name), baseImage, baseDigest)
-	cmd := exec.CommandContext(ctx, runtimeBin(rt), args...)
+	buildCtx, cancel := context.WithTimeout(ctx, profileBuildTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(buildCtx, runtimeBin(rt), args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() == nil && errors.Is(buildCtx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("timed out after %s: %w", profileBuildTimeout, err)
+		}
 		return "", fmt.Errorf("%s build %s: %w\n%s", runtimeBin(rt), tag, err, out)
 	}
 	emit(Event{Kind: KindText, Text: "profile: built " + tag + " in " + time.Since(start).Round(time.Second).String()})

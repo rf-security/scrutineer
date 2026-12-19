@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"scrutineer/internal/db"
 	"scrutineer/internal/httpx"
 )
 
@@ -225,7 +226,7 @@ func (s *Server) repoOrgImport(w http.ResponseWriter, r *http.Request) {
 		if input.Owner != "" {
 			landingOwner = input.Owner
 		}
-		_, isNew, err := s.createOrTriageRepo(r.Context(), input, r.FormValue("model"), true)
+		_, isNew, err := s.createOrTriageRepo(r.Context(), input, r.FormValue("model"), true, db.RepositoryOriginUser)
 		if err != nil {
 			invalid = append(invalid, repo.FullName)
 			continue
@@ -256,7 +257,7 @@ func (s *Server) repoOrgImport(w http.ResponseWriter, r *http.Request) {
 // confirmation panel; plain form posts fall back to the no-JS confirm page.
 func (s *Server) orgImportConfirm(w http.ResponseWriter, r *http.Request, p OrgImportPreview) {
 	if !isHX(r) {
-		s.render(w, r, "repo_new.html", map[string]any{"OrgConfirm": p})
+		s.render(w, r, "repo_new.html", map[string]any{"OrgConfirm": p, pageTitleKey: "Confirm import"})
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

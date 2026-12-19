@@ -13,8 +13,7 @@ import (
 // A caller on the host -- the browser UI, curl, a tool discovering the API --
 // gets it unauthenticated. It has no running scan to borrow a bearer token
 // from, so requiring one would defeat the point of serving the spec at all;
-// the Host check is what keeps a DNS-rebound browser out, the same boundary
-// the /api/v1 export surface relies on (see threatmodel.md).
+// the Host check is what keeps a DNS-rebound browser out (see threatmodel.md).
 //
 // A skill inside the runner container cannot satisfy that check. context.json
 // advertises the runtime's host endpoint (host.docker.internal for
@@ -30,10 +29,10 @@ import (
 // discloses anything a reader could not fetch from GitHub.
 func (s *Server) openAPISpecHandler() http.Handler {
 	spec := http.HandlerFunc(s.openAPISpec)
-	fromHost := securityHeaders(s.AllowRemote, spec)
+	fromHost := s.securityHeaders(spec)
 	fromContainer := s.apiAuth(spec)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if localHost(r.Host) {
+		if s.allowedHost(r.Host) {
 			fromHost.ServeHTTP(w, r)
 			return
 		}

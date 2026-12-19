@@ -1,23 +1,119 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
 )
 
 const (
-	AuditSubjectScan = "scan"
+	AuditSubjectScan       = "scan"
+	AuditSubjectFinding    = "finding"
+	AuditSubjectRepository = "repository"
 
-	AuditEventScanStarted   = "scan.started"
-	AuditEventScanFinished  = "scan.finished"
-	AuditEventScanFailed    = "scan.failed"
-	AuditEventScanCancelled = "scan.cancelled"
-	AuditEventScanPaused    = "scan.paused"
+	AuditEventRepositoryCreated = "repo.created"
+	AuditEventRepositoryDeleted = "repo.deleted"
+
+	AuditEventFindingStatusChanged   = "finding.status_changed"
+	AuditEventFindingSeverityChanged = "finding.severity_changed"
+	AuditEventFindingLabelsChanged   = "finding.labels_changed"
+
+	AuditEventScanStarted             = "scan.started"
+	AuditEventScanFinished            = "scan.finished"
+	AuditEventScanFailed              = "scan.failed"
+	AuditEventScanCancelled           = "scan.cancelled"
+	AuditEventScanPaused              = "scan.paused"
+	AuditEventScanRetryRequested      = "scan.retry_requested"
+	AuditEventScanRetryEnqueueFailed  = "scan.retry_enqueue_failed"
+	AuditEventScanResumeRequested     = "scan.resume_requested"
+	AuditEventScanResumeEnqueueFailed = "scan.resume_enqueue_failed"
+	AuditEventScanCancelRequested     = "scan.cancel_requested"
+
+	AuditEventDisclosureRequested             = "disclosure.requested"
+	AuditEventDisclosureVINCESubmitted        = "disclosure.vince_submitted"
+	AuditEventDisclosureAkritesSubmitted      = "disclosure.akrites_submitted"
+	AuditEventDisclosurePVRSubmitted          = "disclosure.pvr_submitted"
+	AuditEventDisclosureDraftUpdated          = "disclosure.draft_updated"
+	AuditEventDisclosureCommunicationRecorded = "disclosure.communication_recorded"
+	AuditEventDisclosureChannelChanged        = "disclosure.channel_changed"
 )
+
+// AuditKeyRepositoryID is the payload key audit events use for the repository
+// they belong to.
+const AuditKeyRepositoryID = "repository_id"
+
+type auditScanKey struct{}
+
+type auditScanActor struct {
+	ID        uint
+	SkillName string
+}
+
+// WithAuditScan carries authenticated scan attribution without retaining its token.
+// It overrides caller-supplied actor text for finding audit events only.
+func WithAuditScan(ctx context.Context, scanID uint, skillName string) context.Context {
+	return context.WithValue(ctx, auditScanKey{}, auditScanActor{ID: scanID, SkillName: skillName})
+}
+
+// AuditScanAttribution attributes an event to the authenticated scan carried
+// by ctx. It adds scan_id and skill_name to payload and returns the actor text
+// that replaces by. Without a scan in ctx it returns by unchanged.
+func AuditScanAttribution(ctx context.Context, by string, payload map[string]any) string {
+	scan, ok := ctx.Value(auditScanKey{}).(auditScanActor)
+	if !ok {
+		return by
+	}
+	payload["scan_id"] = scan.ID
+	payload["skill_name"] = scan.SkillName
+	if scan.SkillName != "" {
+		return fmt.Sprintf("%s (scan %d)", scan.SkillName, scan.ID)
+	}
+	return fmt.Sprintf("scan %d", scan.ID)
+}
+
+// findingMutationPayload builds the event for a finding field write. The
+// disclosure draft is free text, so only its length before and after is kept.
+func findingMutationPayload(finding *Finding, field string, oldValue, newValue any) (string, map[string]any, bool) {
+	payload := map[string]any{AuditKeyRepositoryID: finding.RepositoryID, "field": field}
+	switch field {
+	case "status":
+		payload["old_value"], payload["new_value"] = oldValue, newValue
+		return AuditEventFindingStatusChanged, payload, true
+	case "severity":
+		payload["old_value"], payload["new_value"] = oldValue, newValue
+		return AuditEventFindingSeverityChanged, payload, true
+	case "labels":
+		payload["old_value"], payload["new_value"] = oldValue, newValue
+		return AuditEventFindingLabelsChanged, payload, true
+	case "disclosure_draft":
+		payload["old_length"], payload["new_length"] = runeLength(oldValue), runeLength(newValue)
+		return AuditEventDisclosureDraftUpdated, payload, true
+	default:
+		return "", nil, false
+	}
+}
+
+func runeLength(v any) int {
+	s, _ := v.(string)
+	return utf8.RuneCountInString(s)
+}
+
+func logFindingMutation(tx *gorm.DB, finding *Finding, field string, oldValue, newValue any, source FindingSource, by string) error {
+	kind, payload, ok := findingMutationPayload(finding, field, oldValue, newValue)
+	if !ok {
+		return nil
+	}
+	by = AuditScanAttribution(tx.Statement.Context, by, payload)
+	return LogEvent(tx, AuditEventInput{
+		Kind: kind, SubjectType: AuditSubjectFinding, SubjectID: finding.ID,
+		Source: source, Actor: by, Payload: payload,
+	})
+}
 
 // AuditEventInput is the write-only form of AuditEvent. Payload is marshaled
 // by LogEvent so callers cannot persist malformed JSON accidentally.

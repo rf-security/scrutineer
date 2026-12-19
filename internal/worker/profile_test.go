@@ -90,6 +90,11 @@ func TestMatchProfile(t *testing.T) {
 		{"composer case-insensitive", briefJSON("package_manager:composer"), "php"},
 		{"bundler matches ruby", briefJSON("package_manager:Bundler"), "ruby"},
 		{"bundler case-insensitive", briefJSON("package_manager:bundler"), "ruby"},
+		{"RubyGems matches ruby", briefJSON("package_manager:RubyGems"), "ruby"},
+		{"RubyGems case-insensitive", briefJSON("package_manager:rubygems"), "ruby"},
+		{"RubyGems with secondary Ruby matches ruby", `{"package_managers":[{"name":"RubyGems"}],"languages":[{"name":"Python"},{"name":"Ruby"}]}`, "ruby"},
+		{"RubyGems native extension matches ruby-ext", briefJSON("package_manager:RubyGems", "native_extension:mkmf"), "ruby-ext"},
+		{"RubyGems Rails app matches ruby-rails", briefJSON("package_manager:RubyGems", "build:Rails"), "ruby-rails"},
 		{"npm matches node", briefJSON("package_manager:npm"), "node"},
 		{"pnpm matches node", briefJSON("package_manager:pnpm"), "node"},
 		{"yarn matches node", briefJSON("package_manager:Yarn"), "node"},
@@ -155,6 +160,7 @@ func TestMatchProfile(t *testing.T) {
 
 		// language fallbacks
 		{"Scala language matches scala (belt-and-braces for a *.scala-only checkout)", briefJSON("language:Scala"), "scala"},
+		{"Kotlin language matches kotlin", briefJSON("language:Kotlin"), "kotlin"},
 		{"Perl language matches perl (belt-and-braces for a *.pl-only dist)", briefJSON("language:Perl"), "perl"},
 		{"C language matches c-cpp", briefJSON("language:C"), "c-cpp"},
 		{"C++ language matches c-cpp", briefJSON("language:C++"), "c-cpp"},
@@ -233,6 +239,19 @@ func TestMatchProfile(t *testing.T) {
 			"Gradle + Scala language picks scala over java",
 			briefJSON("package_manager:Gradle", "language:Scala"),
 			"scala",
+		},
+		{
+			"Gradle + Kotlin language picks kotlin over java",
+			briefJSON("package_manager:Gradle", "language:Kotlin"),
+			"kotlin",
+		},
+		{
+			// A Java-majority project with a build.gradle.kts and a few *.kt
+			// files reports Java as the dominant language, so the Kotlin
+			// language selector must not fire and Gradle routes to java.
+			"Java-dominant repo with secondary Kotlin picks java",
+			`{"languages":[{"name":"Java","category":"language"},{"name":"Kotlin","category":"language"}],"package_managers":[{"name":"Gradle"}]}`,
+			"java",
 		},
 
 		// no-match cases
@@ -497,32 +516,50 @@ func assertProfileChainAcyclic(t *testing.T, kind string, next func(Profile) str
 	}
 }
 
-func TestRepoShipsProfileDockerfiles(t *testing.T) {
+func TestRepoShipsProfileFiles(t *testing.T) {
 	wd, _ := os.Getwd()
 	repoRoot := filepath.Join(wd, "..", "..")
-	for _, p := range builtinProfiles {
-		path := filepath.Join(repoRoot, "docker", "profiles", p.Name, "Dockerfile")
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("expected %s profile Dockerfile to exist: %v", p.Name, err)
+	for _, name := range []string{
+		"Dockerfile",
+		// This row keeps the language profiles honest about the
+		// per-container PROFILE.md they advertise. The runtime treats PROFILE.md
+		// as optional (a profile without one simply gets no orientation injected
+		// at scan time), but every shipped profile documents specifics the agent
+		// needs to behave correctly, so the test requires one per registered
+		// profile. Iterating builtinProfiles rather than a hand-kept list keeps
+		// this test out of the conflict path when a profile is added.
+		"PROFILE.md",
+	} {
+		for _, p := range builtinProfiles {
+			path := filepath.Join(repoRoot, "docker", "profiles", p.Name, name)
+			if _, err := os.Stat(path); err != nil {
+				t.Errorf("expected %s profile %s to exist: %v", p.Name, name, err)
+			}
 		}
 	}
 }
 
-// TestProfileGuidesShip keeps the language profiles honest about the
-// per-container PROFILE.md they advertise. The runtime treats PROFILE.md
-// as optional (a profile without one simply gets no orientation injected
-// at scan time), but every shipped profile documents specifics the agent
-// needs to behave correctly, so the test requires one per registered
-// profile. Iterating builtinProfiles rather than a hand-kept list keeps
-// this test out of the conflict path when a profile is added.
-func TestProfileGuidesShip(t *testing.T) {
-	wd, _ := os.Getwd()
-	repoRoot := filepath.Join(wd, "..", "..")
-	for _, p := range builtinProfiles {
-		guide := filepath.Join(repoRoot, "docker", "profiles", p.Name, "PROFILE.md")
-		if _, err := os.Stat(guide); err != nil {
-			t.Errorf("expected %s profile PROFILE.md to exist: %v", p.Name, err)
-		}
+func TestEnsureImage_buildErrorIncludesOutput(t *testing.T) {
+	bin := t.TempDir()
+	rt := writeFakeBin(t, bin, "runtime", `#!/bin/sh
+case "$1" in
+  image) exit 1 ;;
+  build) echo "step 7/9: apt-get stalled on deb.debian.org"; exit 1 ;;
+esac
+`)
+	profiles := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(profiles, "node"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profiles, "node", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Profile{Name: "node"}.EnsureImage(context.Background(), ContainerRuntime{Bin: rt}, profiles, "", func(Event) {})
+	if err == nil {
+		t.Fatal("expected build error, got nil")
+	}
+	if !strings.Contains(err.Error(), "apt-get stalled on deb.debian.org") {
+		t.Errorf("build output not in error: %v", err)
 	}
 }
 

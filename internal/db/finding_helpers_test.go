@@ -17,11 +17,23 @@ const severityField = "severity"
 
 func newTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	gdb, err := Open(filepath.Join(t.TempDir(), "t.db"))
+	gdb, err := Open(filepath.Join(t.TempDir(), "t.db") + "?_pragma=synchronous(OFF)")
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeOnCleanup(t, gdb)
 	return gdb
+}
+
+// closeOnCleanup closes gdb before TempDir is removed: Windows refuses to
+// delete a database file that still has an open handle.
+func closeOnCleanup(t *testing.T, gdb *gorm.DB) {
+	t.Helper()
+	t.Cleanup(func() {
+		if sqldb, _ := gdb.DB(); sqldb != nil {
+			_ = sqldb.Close()
+		}
+	})
 }
 
 func seedFinding(t *testing.T, gdb *gorm.DB) Finding {
@@ -334,20 +346,6 @@ func TestWriteFindingField_logsHistory(t *testing.T) {
 	h := history[0]
 	if h.Field != severityField || h.OldValue != "High" || h.NewValue != "Critical" || h.Source != SourceAnalyst || h.By != "me" {
 		t.Errorf("history row: %+v", h)
-	}
-}
-
-func TestWriteFindingField_noOpWhenUnchanged(t *testing.T) {
-	gdb := newTestDB(t)
-	f := seedFinding(t, gdb)
-
-	if err := WriteFindingField(gdb, f.ID, severityField, "High", SourceAnalyst, ""); err != nil {
-		t.Fatal(err)
-	}
-	var count int64
-	gdb.Model(&FindingHistory{}).Where("finding_id = ?", f.ID).Count(&count)
-	if count != 0 {
-		t.Errorf("history rows = %d, want 0", count)
 	}
 }
 
@@ -921,7 +919,7 @@ func TestAddFindingCommunication(t *testing.T) {
 	f := seedFinding(t, gdb)
 
 	at := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
-	c, err := AddFindingCommunication(gdb, f.ID, "email", "outbound", "alice", "sent disclosure", "patch", at)
+	c, err := AddFindingCommunication(gdb, f.ID, "email", "outbound", "alice", "sent disclosure", "patch", at, SourceAnalyst)
 	if err != nil {
 		t.Fatalf("AddFindingCommunication: %v", err)
 	}
@@ -930,7 +928,7 @@ func TestAddFindingCommunication(t *testing.T) {
 	}
 
 	// Zero At defaults to now.
-	c2, err := AddFindingCommunication(gdb, f.ID, "github", "inbound", "bot", "ack", "", time.Time{})
+	c2, err := AddFindingCommunication(gdb, f.ID, "github", "inbound", "bot", "ack", "", time.Time{}, SourceAnalyst)
 	if err != nil {
 		t.Fatalf("AddFindingCommunication (zero at): %v", err)
 	}
@@ -992,29 +990,6 @@ func TestAddFindingNote_rejectsEmpty(t *testing.T) {
 	f := seedFinding(t, gdb)
 	if _, err := AddFindingNote(gdb, f.ID, "   ", ""); err == nil {
 		t.Error("expected error on empty note")
-	}
-}
-
-func TestSetFindingLabels_replacesSet(t *testing.T) {
-	gdb := newTestDB(t)
-	f := seedFinding(t, gdb)
-
-	if err := SetFindingLabels(gdb, f.ID, []string{"wontfix", "needs-info"}); err != nil {
-		t.Fatal(err)
-	}
-	var refreshed Finding
-	gdb.Preload("Labels").First(&refreshed, f.ID)
-	if len(refreshed.Labels) != 2 {
-		t.Fatalf("labels len = %d, want 2", len(refreshed.Labels))
-	}
-
-	if err := SetFindingLabels(gdb, f.ID, []string{"duplicate"}); err != nil {
-		t.Fatal(err)
-	}
-	var again Finding
-	gdb.Preload("Labels").First(&again, f.ID)
-	if len(again.Labels) != 1 || again.Labels[0].Name != "duplicate" {
-		t.Errorf("expected only duplicate label, got %+v", again.Labels)
 	}
 }
 

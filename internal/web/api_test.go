@@ -36,7 +36,7 @@ func runSkillAPIJSON(t *testing.T, s *Server, repo db.Repository, scan db.Scan, 
 	t.Helper()
 	path := "/api/repositories/" + strconv.FormatUint(uint64(repo.ID), 10) + "/skills/" + skillName + "/run"
 	r := httptest.NewRequest("POST", path, strings.NewReader(body))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -55,7 +55,7 @@ func TestAPIListCNAs(t *testing.T) {
 
 	get := func(q string) []map[string]any {
 		r := httptest.NewRequest("GET", "/api/cnas"+q, nil)
-		r.Host = testHost
+		asOperator(r)
 		r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
@@ -85,7 +85,7 @@ func TestAPIRejectsMissingBearer(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	r := httptest.NewRequest("GET", "/api/repositories/1", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 401 {
@@ -103,7 +103,7 @@ func TestAPIRejectsCrossRepoAccess(t *testing.T) {
 	s.DB.Create(&other)
 
 	r := httptest.NewRequest("GET", "/api/repositories/"+strconv.FormatUint(uint64(other.ID), 10), nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -112,7 +112,7 @@ func TestAPIRejectsCrossRepoAccess(t *testing.T) {
 	}
 }
 
-func TestAPIGetRepository_includesPostureFields(t *testing.T) {
+func TestAPIGetRepository_includesPostureFieldsAndOrigin(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	repo, scan := seedRunningScan(t, s)
@@ -120,11 +120,13 @@ func TestAPIGetRepository_includesPostureFields(t *testing.T) {
 	s.DB.Model(&repo).Updates(map[string]any{
 		"posture":         "partial",
 		"posture_summary": "SECURITY.md present, PVR disabled",
+		"baseline_level":  2,
 		"health":          db.RepositoryHealthZombie,
+		"origin":          db.RepositoryOriginDependency,
 	})
 
 	r := httptest.NewRequest("GET", "/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10), nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -141,8 +143,14 @@ func TestAPIGetRepository_includesPostureFields(t *testing.T) {
 	if body["posture_summary"] != "SECURITY.md present, PVR disabled" {
 		t.Errorf("posture_summary = %v", body["posture_summary"])
 	}
+	if body["baseline_level"] != float64(2) {
+		t.Errorf("baseline_level = %v, want 2", body["baseline_level"])
+	}
 	if body["health"] != "zombie" {
 		t.Errorf("health = %v, want zombie", body["health"])
+	}
+	if body["origin"] != db.RepositoryOriginDependency {
+		t.Errorf("origin = %v, want dependency", body["origin"])
 	}
 }
 
@@ -173,7 +181,7 @@ func TestAPIListsTypedReads(t *testing.T) {
 	}
 	for path, want := range cases {
 		r := httptest.NewRequest("GET", replaceID(path, repo.ID), nil)
-		r.Host = testHost
+		asOperator(r)
 		r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
@@ -202,7 +210,7 @@ func TestAPIListPackages_subPathAttribution(t *testing.T) {
 	s.DB.Create(&db.Package{RepositoryID: repo.ID, Name: "railties", Ecosystem: "rubygems"}) // repo-level, unlinked
 
 	r := httptest.NewRequest("GET", "/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/packages", nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -232,7 +240,7 @@ func TestAPIPatchRepositoryFork(t *testing.T) {
 
 	r := httptest.NewRequest("PATCH", "/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10),
 		strings.NewReader(`{"fork":"fork-central/x"}`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -246,7 +254,7 @@ func TestAPIPatchRepositoryFork(t *testing.T) {
 	}
 
 	r = httptest.NewRequest("GET", "/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10), nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -266,7 +274,7 @@ func TestAPIPatchRepositoryRejectsOtherRepo(t *testing.T) {
 
 	r := httptest.NewRequest("PATCH", "/api/repositories/"+strconv.FormatUint(uint64(other.ID), 10),
 		strings.NewReader(`{"fork":"fork-central/y"}`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -282,7 +290,7 @@ func TestAPIPatchRepositoryRejectsEmptyBody(t *testing.T) {
 
 	r := httptest.NewRequest("PATCH", "/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10),
 		strings.NewReader(`{}`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -298,7 +306,7 @@ func TestAPIPatchRepositoryRejectsInvalidJSON(t *testing.T) {
 
 	r := httptest.NewRequest("PATCH", "/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10),
 		strings.NewReader(`not json`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -320,7 +328,7 @@ func TestAPIFindingReadsAndFilters(t *testing.T) {
 	repo, scan := seedRunningScan(t, s)
 	get := func(q string) []map[string]any {
 		r := httptest.NewRequest("GET", fmt.Sprintf("/api/repositories/%d/findings%s", repo.ID, q), nil)
-		r.Host = testHost
+		asOperator(r)
 		r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
@@ -414,7 +422,7 @@ func TestAPIFindingReadsAndFilters(t *testing.T) {
 		Report:              criticReportFixture,
 	})
 	r := httptest.NewRequest("GET", "/api/findings/"+toString(fid), nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -447,6 +455,60 @@ func TestAPIFindingReadsAndFilters(t *testing.T) {
 	}
 }
 
+func TestAPIListFindingsSubPath(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo, scan := seedRunningScan(t, s)
+	for _, finding := range []db.Finding{
+		{ScanID: scan.ID, RepositoryID: repo.ID, FindingID: "sub", SubPath: "services/api"},
+		{ScanID: scan.ID, RepositoryID: repo.ID, FindingID: "root"},
+	} {
+		s.DB.Create(&finding)
+	}
+	otherRepo := db.Repository{URL: "https://example.com/other", Name: "other"}
+	s.DB.Create(&otherRepo)
+	s.DB.Create(&db.Finding{ScanID: scan.ID, RepositoryID: otherRepo.ID, FindingID: "other-root"})
+
+	for _, tc := range []struct {
+		query    string
+		wantIDs  []string
+		wantPath string
+	}{
+		{query: "", wantIDs: []string{"root", "sub"}},
+		{query: "?sub_path=services%2Fapi", wantIDs: []string{"sub"}, wantPath: "services/api"},
+		{query: "?sub_path=.", wantIDs: []string{"root"}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			r := httptest.NewRequest("GET", fmt.Sprintf("/api/repositories/%d/findings%s", repo.ID, tc.query), nil)
+			asOperator(r)
+			r.Header.Set("Authorization", "Bearer "+scan.APIToken)
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body.String())
+			}
+			var rows []map[string]any
+			if err := json.NewDecoder(w.Body).Decode(&rows); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if len(rows) != len(tc.wantIDs) {
+				t.Fatalf("findings: got %+v, want IDs %v", rows, tc.wantIDs)
+			}
+			for i, row := range rows {
+				if row["finding_id"] != tc.wantIDs[i] {
+					t.Errorf("finding %d: got %+v, want ID %q", i, row, tc.wantIDs[i])
+				}
+				if tc.query != "" && row["sub_path"] != tc.wantPath {
+					t.Errorf("finding %d: got sub_path %v, want %q", i, row["sub_path"], tc.wantPath)
+				}
+				if _, ok := row["sub_path"]; !ok {
+					t.Errorf("finding %d missing sub_path: %+v", i, row)
+				}
+			}
+		})
+	}
+}
+
 func TestAPIListDependencyFindings(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
@@ -472,7 +534,7 @@ func TestAPIListDependencyFindings(t *testing.T) {
 	s.DB.Create(&db.Finding{ScanID: scan.ID, RepositoryID: app.ID, Title: "self", Severity: sevHigh, Status: db.FindingNew})
 
 	r := httptest.NewRequest("GET", "/api/repositories/"+strconv.FormatUint(uint64(app.ID), 10)+"/dependency-findings", nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -498,7 +560,7 @@ func TestAPIListDependencyFindings(t *testing.T) {
 
 	// Severity filter
 	r = httptest.NewRequest("GET", "/api/repositories/"+strconv.FormatUint(uint64(app.ID), 10)+"/dependency-findings?severity=High", nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -524,6 +586,7 @@ func TestDependencyFindings_excludesUnpublishedCrossRepo(t *testing.T) {
 		{db.FindingPublished, true},
 		{db.FindingRejected, false},
 		{db.FindingDuplicate, false},
+		{db.FindingNotSecurity, false},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.status), func(t *testing.T) {
@@ -549,7 +612,7 @@ func TestDependencyFindings_excludesUnpublishedCrossRepo(t *testing.T) {
 			path := "/api/repositories/" + strconv.FormatUint(uint64(app.ID), 10) +
 				"/dependency-findings"
 			r := httptest.NewRequest(http.MethodGet, path, nil)
-			r.Host = testHost
+			asOperator(r)
 			r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 			w := httptest.NewRecorder()
 			s.Handler().ServeHTTP(w, r)
@@ -589,7 +652,7 @@ func TestAPIRunSkill_profileOverridePersists(t *testing.T) {
 
 	path := "/api/repositories/" + strconv.FormatUint(uint64(repo.ID), 10) + "/skills/metadata/run"
 	r := httptest.NewRequest("POST", path, strings.NewReader(`{"profile":"php"}`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -617,7 +680,7 @@ func TestAPIRunSkill_diffRescanOptionsPersist(t *testing.T) {
 	body := fmt.Sprintf(`{"rescan_mode":"diff","baseline_scan_id":%d}`, baseline.ID)
 	path := "/api/repositories/" + strconv.FormatUint(uint64(repo.ID), 10) + "/skills/metadata/run"
 	r := httptest.NewRequest("POST", path, strings.NewReader(body))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -683,7 +746,7 @@ func TestAPIRunSkill_emptyBodyStillEnqueues(t *testing.T) {
 
 	path := "/api/repositories/" + strconv.FormatUint(uint64(repo.ID), 10) + "/skills/metadata/run"
 	r := httptest.NewRequest("POST", path, nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -723,16 +786,44 @@ func TestAPIRunSkill_deduplicatesEquivalentOpenScan(t *testing.T) {
 func TestAPIRunSkill_enforcesRepositoryOpenScanLimit(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
+	assertRepositoryOpenScanLimit(t, s, DefaultMaxAgentAPIOpenScansPerRepository)
+}
+
+func TestAPIRunSkill_enforcesConfiguredRepositoryOpenScanLimit(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	s.MaxAgentAPIOpenScansPerRepository = 3
+	assertRepositoryOpenScanLimit(t, s, 3)
+}
+
+const apiEnqueuedBelowLimit = 2
+
+// assertRepositoryOpenScanLimit fills repo to limit open scans and requires the next enqueue to get 429.
+func assertRepositoryOpenScanLimit(t *testing.T, s *Server, limit int) {
+	t.Helper()
+	if limit < apiEnqueuedBelowLimit+1 {
+		t.Fatalf("limit %d too small to exercise %d API enqueues", limit, apiEnqueuedBelowLimit)
+	}
 	repo, scan := seedRunningScan(t, s)
 
-	// The authenticated parent is already one open scan. Fill the remaining
-	// slots with different work so the target request reaches the repo cap,
-	// not the equivalent-scan guard.
-	for i := 1; i < maxAgentAPIOpenScansPerRepository; i++ {
+	// The authenticated parent is already one open scan. Seed the slots below
+	// the API-enqueued ones with different work; distinct skills keep every
+	// request clear of the equivalent-scan guard so only the cap can refuse.
+	for i := 1; i < limit-apiEnqueuedBelowLimit; i++ {
 		s.DB.Create(&db.Scan{RepositoryID: repo.ID, Kind: worker.JobSkill, Status: db.ScanQueued})
 	}
-	skill := db.Skill{Name: "metadata", Description: "m", Body: "b", OutputFile: "report.json", Version: 1, Active: true, Source: "ui"}
-	s.DB.Create(&skill)
+	newSkill := func(name string) db.Skill {
+		skill := db.Skill{Name: name, Description: "m", Body: "b", OutputFile: "report.json", Version: 1, Active: true, Source: "ui"}
+		s.DB.Create(&skill)
+		return skill
+	}
+	for i := range apiEnqueuedBelowLimit {
+		skill := newSkill("below-limit-" + strconv.Itoa(i))
+		if w := runSkillAPIJSON(t, s, repo, scan, skill.Name, `{}`); w.Code != http.StatusCreated {
+			t.Fatalf("enqueue %d of %d below limit: status %d, want 201: %s", i+1, apiEnqueuedBelowLimit, w.Code, w.Body)
+		}
+	}
+	skill := newSkill("over-limit")
 
 	w := runSkillAPIJSON(t, s, repo, scan, skill.Name, `{}`)
 	if w.Code != http.StatusTooManyRequests {
@@ -742,8 +833,8 @@ func TestAPIRunSkill_enforcesRepositoryOpenScanLimit(t *testing.T) {
 	s.DB.Model(&db.Scan{}).
 		Where("repository_id = ? AND status IN ?", repo.ID, []db.ScanStatus{db.ScanQueued, db.ScanRunning}).
 		Count(&open)
-	if open != maxAgentAPIOpenScansPerRepository {
-		t.Errorf("open scans = %d, want capped at %d", open, maxAgentAPIOpenScansPerRepository)
+	if open != int64(limit) {
+		t.Errorf("open scans = %d, want capped at %d", open, limit)
 	}
 	var targetCount int64
 	s.DB.Model(&db.Scan{}).Where("skill_id = ?", skill.ID).Count(&targetCount)
@@ -762,7 +853,7 @@ func TestAPIRunSkill_unknownProfileRejected(t *testing.T) {
 
 	path := "/api/repositories/" + strconv.FormatUint(uint64(repo.ID), 10) + "/skills/metadata/run"
 	r := httptest.NewRequest("POST", path, strings.NewReader(`{"profile":"bogus"}`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -788,7 +879,7 @@ func TestAPIRunSkill_profileMismatchRejected(t *testing.T) {
 
 	path := "/api/repositories/" + strconv.FormatUint(uint64(repo.ID), 10) + "/skills/php-only/run"
 	r := httptest.NewRequest("POST", path, strings.NewReader(`{"profile":"default"}`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -813,7 +904,7 @@ func TestAPIRunSkill_badRefRejectedAt400(t *testing.T) {
 
 	path := "/api/repositories/" + strconv.FormatUint(uint64(repo.ID), 10) + "/skills/metadata/run"
 	r := httptest.NewRequest("POST", path, strings.NewReader(`{"ref":"--upload-pack=/bin/sh"}`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -845,7 +936,7 @@ func TestAPIRunFindingSkill_scopesFindingID(t *testing.T) {
 
 	path := "/api/findings/" + strconv.FormatUint(uint64(finding.ID), 10) + "/skills/verify/run"
 	r := httptest.NewRequest("POST", path, strings.NewReader("{}"))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -864,7 +955,7 @@ func TestAPIRunFindingSkill_scopesFindingID(t *testing.T) {
 	}
 
 	r = httptest.NewRequest("POST", path, strings.NewReader("{}"))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w = httptest.NewRecorder()
@@ -893,7 +984,7 @@ func TestAPIRunFindingSkill_rejectsMalformedJSON(t *testing.T) {
 
 	path := "/api/findings/" + strconv.FormatUint(uint64(finding.ID), 10) + "/skills/verify/run"
 	r := httptest.NewRequest("POST", path, strings.NewReader(`{"model":`))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -922,7 +1013,7 @@ func TestAPIRunFindingSkill_emptyBodyStillEnqueues(t *testing.T) {
 
 	path := "/api/findings/" + strconv.FormatUint(uint64(finding.ID), 10) + "/skills/verify/run"
 	r := httptest.NewRequest("POST", path, nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -948,7 +1039,7 @@ func TestAPIScansFilterBySkill(t *testing.T) {
 
 	r := httptest.NewRequest("GET",
 		"/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/scans?skill=metadata", nil)
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -985,7 +1076,7 @@ func TestAPIAuth_capsRequestBody(t *testing.T) {
 
 	body := `{"fork":"` + strings.Repeat("x", apiMaxBody) + `"}`
 	r := httptest.NewRequest("PATCH", "/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10), strings.NewReader(body))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
@@ -1031,7 +1122,7 @@ func postValidate(t *testing.T, s *Server, scanID uint, token, body string) (int
 	t.Helper()
 	path := "/api/scans/" + strconv.FormatUint(uint64(scanID), 10) + "/validate-report"
 	r := httptest.NewRequest("POST", path, strings.NewReader(body))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1131,5 +1222,94 @@ func TestAPIValidateReport_oversizedBodyRejected(t *testing.T) {
 	code, _ := postValidate(t, s, scan.ID, scan.APIToken, body)
 	if code != http.StatusRequestEntityTooLarge {
 		t.Errorf("status %d, want 413", code)
+	}
+}
+
+// A finding-dedup run can note F18 as subsumed by F44, then a later run can
+// merge F44 into F18 as a duplicate. F18 is then the canonical and must not
+// be reported as subsumed (issue #1425).
+func TestAPIGetFindingSubsumedBy(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo, scan := seedRunningScan(t, s)
+	child := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, FindingID: "child", Status: db.FindingTriaged}
+	parent := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, FindingID: "parent", Status: db.FindingTriaged}
+	other := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, FindingID: "other", Status: db.FindingTriaged}
+	for _, f := range []*db.Finding{&child, &parent, &other} {
+		if err := s.DB.Create(f).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.DB.Create(&db.FindingNote{FindingID: child.ID, Body: fmt.Sprintf("%s%d\n\nreason", db.SubsumedNotePrefix, parent.ID)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	subsumedBy := func() any {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/api/findings/"+strconv.FormatUint(uint64(child.ID), 10), nil)
+		asOperator(r)
+		r.Header.Set("Authorization", "Bearer "+scan.APIToken)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("get finding status %d: %s", w.Code, w.Body.String())
+		}
+		var detail map[string]any
+		if err := json.NewDecoder(w.Body).Decode(&detail); err != nil {
+			t.Fatal(err)
+		}
+		return detail["subsumed_by"]
+	}
+	merge := func(into uint) {
+		t.Helper()
+		if err := s.DB.Model(&parent).Updates(map[string]any{"status": db.FindingDuplicate, "duplicate_of_id": into}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := subsumedBy(); got != float64(parent.ID) {
+		t.Errorf("open parent: subsumed_by = %v, want %d", got, parent.ID)
+	}
+	merge(other.ID)
+	if got := subsumedBy(); got != float64(other.ID) {
+		t.Errorf("parent merged elsewhere: subsumed_by = %v, want canonical %d", got, other.ID)
+	}
+	merge(child.ID)
+	if got := subsumedBy(); got != nil {
+		t.Errorf("parent merged into this finding: subsumed_by = %v, want absent", got)
+	}
+}
+
+// finding-dedup reads the identity from the repository findings list and the
+// finding detail, so both carry it.
+func TestAPIFindingIdentity(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo, scan := seedRunningScan(t, s)
+	f := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, FindingID: "F1", Title: "Zip slip", Severity: "High",
+		Rule: "path-traversal", Anchor: "entry names joined without rejecting parent segments", Instance: "extract API"}
+	if err := s.DB.Create(&f).Error; err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) string {
+		t.Helper()
+		r := httptest.NewRequest("GET", path, nil)
+		asOperator(r)
+		r.Header.Set("Authorization", "Bearer "+scan.APIToken)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", path, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	for _, body := range []string{
+		get(fmt.Sprintf("/api/repositories/%d/findings", repo.ID)),
+		get(fmt.Sprintf("/api/findings/%d", f.ID)),
+	} {
+		for _, want := range []string{`"rule":"path-traversal"`, `"anchor":"entry names joined without rejecting parent segments"`, `"instance":"extract API"`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("response missing %s: %s", want, body)
+			}
+		}
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.yaml.in/yaml/v4"
+
 	"scrutineer/internal/db"
 )
 
@@ -35,7 +37,7 @@ func seedFindingForAPI(t *testing.T, s *Server) (db.Finding, string, string) {
 func apiReq(t *testing.T, s *Server, method, path, token, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+token)
 	if body != "" {
 		r.Header.Set("Content-Type", "application/json")
@@ -211,8 +213,78 @@ func TestApiPatchFinding_allowsOwnFindingScopedStatus(t *testing.T) {
 	}
 }
 
+func TestApiPatchFinding_refusesGateOwnedFields(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, tok, _ := seedFindingForAPI(t, s)
+	scopeAPITokenToFinding(t, s, tok, f.ID)
+	path := fmt.Sprintf("/api/findings/%d", f.ID)
+
+	spec := apiReq(t, s, "GET", "/api/openapi.yaml", tok, "")
+	if spec.Code != http.StatusOK {
+		t.Fatalf("fetch API contract: status = %d; body=%s", spec.Code, spec.Body)
+	}
+	var doc openAPIDoc
+	if err := yaml.Unmarshal(spec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	schema := openAPIRequestSchema(t, doc, "/findings/{id}", "patch")
+	properties := openAPIMap(t, schema["properties"], "finding PATCH properties")
+	fields := openAPIMap(t, properties["fields"], "finding PATCH fields")
+	allowedFields, ok := fields["description"].(string)
+	if !ok || allowedFields == "" {
+		t.Fatal("finding PATCH has no documented allowed fields")
+	}
+	for _, field := range []string{"suggested_fix", "suggested_fix_commit"} {
+		if strings.Contains(allowedFields, field) {
+			t.Errorf("API contract advertises forbidden field %s as writable", field)
+		}
+		body := fmt.Sprintf(`{"fields":{%q:"--- a/x\n+++ b/x\n"}}`, field)
+		w := apiReq(t, s, "PATCH", path, tok, body)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s via scan token: status = %d, want 403; body=%s", field, w.Code, w.Body)
+		}
+	}
+	var got db.Finding
+	if err := s.DB.First(&got, f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.SuggestedFix != "" || got.SuggestedFixCommit != "" {
+		t.Fatalf("gate-owned fields written despite 403: fix=%q commit=%q", got.SuggestedFix, got.SuggestedFixCommit)
+	}
+}
+
+func TestApiPatchFinding_refusesMinimizedReproducer(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, tok, _ := seedFindingForAPI(t, s)
+	scopeAPITokenToFinding(t, s, tok, f.ID)
+
+	body := `{"fields":{"minimized_reproducer":"` + "```sh filename=run.sh\\n./crash\\n```" + `"}}`
+	w := apiReq(t, s, http.MethodPatch, fmt.Sprintf("/api/findings/%d", f.ID), tok, body)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body=%s", w.Code, w.Body)
+	}
+	var got db.Finding
+	if err := s.DB.First(&got, f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.MinimizedReproducer != "" {
+		t.Fatalf("minimized_reproducer written despite 403: %q", got.MinimizedReproducer)
+	}
+
+	var doc openAPIDoc
+	if err := yaml.Unmarshal(apiReq(t, s, "GET", "/api/openapi.yaml", tok, "").Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	fields := openAPIMap(t, openAPIMap(t, openAPIRequestSchema(t, doc, "/findings/{id}", "patch")["properties"], "properties")["fields"], "fields")
+	if allowed, _ := fields["description"].(string); strings.Contains(allowed, "minimized_reproducer") {
+		t.Error("API contract advertises minimized_reproducer as writable")
+	}
+}
+
 func TestApiPatchFinding_refusesSuppressiveStatus(t *testing.T) {
-	for _, status := range []db.FindingLifecycle{db.FindingRejected, db.FindingDuplicate} {
+	for _, status := range []db.FindingLifecycle{db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity} {
 		for _, scope := range []string{"matching", "missing", "wrong"} {
 			t.Run(string(status)+"/"+scope, func(t *testing.T) {
 				s, done := newTestServer(t)
@@ -233,7 +305,8 @@ func TestApiPatchFinding_refusesSuppressiveStatus(t *testing.T) {
 					t.Fatalf("status = %d, want 403; body=%s", w.Code, w.Body)
 				}
 				if !strings.Contains(w.Body.String(), "rejected") ||
-					!strings.Contains(w.Body.String(), "duplicate") {
+					!strings.Contains(w.Body.String(), "duplicate") ||
+					!strings.Contains(w.Body.String(), "not_security") {
 					t.Errorf("body does not name the suppressive-status constraint: %s", w.Body)
 				}
 				var got db.Finding
@@ -544,7 +617,7 @@ func TestSourceFromRequest(t *testing.T) {
 
 	mk := func(tok string) *http.Request {
 		r := httptest.NewRequest("GET", "/api/findings/1", nil)
-		r.Host = testHost
+		asOperator(r)
 		r.Header.Set("Authorization", "Bearer "+tok)
 		return r
 	}
@@ -572,4 +645,44 @@ func sourceForToken(t *testing.T, s *Server, r *http.Request) db.FindingSource {
 	}))
 	h.ServeHTTP(httptest.NewRecorder(), r)
 	return got
+}
+
+func TestAPIRecordFindingSubmission(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, tok, otherTok := seedFindingForAPI(t, s)
+	path := fmt.Sprintf("/api/findings/%d/submissions", f.ID)
+	body := `{"channel":"pvr","endpoint":"https://api.github.com/repos/acme/widget/security-advisories/reports",` +
+		`"external_id":"GHSA-abcd-efgh-ijkl","url":"https://github.com/acme/widget/security/advisories/GHSA-abcd-efgh-ijkl",` +
+		`"summary":"PVR report GHSA-abcd-efgh-ijkl on acme/widget","actor":"report-upstream",` +
+		`"body":"Filed PVR report GHSA-abcd-efgh-ijkl on acme/widget.","request":{"summary":"Command injection","description":"full text"},"response":{"ghsa_id":"GHSA-abcd-efgh-ijkl"}}`
+
+	if w := apiReq(t, s, "POST", path, tok, body); w.Code != http.StatusForbidden {
+		t.Fatalf("unscoped scan: status = %d, want 403", w.Code)
+	}
+	scopeAPITokenToFinding(t, s, tok, f.ID)
+	if w := apiReq(t, s, "POST", path, otherTok, body); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-repo: status = %d, want 403", w.Code)
+	}
+	if w := apiReq(t, s, "POST", path, tok, strings.Replace(body, `"pvr"`, `"vince"`, 1)); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("vince channel: status = %d, want 422", w.Code)
+	}
+	w := apiReq(t, s, "POST", path, tok, body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	submissions, err := db.FindingDisclosureSubmissions(s.DB, f.ID, db.DisclosureChannelPVR)
+	if err != nil || len(submissions) != 1 || submissions[0].ExternalID != "GHSA-abcd-efgh-ijkl" ||
+		!strings.Contains(submissions[0].Request, "full text") || !strings.Contains(submissions[0].Response, "GHSA-abcd-efgh-ijkl") {
+		t.Fatalf("submissions = %+v, err = %v", submissions, err)
+	}
+	var got db.Finding
+	s.DB.First(&got, f.ID)
+	var refs, comms, events int64
+	s.DB.Model(&db.FindingReference{}).Where("finding_id = ? AND tags = ?", f.ID, "ghsa-upstream").Count(&refs)
+	s.DB.Model(&db.FindingCommunication{}).Where("finding_id = ? AND channel = ?", f.ID, "ghsa").Count(&comms)
+	s.DB.Model(&db.AuditEvent{}).Where("kind = ?", db.AuditEventDisclosurePVRSubmitted).Count(&events)
+	if got.Status != db.FindingReported || refs != 1 || comms != 1 || events != 1 {
+		t.Fatalf("status=%s refs=%d comms=%d events=%d", got.Status, refs, comms, events)
+	}
 }

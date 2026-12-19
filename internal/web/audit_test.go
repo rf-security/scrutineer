@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -54,7 +55,7 @@ func TestAuditPage_listsQueueAndAgreementRate(t *testing.T) {
 	s.DB.Create(&other)
 
 	r := httptest.NewRequest(http.MethodGet, "/audit", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
@@ -86,7 +87,7 @@ func TestApiAddFindingReview_notReachableWithScanToken(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost,
 		"/api/findings/"+strconv.Itoa(int(f.ID))+"/reviews",
 		strings.NewReader(`{"verdict":"true_positive","reason":"actually exploitable","reviewer":"andrew"}`))
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer T1")
 	w := httptest.NewRecorder()
@@ -116,11 +117,11 @@ func TestApiAuditMetrics_returnsAggregate(t *testing.T) {
 		return f
 	}
 	a, b := mk("F1"), mk("F2")
-	_, _ = db.AddFindingReview(s.DB, a.ID, "false_positive", "", "false_positive", "andrew")
+	_, _ = db.AddFindingReview(s.DB, a.ID, "false_positive", "guarded", "false_positive", "andrew")
 	_, _ = db.AddFindingReview(s.DB, b.ID, "true_positive", "", "false_positive", "andrew")
 
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/audit/metrics", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
@@ -139,7 +140,16 @@ func TestApiListFindingReviews(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	f, tok := seedAuditFixture(t, s)
-	if _, err := db.AddFindingReview(s.DB, f.ID, "false_positive", "noise", "", "andrew"); err != nil {
+	f.Commit = "reviewed-commit"
+	f.Fingerprint = "reviewed-fingerprint"
+	f.SubPath = "lib"
+	f.Location = "parser.go:10"
+	f.CWE = "CWE-20"
+	if err := s.DB.Save(&f).Error; err != nil {
+		t.Fatal(err)
+	}
+	review, err := db.AddFindingReview(s.DB, f.ID, "false_positive", "noise", "uncertain", "andrew")
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -147,10 +157,26 @@ func TestApiListFindingReviews(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d; body=%s", w.Code, w.Body)
 	}
-	var rows []db.FindingReview
+	// Check wire keys directly: decoding back into the model can hide tag bugs.
+	var rows []map[string]any
 	decodeJSON(t, w, &rows)
-	if len(rows) != 1 || rows[0].Verdict != "false_positive" {
-		t.Errorf("reviews = %+v, want 1 false_positive row", rows)
+	if len(rows) != 1 {
+		t.Fatalf("reviews = %+v, want one row", rows)
+	}
+	want := map[string]any{
+		"id": float64(review.ID), "finding_id": float64(f.ID),
+		"verdict": "false_positive", "reason": "noise", "automated_outcome": "uncertain", "reviewer": "andrew",
+		"source_scan_id": float64(f.ScanID), "source_commit": "reviewed-commit",
+		"finding_fingerprint": "reviewed-fingerprint", "finding_path": "lib/parser.go", "cwe": "CWE-20",
+		"created_at": review.CreatedAt.Format(time.RFC3339Nano),
+	}
+	if len(rows[0]) != len(want) {
+		t.Errorf("unexpected response keys: %v", rows[0])
+	}
+	for key, value := range want {
+		if got := rows[0][key]; got != value {
+			t.Errorf("%s = %v, want %v", key, got, value)
+		}
 	}
 }
 
@@ -164,7 +190,7 @@ func TestApiAudit_notReachableFromScanContainer(t *testing.T) {
 	_, tok := seedAuditFixture(t, s)
 
 	// The host-only mux rejects the Host header a runner container uses.
-	for _, path := range []string{"/api/v1/audit/queue", "/api/v1/audit/metrics"} {
+	for _, path := range []string{"/api/v1/audit/queue", "/api/v1/audit/metrics", "/api/v1/audit/queue-depth"} {
 		r := httptest.NewRequest("GET", path, nil)
 		r.Host = "host.docker.internal:8080"
 		w := httptest.NewRecorder()
@@ -174,11 +200,24 @@ func TestApiAudit_notReachableFromScanContainer(t *testing.T) {
 		}
 	}
 
-	// The per-scan bearer API no longer routes these at all, so a valid
-	// scan token gets a 404 rather than instance-wide findings.
-	for _, path := range []string{"/api/audit/queue", "/api/audit/metrics"} {
+	// A scan that forges a loopback Host still holds only its own bearer,
+	// which the operator gate refuses.
+	for _, path := range []string{"/api/v1/audit/queue", "/api/v1/audit/queue-depth", "/api/v1/findings", "/api/v1/repositories"} {
 		r := httptest.NewRequest("GET", path, nil)
 		r.Host = testHost
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("%s with a scan token and loopback Host: status = %d, want 401", path, w.Code)
+		}
+	}
+
+	// The per-scan bearer API no longer routes these at all, so a valid
+	// scan token gets a 404 rather than instance-wide findings.
+	for _, path := range []string{"/api/audit/queue", "/api/audit/metrics", "/api/audit/queue-depth"} {
+		r := httptest.NewRequest("GET", path, nil)
+		asOperator(r)
 		r.Header.Set("Authorization", "Bearer "+tok)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
@@ -191,7 +230,7 @@ func TestApiAudit_notReachableFromScanContainer(t *testing.T) {
 func TestApiAuditQueue(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
-	f, tok := seedAuditFixture(t, s)
+	f, _ := seedAuditFixture(t, s)
 
 	// A High-severity finding with no other audit signal does not qualify.
 	high := db.Finding{ScanID: f.ScanID, RepositoryID: f.RepositoryID, Title: "high", Severity: "High"}
@@ -203,11 +242,11 @@ func TestApiAuditQueue(t *testing.T) {
 	// A Low finding that already has a review is excluded.
 	reviewed := db.Finding{ScanID: f.ScanID, RepositoryID: f.RepositoryID, Title: "done", Severity: "Low"}
 	s.DB.Create(&reviewed)
-	if _, err := db.AddFindingReview(s.DB, reviewed.ID, "false_positive", "", "", ""); err != nil {
+	if _, err := db.AddFindingReview(s.DB, reviewed.ID, "false_positive", "guarded", "", ""); err != nil {
 		t.Fatalf("seed review: %v", err)
 	}
 
-	w := apiReq(t, s, "GET", "/api/v1/audit/queue", tok, "")
+	w := apiReq(t, s, "GET", "/api/v1/audit/queue", testOperatorToken, "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d; body=%s", w.Code, w.Body)
 	}
@@ -228,7 +267,7 @@ func TestApiAuditQueue(t *testing.T) {
 	}
 
 	// limit applies.
-	w = apiReq(t, s, "GET", "/api/v1/audit/queue?limit=1", tok, "")
+	w = apiReq(t, s, "GET", "/api/v1/audit/queue?limit=1", testOperatorToken, "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("limit=1 status = %d; body=%s", w.Code, w.Body)
 	}
@@ -243,7 +282,7 @@ func TestApiAuditQueue(t *testing.T) {
 	// sub-day cutoffs across timezones are unreliable; use date-level
 	// boundaries here so the comparison holds regardless of encoding.
 	countAt := func(since string) int {
-		w := apiReq(t, s, "GET", "/api/v1/audit/queue?since="+url.QueryEscape(since), tok, "")
+		w := apiReq(t, s, "GET", "/api/v1/audit/queue?since="+url.QueryEscape(since), testOperatorToken, "")
 		if w.Code != http.StatusOK {
 			t.Fatalf("since=%s status = %d; body=%s", since, w.Code, w.Body)
 		}
@@ -276,7 +315,7 @@ func TestFindingReviewCreate(t *testing.T) {
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("status = %d, want 303; body=%s", w.Code, w.Body)
 	}
-	if loc := w.Header().Get("Location"); loc != "/findings/"+strconv.Itoa(int(f.ID)) {
+	if loc := w.Header().Get("Location"); loc != "/findings/"+strconv.Itoa(int(f.ID))+"#reviews" {
 		t.Errorf("Location = %q", loc)
 	}
 	var rows []db.FindingReview
@@ -332,5 +371,121 @@ func TestAuditQueueOptionsFromQuery(t *testing.T) {
 		if !got.Since.Equal(tc.wantSince) {
 			t.Errorf("%q: Since = %v, want %v", tc.query, got.Since, tc.wantSince)
 		}
+	}
+}
+
+func getQueueDepth(t *testing.T, s *Server, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/audit/queue-depth?"+query, nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	return w
+}
+
+// TestApiAuditQueueDepth pins the explicit window, the 24-hour default and the
+// wire keys of each point.
+func TestApiAuditQueueDepth(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo := db.Repository{URL: "https://example.com/queue-depth", Name: "queue-depth"}
+	s.DB.Create(&repo)
+	t0 := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	s.DB.Create(&db.Scan{RepositoryID: repo.ID, Status: db.ScanDone, CreatedAt: t0, StartedAt: new(t0.Add(time.Hour)), FinishedAt: new(t0.Add(2 * time.Hour))})
+	s.DB.Create(&db.Scan{RepositoryID: repo.ID, Status: db.ScanQueued, CreatedAt: time.Now().Add(-2 * time.Hour)})
+
+	w := getQueueDepth(t, s, url.Values{"from": {t0.Format(time.RFC3339)}, "to": {t0.Add(time.Hour).Format(time.RFC3339)}, "step": {"30m"}}.Encode())
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d; body=%s", w.Code, w.Body)
+	}
+	var rows []map[string]any
+	decodeJSON(t, w, &rows)
+	want := []map[string]any{
+		{"at": "2026-11-01T00:00:00Z", "queued": float64(1)},
+		{"at": "2026-11-01T00:30:00Z", "queued": float64(1)},
+		{"at": "2026-11-01T01:00:00Z", "queued": float64(0)},
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("points = %v, want %v", rows, want)
+	}
+	for i := range want {
+		if len(rows[i]) != len(want[i]) || rows[i]["at"] != want[i]["at"] || rows[i]["queued"] != want[i]["queued"] {
+			t.Errorf("point %d = %v, want %v", i, rows[i], want[i])
+		}
+	}
+
+	w = getQueueDepth(t, s, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("default window status = %d; body=%s", w.Code, w.Body)
+	}
+	var points []db.QueueDepthPoint
+	decodeJSON(t, w, &points)
+	if len(points) != 25 || points[0].Queued != 0 || points[24].Queued != 1 {
+		t.Errorf("default window = %+v, want 25 hourly points ending on the queued scan", points)
+	}
+}
+
+func TestApiAuditQueueDepthRejectsInvalidWindows(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	for _, query := range []string{
+		"from=yesterday",
+		"to=2026-11-01",
+		"step=1d",
+		"step=0s",
+		"from=2026-11-02T00:00:00Z&to=2026-11-01T00:00:00Z",
+		"from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z&step=1s",
+	} {
+		w := getQueueDepth(t, s, query)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400; body=%s", query, w.Code, w.Body)
+		}
+	}
+}
+
+// TestApiAuditQueueDepthAcrossUserPause pins that a user pause reads as not
+// queued until the resume, and that the resume leaves the hours before the
+// pause unchanged.
+func TestApiAuditQueueDepthAcrossUserPause(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	t0 := time.Now().UTC().Truncate(time.Hour).Add(-24 * time.Hour)
+	clock := t0
+	s.DB.NowFunc = func() time.Time { return clock }
+	repo := db.Repository{URL: "https://example.com/queue-depth", Name: "queue-depth"}
+	s.DB.Create(&repo)
+	s.DB.Create(&db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanQueued})
+	window := url.Values{"from": {t0.Format(time.RFC3339)}, "to": {t0.Add(5 * time.Hour).Format(time.RFC3339)}}.Encode()
+	queuedPerHour := func() []int {
+		t.Helper()
+		w := getQueueDepth(t, s, window)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d; body=%s", w.Code, w.Body)
+		}
+		var points []db.QueueDepthPoint
+		decodeJSON(t, w, &points)
+		var queued []int
+		for _, p := range points {
+			queued = append(queued, p.Queued)
+		}
+		return queued
+	}
+
+	clock = t0.Add(2 * time.Hour)
+	if w := postForm(t, s, "/scans/pause-queued", url.Values{}); w.Code != http.StatusSeeOther {
+		t.Fatalf("pause status = %d; body=%s", w.Code, w.Body)
+	}
+	before := queuedPerHour()
+	clock = t0.Add(4 * time.Hour)
+	if w := postForm(t, s, "/scans/resume-paused", url.Values{}); w.Code != http.StatusSeeOther {
+		t.Fatalf("resume status = %d; body=%s", w.Code, w.Body)
+	}
+	after := queuedPerHour()
+
+	if want := []int{1, 1, 0, 0, 0, 0}; !slices.Equal(before, want) {
+		t.Errorf("while paused = %v, want %v", before, want)
+	}
+	if want := []int{1, 1, 0, 0, 1, 1}; !slices.Equal(after, want) {
+		t.Errorf("after resume = %v, want %v", after, want)
 	}
 }

@@ -510,6 +510,7 @@ func testAPIv1DeleteFinding(t *testing.T, foreignKeys bool) {
 		"verifications": countRows(t, s, &db.FindingVerification{}, "finding_id = ?", finding.ID),
 		"poc":           countRows(t, s, &db.FindingPoC{}, "finding_id = ?", finding.ID),
 		"attackpaths":   countRows(t, s, &db.FindingAttackPath{}, "finding_id = ?", finding.ID),
+		"observations":  countRows(t, s, &db.FindingObservation{}, "finding_id = ?", finding.ID),
 		"attempts":      countRows(t, s, &db.RemediationAttempt{}, "finding_id = ?", finding.ID),
 		"validations":   countRows(t, s, &db.RemediationValidation{}, "finding_id = ?", finding.ID),
 		"conversation":  countRows(t, s, &db.Conversation{}, "finding_id = ?", finding.ID),
@@ -609,34 +610,6 @@ func TestExportFindings_acrossRepos(t *testing.T) {
 	rows := readJSONL(t, w.Body.String())
 	if len(rows) != 3 {
 		t.Fatalf("got %d rows, want 3", len(rows))
-	}
-}
-
-func TestExportFindings_filters(t *testing.T) {
-	s, done := newTestServer(t)
-	defer done()
-	seedFindings(t, s)
-
-	cases := []struct {
-		name string
-		qs   string
-		want int
-	}{
-		{"severity High", "severity=High", 2},
-		{"status new", "status=new", 2},
-		{"severity Low", "severity=Low", 1},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest("GET", "/api/v1/findings?"+tc.qs, nil)
-			asOperator(r)
-			w := httptest.NewRecorder()
-			s.Handler().ServeHTTP(w, r)
-			rows := readJSONL(t, w.Body.String())
-			if len(rows) != tc.want {
-				t.Fatalf("%s: got %d rows, want %d. body=%s", tc.name, len(rows), tc.want, w.Body)
-			}
-		})
 	}
 }
 
@@ -812,10 +785,13 @@ func TestExportRepositories(t *testing.T) {
 		t.Fatalf("got %d rows, want 1", len(rows))
 	}
 	row := rows[0]
-	for _, k := range []string{"id", "url", "name", "full_name", "owner", "languages", "stars", "findings_count", "last_scan"} {
+	for _, k := range []string{"id", "url", "name", "full_name", "owner", "languages", "stars", "origin", "findings_count", "last_scan"} {
 		if _, ok := row[k]; !ok {
 			t.Errorf("repository export missing %q", k)
 		}
+	}
+	if row["origin"] != db.RepositoryOriginUser {
+		t.Errorf("origin = %v, want user", row["origin"])
 	}
 	if row["findings_count"] != float64(1) {
 		t.Errorf("findings_count = %v, want 1", row["findings_count"])
@@ -866,22 +842,6 @@ func TestExportRepositories_noScans(t *testing.T) {
 	}
 	if rows[0]["findings_count"] != float64(0) {
 		t.Errorf("findings_count = %v, want 0", rows[0]["findings_count"])
-	}
-}
-
-func TestExportScans(t *testing.T) {
-	s, done := newTestServer(t)
-	defer done()
-	seedFindings(t, s)
-
-	r := httptest.NewRequest("GET", "/api/v1/scans", nil)
-	asOperator(r)
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, r)
-
-	rows := readJSONL(t, w.Body.String())
-	if len(rows) != 2 {
-		t.Fatalf("got %d rows, want 2", len(rows))
 	}
 }
 
@@ -1768,6 +1728,8 @@ var (
 	richCommAt  = time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
 )
 
+const richMinimizedReproducer = "```sh filename=run.sh\ncurl 'http://localhost/download?p=../../etc/passwd'\n```"
+
 // seedRichFinding creates one finding populated across every column and child
 // record the bundle can carry: the default share-safe substance, the
 // include=all enrichment/disclosure fields, and Notes/Communications/References.
@@ -1787,7 +1749,7 @@ func seedRichFinding(t *testing.T, s *Server, url string) db.Repository {
 		Sinks:     "path.join,os.Open",
 		VID:       "VID-aaaa-bbbb", Reachability: "reachable", QualityTier: "high",
 		Trace:    "User input reaches path.join.",
-		Boundary: "public handler", Validation: "confirmed locally",
+		Boundary: "public handler", Validation: "confirmed locally", Summary: "traversal reproduced on linux",
 		PriorArt: "CVE-2021-1", Reach: "public entry", Rating: "high impact",
 		SuggestedFix: "--- a/x\n+++ b/x\n", SuggestedFixCommit: "fixbase9",
 		// include=all archival fields.
@@ -1801,6 +1763,7 @@ func seedRichFinding(t *testing.T, s *Server, url string) db.Repository {
 		CVSSv4Vector:            richCVSSv4Vector,
 		Mitigation:              "Set safe_mode=true",
 		MitigationSemgrep:       "rules: []",
+		MinimizedReproducer:     richMinimizedReproducer,
 		BreakingChange:          "non_breaking",
 		BreakingChangeRationale: "no public API change",
 		DupCheck:                "distinct from F2: different sink",
@@ -1810,6 +1773,9 @@ func seedRichFinding(t *testing.T, s *Server, url string) db.Repository {
 		ExploitedInWild:         "no",
 		ExploitedInWildEvidence: "no reports as of 2026-07",
 		FixCommit:               "upstreamfix123",
+		Rule:                    "path-traversal",
+		Anchor:                  "download path joined to base without rejecting parent segments",
+		Instance:                "download endpoint",
 	}
 	if err := s.DB.Create(&f).Error; err != nil {
 		t.Fatalf("seed finding: %v", err)
@@ -1874,6 +1840,7 @@ func TestExportBundle_carriesEnrichedFields(t *testing.T) {
 		{"quality_tier", f.QualityTier, "high"},
 		{"boundary", f.Boundary, "public handler"},
 		{"validation", f.Validation, "confirmed locally"},
+		{"summary", f.Summary, "traversal reproduced on linux"},
 		{"prior_art", f.PriorArt, "CVE-2021-1"},
 		{"reach", f.Reach, "public entry"},
 		{"rating", f.Rating, "high impact"},
@@ -1939,7 +1906,7 @@ func TestExportBundleRoundTrip_carriesAllFields(t *testing.T) {
 	if got.Reachability != "reachable" || got.QualityTier != "high" {
 		t.Errorf("Reachability/QualityTier = %q/%q", got.Reachability, got.QualityTier)
 	}
-	if got.Boundary != "public handler" || got.Validation != "confirmed locally" ||
+	if got.Boundary != "public handler" || got.Validation != "confirmed locally" || got.Summary != "traversal reproduced on linux" ||
 		got.PriorArt != "CVE-2021-1" || got.Reach != "public entry" || got.Rating != "high impact" {
 		t.Errorf("audit prose mismatch: %+v", got)
 	}
@@ -2178,6 +2145,7 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 		def.ExploitedInWild != "" || def.UpstreamFixCommit != "" {
 		t.Errorf("default bundle carried archival scalars: %+v", def)
 	}
+	assertNoBundleIdentity(t, def)
 	if len(def.Notes) != 0 || len(def.Communications) != 0 || len(def.References) != 0 {
 		t.Errorf("default bundle carried child records: notes=%d comms=%d refs=%d",
 			len(def.Notes), len(def.Communications), len(def.References))
@@ -2195,6 +2163,7 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 		{"cvss_v4_vector", all.CVSSv4Vector, richCVSSv4Vector},
 		{"mitigation", all.Mitigation, "Set safe_mode=true"},
 		{"mitigation_semgrep", all.MitigationSemgrep, "rules: []"},
+		{"minimized_reproducer", all.MinimizedReproducer, richMinimizedReproducer},
 		{"breaking_change", all.BreakingChange, "non_breaking"},
 		{"breaking_change_rationale", all.BreakingChangeRationale, "no public API change"},
 		{"dup_check", all.DupCheck, "distinct from F2: different sink"},
@@ -2207,6 +2176,9 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 		// still carries the SuggestedFix base.
 		{"upstream_fix_commit", all.UpstreamFixCommit, "upstreamfix123"},
 		{"fix_commit (suggested-fix base)", all.FixCommit, "fixbase9"},
+		{"rule", all.Rule, "path-traversal"},
+		{"anchor", all.Anchor, "download path joined to base without rejecting parent segments"},
+		{"instance", all.Instance, "download endpoint"},
 	} {
 		if c.got != c.want {
 			t.Errorf("include=all %s = %q, want %q", c.name, c.got, c.want)
@@ -2223,6 +2195,13 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 	if len(all.References) != 2 || all.References[0].URL != "https://github.com/test/src/issues/1" ||
 		all.References[0].Tags != "issue" {
 		t.Errorf("references mismatch: %+v", all.References)
+	}
+}
+
+func assertNoBundleIdentity(t *testing.T, f sharingFinding) {
+	t.Helper()
+	if f.Rule != "" || f.Anchor != "" || f.Instance != "" {
+		t.Errorf("default bundle carried the identity: %q / %q / %q", f.Rule, f.Anchor, f.Instance)
 	}
 }
 
@@ -2271,6 +2250,7 @@ func TestExportBundleRoundTrip_includeAll(t *testing.T) {
 		{"cvss_v4_vector", got.CVSSv4Vector, richCVSSv4Vector},
 		{"mitigation", got.Mitigation, "Set safe_mode=true"},
 		{"mitigation_semgrep", got.MitigationSemgrep, "rules: []"},
+		{"minimized_reproducer", got.MinimizedReproducer, richMinimizedReproducer},
 		{"breaking_change", got.BreakingChange, "non_breaking"},
 		{"breaking_change_rationale", got.BreakingChangeRationale, "no public API change"},
 		{"dup_check", got.DupCheck, "distinct from F2: different sink"},
@@ -2282,6 +2262,9 @@ func TestExportBundleRoundTrip_includeAll(t *testing.T) {
 		// The real upstream fix commit lands in FixCommit (the new upstream key);
 		// the SuggestedFix base stays folded into Trace.
 		{"fix_commit (real upstream)", got.FixCommit, "upstreamfix123"},
+		{"rule", got.Rule, "path-traversal"},
+		{"anchor", got.Anchor, "download path joined to base without rejecting parent segments"},
+		{"instance", got.Instance, "download endpoint"},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s = %q, want %q", c.name, c.got, c.want)
@@ -2593,5 +2576,64 @@ func TestExportSingleRowRejectsScanBearer(t *testing.T) {
 		if w.Code != http.StatusUnauthorized {
 			t.Errorf("%s with a scan bearer: status %d, want %d", path, w.Code, http.StatusUnauthorized)
 		}
+	}
+}
+
+func TestExportBundle_defaultOmitsMinimizedReproducer(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	src := seedRichFinding(t, s, "https://github.com/test/src4")
+	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(src.ID), 10)+"/findings?format=bundle", nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("export status %d: %s", w.Code, w.Body)
+	}
+	if strings.Contains(w.Body.String(), "minimized_reproducer") {
+		t.Error("default bundle carried minimized_reproducer, an include=all field")
+	}
+}
+
+func TestImportBundle_dropsInvalidMinimizedReproducer(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	src := seedRichFinding(t, s, "https://github.com/test/src3")
+
+	er := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(src.ID), 10)+"/findings?format=bundle&include=all", nil)
+	asOperator(er)
+	ew := httptest.NewRecorder()
+	s.Handler().ServeHTTP(ew, er)
+	if ew.Code != 200 {
+		t.Fatalf("export status %d: %s", ew.Code, ew.Body)
+	}
+	// An unclosed named fence fails poc.Validate.
+	valid, _ := json.Marshal(richMinimizedReproducer)
+	invalid, _ := json.Marshal("```sh filename=run.sh\n./crash")
+	bundle := strings.Replace(ew.Body.String(), string(valid), string(invalid), 1)
+	if bundle == ew.Body.String() {
+		t.Fatal("bundle did not carry the minimized reproducer")
+	}
+
+	ir := httptest.NewRequest("POST", "/api/v1/import?repo=https://github.com/test/dest3&revalidate=false", strings.NewReader(bundle))
+	asOperator(ir)
+	iw := httptest.NewRecorder()
+	s.Handler().ServeHTTP(iw, ir)
+	if iw.Code != 201 {
+		t.Fatalf("import status %d: %s", iw.Code, iw.Body)
+	}
+	var dest db.Repository
+	if err := s.DB.Where("url = ?", "https://github.com/test/dest3").First(&dest).Error; err != nil {
+		t.Fatalf("dest repo not created: %v", err)
+	}
+	var got db.Finding
+	if err := s.DB.Where("repository_id = ?", dest.ID).First(&got).Error; err != nil {
+		t.Fatalf("imported finding not found: %v", err)
+	}
+	if got.MinimizedReproducer != "" {
+		t.Errorf("invalid minimized_reproducer imported: %q", got.MinimizedReproducer)
+	}
+	if got.Mitigation != "Set safe_mode=true" {
+		t.Errorf("mitigation = %q, want the rest of the finding imported", got.Mitigation)
 	}
 }

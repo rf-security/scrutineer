@@ -27,9 +27,9 @@ import (
 
 const apiPrefix = "/api"
 
-// maxAgentAPIOpenScansPerRepository bounds model-backed work a compromised
-// scan token can enqueue. Normal orchestration stays well below this ceiling.
-const maxAgentAPIOpenScansPerRepository = 16
+// DefaultMaxAgentAPIOpenScansPerRepository bounds model-backed work a
+// compromised scan token can enqueue. Sized to fit triage's default scan set.
+const DefaultMaxAgentAPIOpenScansPerRepository = 32
 
 // NewAPIToken returns a 32-byte hex token suitable for bearer auth.
 func NewAPIToken() string {
@@ -88,6 +88,55 @@ func (s *Server) apiAuth(next http.Handler) http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, apiMaxBody)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// candidateAPIRoutes is every route a candidate scan's token may reach. A
+// route missing here is refused, so an endpoint added later stays closed to
+// candidates until it is listed.
+var candidateAPIRoutes = map[string]bool{
+	"POST /scans/{id}/validate-report":               true, // the handler pins the token's own scan
+	"POST /repositories/{id}/findings":               true, // PersistStreamedFinding validates a candidate's finding and discards it
+	"GET /repositories/{id}":                         true,
+	"GET /repositories/{id}/packages":                true,
+	"GET /repositories/{id}/advisories":              true,
+	"GET /repositories/{id}/dependents":              true,
+	"GET /repositories/{id}/maintainers":             true,
+	"GET /repositories/{id}/dependencies":            true,
+	"GET /repositories/{id}/alternatives":            true,
+	"GET /repositories/{id}/ecosystems/{source}/raw": true,
+	"GET /repositories/{id}/dependency-findings":     true,
+	"GET /repositories/{id}/scans":                   true,
+	"GET /scans/{id}":                                true,
+	"GET /repositories/{id}/findings":                true,
+	"GET /skills":                                    true,
+	"GET /cnas":                                      true,
+}
+
+// candidateRouteGate refuses a candidate scan's token every route outside
+// candidateAPIRoutes, including the ones the mux would answer 404 or 405.
+func (s *Server) candidateRouteGate(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sc := scanFromRequest(r); sc != nil && !sc.IsCandidate() {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		if _, pattern := mux.Handler(r); !candidateAPIRoutes[pattern] {
+			writeAPIError(w, http.StatusForbidden, "candidate scans may only read repository context and validate their own report")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// tokenVisibleScans narrows a scans query to the rows the token's scan may
+// read. Other tokens never see a candidate. A candidate sees the production
+// scans that predate its baseline, minus its own skill's, which would hand it
+// an earlier answer to the question it is trialled on.
+func tokenVisibleScans(tx *gorm.DB, caller *db.Scan) *gorm.DB {
+	if caller == nil || !caller.IsCandidate() {
+		return db.ProductionScans(tx)
+	}
+	return tx.Where("candidate_of_scan_id IS NULL AND id < ? AND skill_name <> ?", *caller.CandidateOfScanID, caller.SkillName)
 }
 
 const apiMaxBody = 1 << 20
@@ -160,6 +209,7 @@ func (s *Server) apiHandler() http.Handler {
 	mux.HandleFunc("PATCH /findings/{id}", s.apiPatchFinding)
 	mux.HandleFunc("GET /findings/{id}/notes", s.apiListFindingNotes)
 	mux.HandleFunc("POST /findings/{id}/notes", s.apiAddFindingNote)
+	mux.HandleFunc("GET /findings/{id}/observations", s.apiListFindingObservations)
 	mux.HandleFunc("GET /findings/{id}/reviews", s.apiListFindingReviews)
 	// /audit/queue and /audit/metrics are intentionally on the host-only
 	// /api/v1 export mux, not here: they return findings across every
@@ -174,7 +224,7 @@ func (s *Server) apiHandler() http.Handler {
 	mux.HandleFunc("GET /findings/{id}/history", s.apiListFindingHistory)
 	mux.HandleFunc("GET /skills", s.apiListSkills)
 	mux.HandleFunc("GET /cnas", s.apiListCNAs)
-	return http.StripPrefix(apiPrefix, s.apiAuth(mux))
+	return http.StripPrefix(apiPrefix, s.apiAuth(s.candidateRouteGate(mux)))
 }
 
 func (s *Server) apiGetRepository(w http.ResponseWriter, r *http.Request) {
@@ -205,6 +255,7 @@ func (s *Server) apiGetRepository(w http.ResponseWriter, r *http.Request) {
 		"posture_summary": repo.PostureSummary,
 		"baseline_level":  repo.BaselineLevel,
 		"health":          repo.Health,
+		"origin":          repo.Origin,
 	})
 }
 
@@ -281,7 +332,7 @@ func (s *Server) apiListScans(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusForbidden, "scan may only list scans on its own repository")
 		return
 	}
-	q := s.DB.Where("repository_id = ?", id).Order("id desc")
+	q := tokenVisibleScans(s.DB.Where("repository_id = ?", id), scanFromRequest(r)).Order("id desc")
 	if status := r.URL.Query().Get(statusKey); status != "" {
 		q = q.Where("status = ?", status)
 	}
@@ -311,7 +362,7 @@ func skillFacingReport(sc db.Scan) string {
 func (s *Server) apiGetScan(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(r.PathValue("id"))
 	var sc db.Scan
-	if err := s.DB.First(&sc, id).Error; err != nil {
+	if err := tokenVisibleScans(s.DB, scanFromRequest(r)).First(&sc, id).Error; err != nil {
 		writeAPIError(w, http.StatusNotFound, "scan not found")
 		return
 	}
@@ -519,6 +570,10 @@ func (s *Server) apiRunFindingSkill(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusNotFound, err.Error())
 			return
 		}
+		if errors.Is(err, db.ErrFindingNonViable) {
+			writeAPIError(w, http.StatusPreconditionFailed, err.Error())
+			return
+		}
 		if errors.Is(err, ErrRepoFederationOptOut) || errors.Is(err, ErrFederationClaimPending) {
 			writeAPIError(w, http.StatusConflict, err.Error())
 			return
@@ -539,13 +594,17 @@ func (s *Server) apiRunFindingSkill(w http.ResponseWriter, r *http.Request) {
 // repository already has the maximum number of queued or running scans.
 func (s *Server) agentAPIRepoHasCapacity(w http.ResponseWriter, repoID uint) bool {
 	var open int64
-	if err := s.DB.Model(&db.Scan{}).
+	if err := db.ProductionScans(s.DB.Model(&db.Scan{})).
 		Where("repository_id = ? AND status IN ?", repoID, []db.ScanStatus{db.ScanQueued, db.ScanRunning}).
 		Count(&open).Error; err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return false
 	}
-	if open >= maxAgentAPIOpenScansPerRepository {
+	limit := s.MaxAgentAPIOpenScansPerRepository
+	if limit <= 0 {
+		limit = DefaultMaxAgentAPIOpenScansPerRepository
+	}
+	if open >= int64(limit) {
 		writeAPIError(w, http.StatusTooManyRequests, "repository has too many queued or running scans")
 		return false
 	}

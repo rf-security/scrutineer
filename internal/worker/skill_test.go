@@ -63,6 +63,7 @@ func TestApplySkillResultPersistsProviderImageProvenance(t *testing.T) {
 	w := Worker{DB: gdb}
 	w.applySkillResult(&scan, SkillResult{
 		Backend:           "opencode",
+		BackendVersion:    "1.2.3",
 		Provider:          "kiro",
 		RunnerImage:       "registry.example/kiro:1",
 		RunnerImageDigest: "sha256:abc",
@@ -71,8 +72,32 @@ func TestApplySkillResultPersistsProviderImageProvenance(t *testing.T) {
 	if err := gdb.First(&got, scan.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if got.Provider != "kiro" || got.RunnerImage != "registry.example/kiro:1" || got.RunnerImageDigest != "sha256:abc" {
+	if got.Provider != "kiro" || got.RunnerImage != "registry.example/kiro:1" || got.RunnerImageDigest != "sha256:abc" || got.BackendVersion != "1.2.3" {
 		t.Errorf("persisted provider provenance = %+v", got)
+	}
+}
+
+// A container run replaces the stored version even when it could not read
+// one, and a run without a runner image leaves it alone.
+func TestApplySkillResultBackendVersionFollowsContainerRun(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://example.com/resumed", Name: "resumed"}
+	if err := gdb.Create(&repo).Error; err != nil {
+		t.Fatal(err)
+	}
+	for image, want := range map[string]string{"": "1.0.0", "runner:1": ""} {
+		scan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanRunning, RunnerImage: "runner:1", BackendVersion: "1.0.0"}
+		if err := gdb.Create(&scan).Error; err != nil {
+			t.Fatal(err)
+		}
+		(&Worker{DB: gdb}).applySkillResult(&scan, SkillResult{RunnerImage: image})
+		var got db.Scan
+		if err := gdb.First(&got, scan.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got.BackendVersion != want {
+			t.Errorf("after a run with runner image %q: backend_version = %q, want %q", image, got.BackendVersion, want)
+		}
 	}
 }
 
@@ -497,6 +522,54 @@ func TestDoSkill_cloneErrorFlagsRepo(t *testing.T) {
 	gdb.First(&fresh, repo.ID)
 	if fresh.CloneError == "" {
 		t.Error("repo CloneError should be set after clone failure")
+	}
+}
+
+func TestDoSkill_missingRefFailsScanWithoutFlaggingRepo(t *testing.T) {
+	gdb := dbtest.Open(t)
+	origin := t.TempDir()
+	url := newRefOrigin(t, origin)
+	testGit(t, origin, "init", "--quiet", "-b", "main")
+	testGit(t, origin, "commit", "--quiet", "--allow-empty", "-m", "init")
+	repo := db.Repository{URL: url, Name: "ref-origin"}
+	gdb.Create(&repo)
+	skill := db.Skill{
+		Name: "metadata", Description: "d", Body: "b",
+		OutputFile: "report.json", OutputKind: "freeform",
+		Version: 1, Active: true, Source: "ui",
+	}
+	gdb.Create(&skill)
+	scan := db.Scan{
+		RepositoryID: repo.ID, Kind: JobSkill, Ref: "ffb6ecf7cc328b85d40f18dfd2faa641245a38bf",
+		Status: db.ScanQueued, Model: "fake", SkillID: &skill.ID,
+	}
+	gdb.Create(&scan)
+
+	w := &Worker{
+		DB:      gdb,
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir: t.TempDir(),
+		Runner:  fakeRunner{},
+	}
+
+	body, _ := json.Marshal(queue.Payload{ScanID: scan.ID})
+	_ = w.wrap(w.doSkill)(context.Background(), body)
+
+	var got db.Scan
+	gdb.First(&got, scan.ID)
+	if got.Status != db.ScanFailed {
+		t.Errorf("status = %s, want failed", got.Status)
+	}
+	if !strings.Contains(got.Error, "ref "+scan.Ref+" not found") {
+		t.Errorf("error should name the missing ref: %q", got.Error)
+	}
+
+	var fresh db.Repository
+	if err := gdb.First(&fresh, repo.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if fresh.CloneError != "" {
+		t.Errorf("CloneError = %q, want empty for a missing ref", fresh.CloneError)
 	}
 }
 

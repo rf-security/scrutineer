@@ -516,32 +516,50 @@ func assertProfileChainAcyclic(t *testing.T, kind string, next func(Profile) str
 	}
 }
 
-func TestRepoShipsProfileDockerfiles(t *testing.T) {
+func TestRepoShipsProfileFiles(t *testing.T) {
 	wd, _ := os.Getwd()
 	repoRoot := filepath.Join(wd, "..", "..")
-	for _, p := range builtinProfiles {
-		path := filepath.Join(repoRoot, "docker", "profiles", p.Name, "Dockerfile")
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("expected %s profile Dockerfile to exist: %v", p.Name, err)
+	for _, name := range []string{
+		"Dockerfile",
+		// This row keeps the language profiles honest about the
+		// per-container PROFILE.md they advertise. The runtime treats PROFILE.md
+		// as optional (a profile without one simply gets no orientation injected
+		// at scan time), but every shipped profile documents specifics the agent
+		// needs to behave correctly, so the test requires one per registered
+		// profile. Iterating builtinProfiles rather than a hand-kept list keeps
+		// this test out of the conflict path when a profile is added.
+		"PROFILE.md",
+	} {
+		for _, p := range builtinProfiles {
+			path := filepath.Join(repoRoot, "docker", "profiles", p.Name, name)
+			if _, err := os.Stat(path); err != nil {
+				t.Errorf("expected %s profile %s to exist: %v", p.Name, name, err)
+			}
 		}
 	}
 }
 
-// TestProfileGuidesShip keeps the language profiles honest about the
-// per-container PROFILE.md they advertise. The runtime treats PROFILE.md
-// as optional (a profile without one simply gets no orientation injected
-// at scan time), but every shipped profile documents specifics the agent
-// needs to behave correctly, so the test requires one per registered
-// profile. Iterating builtinProfiles rather than a hand-kept list keeps
-// this test out of the conflict path when a profile is added.
-func TestProfileGuidesShip(t *testing.T) {
-	wd, _ := os.Getwd()
-	repoRoot := filepath.Join(wd, "..", "..")
-	for _, p := range builtinProfiles {
-		guide := filepath.Join(repoRoot, "docker", "profiles", p.Name, "PROFILE.md")
-		if _, err := os.Stat(guide); err != nil {
-			t.Errorf("expected %s profile PROFILE.md to exist: %v", p.Name, err)
-		}
+func TestEnsureImage_buildErrorIncludesOutput(t *testing.T) {
+	bin := t.TempDir()
+	rt := writeFakeBin(t, bin, "runtime", `#!/bin/sh
+case "$1" in
+  image) exit 1 ;;
+  build) echo "step 7/9: apt-get stalled on deb.debian.org"; exit 1 ;;
+esac
+`)
+	profiles := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(profiles, "node"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profiles, "node", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Profile{Name: "node"}.EnsureImage(context.Background(), ContainerRuntime{Bin: rt}, profiles, "", func(Event) {})
+	if err == nil {
+		t.Fatal("expected build error, got nil")
+	}
+	if !strings.Contains(err.Error(), "apt-get stalled on deb.debian.org") {
+		t.Errorf("build output not in error: %v", err)
 	}
 }
 

@@ -70,7 +70,7 @@ Plaintext bundles work too — drop `&encrypt=1` on export and import accepts th
           "commit": "...", "sub_path": "...", "locations": "...",
           "vid": "...", "reachability": "reachable", "quality_tier": "high",
           "boundary": "...", "validation": "...", "prior_art": "...",
-          "reach": "...", "rating": "..."
+          "reach": "...", "rating": "...", "summary": "..."
         }
       ]
     }
@@ -81,7 +81,7 @@ When the source repository was scanned from a local directory, the exporter uses
 
 A local checkout without a usable origin keeps its `file://` URL and emits a server warning; that fallback embeds the exporting host's local path in the bundle and is not portable. A receiver without that exact path rejects the import, so use `?repo=https://forge/owner/repo` to provide the clone URL explicitly. Reimporting the same previously generated artifact cannot rewrite the repository value stored inside it. Findings also retain their original commit: if a local commit was never pushed to the exported origin, the receiver can clone the repository but cannot resolve that commit until it is pushed.
 
-What travels is the substance of each finding plus the reasoning that justifies it. Alongside title, severity, confidence, CWE, location and the suggested `patch`, the bundle carries the six-step audit narrative (`description` is the trace; `boundary`, `validation`, `prior_art`, `reach` and `rating` are the other five steps), the `reachability` and `quality_tier` verdicts, the comma-joined `sinks`, the cross-party `vid` correlation hash, the patch's base `fix_commit`, and enough provenance — per-finding `commit`, `sub_path`, the full `locations` set, and the `model` that produced the finding — to resolve the location unambiguously on the receiving side and keep the finding attributed to the model that found it rather than to the receiving import run. Every field beyond the original seven is emitted only when set, and the importer tolerates bundles produced before they existed, so the shape is backward-compatible in both directions.
+What travels is the substance of each finding plus the reasoning that justifies it. Alongside title, severity, confidence, CWE, location and the suggested `patch`, the bundle carries the six-step audit narrative (`description` is the trace; `boundary`, `validation`, `prior_art`, `reach` and `rating` are the other five steps) with the deep dive's `summary` of them, the `reachability` and `quality_tier` verdicts, the comma-joined `sinks`, the cross-party `vid` correlation hash, the patch's base `fix_commit`, and enough provenance — per-finding `commit`, `sub_path`, the full `locations` set, and the `model` that produced the finding — to resolve the location unambiguously on the receiving side and keep the finding attributed to the model that found it rather than to the receiving import run. Every field beyond the original seven is emitted only when set, and the importer tolerates bundles produced before they existed, so the shape is backward-compatible in both directions.
 
 Several things stay out of the default share bundle. Instance-local lifecycle the recipient owns (status, [CVE/GHSA](glossary.md#review-fixes-and-disclosure) id, affected packages, fix version, references, assignee) does not travel — the recipient imports the finding, not your team's triage, and triages it independently on their side (in their case management tool of choice). Your internal workspace — notes and communications — stays out too, as does the enrichment and disclosure work product ([CVSS](glossary.md#security-analysis-and-evidence) score, mitigation, disclosure draft, exploited-in-wild). And source `snippet`s are omitted: the recipient usually owns the code, and a snippet would embed verbatim (possibly private) source into a shared artifact. When you are archiving your *own* findings rather than sharing them, `include=all` carries all of that back — see below.
 
@@ -92,7 +92,7 @@ A bundle has a second audience: yourself. The same `format=bundle` export, with 
     curl -H "Authorization: Bearer $(cat data/operator-token)" -o findings.archive.age \
       'http://127.0.0.1:8080/api/v1/repositories/1/findings?format=bundle&include=all&encrypt=1'
 
-On top of the default share-safe set it carries the enrichment and disclosure work product — `snippet`, `affected`, `fix_version`, `cve_id`, `ghsa_id`, the `cvss_vector`/`cvss_v4_vector` (scores are recomputed from the vectors on import, never trusted), `mitigation`/`mitigation_semgrep`, the `breaking_change` verdict, `dup_check`, `disclosure_draft`, `exploited_in_wild` — the real `upstream_fix_commit` (kept on its own key because the legacy `fix_commit` already carries the patch's base), and the finding's `notes`, `communications`, and `references` child records with their timestamps.
+On top of the default share-safe set it carries the enrichment and disclosure work product — `snippet`, `affected`, `fix_version`, `cve_id`, `ghsa_id`, the `cvss_vector`/`cvss_v4_vector` (scores are recomputed from the vectors on import, never trusted), `mitigation`/`mitigation_semgrep`, `minimized_reproducer`, the `breaking_change` verdict, `dup_check`, `disclosure_draft`, `exploited_in_wild` — the `rule`/`anchor`/`instance` identity, the real `upstream_fix_commit` (kept on its own key because the legacy `fix_commit` already carries the patch's base), and the finding's `notes`, `communications`, and `references` child records with their timestamps.
 
 Re-importing the same archive is idempotent: a finding that already exists bumps its seen-count, and its child records are content-deduped rather than duplicated.
 
@@ -102,14 +102,14 @@ Because `include=all` embeds your notes, communications, and verbatim source, tr
 
 ## Key types
 
-SSH keys are the default. Age-native X25519 keys also work if you prefer them.
+SSH keys are the default, and age-native keys also work: both X25519 and the post-quantum keys that `age-keygen` has generated by default since age 1.4.0.
 
-| File | SSH (default) | age-native |
-|------|--------------|-----------|
-| Recipients | `ssh-ed25519 ...` or `ssh-rsa ...` | `age1...` |
-| Identity | PEM private key (`~/.ssh/id_ed25519`) | `AGE-SECRET-KEY-1...` |
+| File | SSH (default) | age-native X25519 | age-native post-quantum |
+|------|--------------|-----------|-----------|
+| Recipients | `ssh-ed25519 ...` or `ssh-rsa ...` | `age1...` | `age1pq1...` |
+| Identity | PEM private key (`~/.ssh/id_ed25519`) | `AGE-SECRET-KEY-1...` | `AGE-SECRET-KEY-PQ-1...` |
 
-Both types can be mixed in a single recipients file. The format is auto-detected per line.
+A recipients file can mix SSH and X25519 keys, with the format detected per line, but post-quantum keys need a file of their own: age rejects encryption to both kinds at once, so scrutineer exits at startup with an error naming the mix.
 
 Passphrase-protected SSH keys are supported. When scrutineer detects an encrypted key at startup, it prompts on stderr and reads the passphrase from stdin (echo disabled). The passphrase is validated immediately — a wrong passphrase fails startup, not the first import. If stdin is not a terminal (e.g. systemd, a container), the startup fails with a clear message; use an unencrypted key or an age-native key in headless deployments.
 
@@ -151,6 +151,12 @@ This interface intentionally covers plugins that support age's data-less `-j`
 mode. Serialized `AGE-PLUGIN-*` identity payloads are not accepted through
 `identity_file` today, so a plugin that requires serialized identity data is
 outside this interface.
+
+For example, configure a plugin alongside an ordinary SSH recipients file:
+
+    recipients_file: /path/to/recipients.txt
+    identity_plugins:
+      - 1p
 
 For the 1Password example, install both
 [`age-plugin-1p`](https://github.com/Enzime/age-plugin-1p) and the 1Password

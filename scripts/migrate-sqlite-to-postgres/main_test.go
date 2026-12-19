@@ -116,6 +116,7 @@ func TestPostgresMigration(t *testing.T) {
 		scan.Report != "hasnul" || scan.Log != db.SanitizePGText("bad\xfftext") {
 		t.Fatalf("scan data changed: commit=%q finding=%v report=%q log=%q", scan.Commit, scan.FindingID, scan.Report, scan.Log)
 	}
+	assertMigratedCandidateScan(t, dst)
 	var nulls bool
 	must(t, dst.Raw("SELECT created_at IS NULL AND fetched_at IS NULL FROM repositories WHERE id = 1").Scan(&nulls).Error)
 	if !nulls {
@@ -136,6 +137,7 @@ func TestPostgresMigration(t *testing.T) {
 	if capture.FindingID != 1 || capture.ScanID != 1 || capture.Commit != "abc123" || !bytes.Equal(capture.Files, migrationPoCFiles(t)) {
 		t.Errorf("PoC capture changed: %+v", capture)
 	}
+	assertMigratedImportArtifact(t, dst)
 	var message db.ChatMessage
 	must(t, dst.First(&message, 1).Error)
 	wantTime := time.Date(2020, 2, 3, 4, 5, 6, 123456000, time.UTC)
@@ -143,6 +145,11 @@ func TestPostgresMigration(t *testing.T) {
 		t.Errorf("chat content/timestamp changed: %+v", message)
 	}
 	assertMigratedDisclosureSubmission(t, dst, wantTime)
+	maintainers, err := db.RepositoryMaintainers(dst, 1)
+	must(t, err)
+	if len(maintainers) != 1 || maintainers[0].Status != db.MaintainerInactive {
+		t.Fatalf("migrated maintainer activity = %+v, want inactive", maintainers)
+	}
 	var badConstraints int64
 	must(t, dst.Raw("SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND connamespace = current_schema()::regnamespace AND (condeferrable OR NOT convalidated)").Scan(&badConstraints).Error)
 	if badConstraints != 0 {
@@ -169,6 +176,26 @@ func assertMigratedDisclosureSubmission(t *testing.T, dst *gorm.DB, wantTime tim
 		submission.Request != `{"software":"widget","ecosystem":"npm"}` ||
 		submission.NextPollAt == nil || !submission.NextPollAt.Equal(wantTime) {
 		t.Errorf("disclosure submission changed: %+v", submission)
+	}
+}
+
+func assertMigratedCandidateScan(t *testing.T, dst *gorm.DB) {
+	t.Helper()
+	var candidate db.Scan
+	must(t, dst.First(&candidate, 2).Error)
+	if candidate.CandidateOfScanID == nil || *candidate.CandidateOfScanID != 1 || candidate.CandidateExperiment != "trial" ||
+		candidate.CandidateConfigSHA256 != "config-digest" || candidate.StagedThreatModelSHA256 != "model-digest" {
+		t.Errorf("candidate columns changed: of=%v experiment=%q config=%q model=%q", candidate.CandidateOfScanID,
+			candidate.CandidateExperiment, candidate.CandidateConfigSHA256, candidate.StagedThreatModelSHA256)
+	}
+}
+
+func assertMigratedImportArtifact(t *testing.T, dst *gorm.DB) {
+	t.Helper()
+	var artifact db.ImportArtifact
+	must(t, dst.First(&artifact, 1).Error)
+	if artifact.FindingID != 1 || artifact.Path != "povs/crash" || !bytes.Equal(artifact.Data, []byte{0, 0xff, 1}) {
+		t.Errorf("import artifact changed: %+v", artifact)
 	}
 }
 
@@ -214,7 +241,12 @@ func seedHistory(t *testing.T, src *gorm.DB) {
 	var findingLinks []findingLabel
 	for i := uint(1); i <= count; i++ {
 		repositories = append(repositories, db.Repository{ID: i, URL: fmt.Sprintf("https://example.com/repo-%d", i)})
-		scans = append(scans, db.Scan{ID: i, RepositoryID: i, Status: db.ScanDone, Commit: "abc123"})
+		scan := db.Scan{ID: i, RepositoryID: i, Status: db.ScanDone, Commit: "abc123"}
+		if i == 2 {
+			scan.CandidateExperiment, scan.CandidateOfScanID = "trial", new(uint(1))
+			scan.CandidateConfigSHA256, scan.StagedThreatModelSHA256 = "config-digest", "model-digest"
+		}
+		scans = append(scans, scan)
 		findings = append(findings, db.Finding{ID: i, ScanID: i, Title: fmt.Sprintf("finding-%d", i)})
 		labels = append(labels, db.FindingLabel{ID: i, Name: fmt.Sprintf("label-%d", i)})
 		maintainers = append(maintainers, db.Maintainer{ID: i, Login: fmt.Sprintf("maintainer-%d", i)})
@@ -228,6 +260,7 @@ func seedHistory(t *testing.T, src *gorm.DB) {
 		"finding_id": 1, "report": "has\x00nul", "log": "bad\xfftext",
 	}).Error)
 	for _, row := range []any{
+		&db.MaintainerActivity{RepositoryID: 1, MaintainerID: 1, Status: db.MaintainerInactive},
 		&db.ExpectedFinding{RepositoryID: 1, File: "app.rb", CWE: "CWE-89"},
 		&db.FindingNote{FindingID: 1, Body: "analyst note"},
 		&db.FindingCommunication{FindingID: 1, Body: "disclosure"},
@@ -238,10 +271,13 @@ func seedHistory(t *testing.T, src *gorm.DB) {
 		&db.FindingHistory{FindingID: 1, Field: "status", NewValue: "confirmed"},
 		&db.FindingReview{FindingID: 1, Verdict: "true_positive"},
 		&db.FindingPoC{FindingID: 1, ScanID: 1, Commit: "abc123", Files: migrationPoCFiles(t)},
+		&db.ImportArtifact{RepositoryID: 1, FindingID: 1, Kind: "pov", SHA256: "digest", ScanID: 1, Path: "povs/crash", Bytes: 3, Data: []byte{0, 0xff, 1}},
 		&db.FeedbackConfirmation{ReviewID: 1, ScanID: 1, FindingID: 1, Commit: "abc123"},
 		&db.ScanPreflightReceipt{ScanID: 1, ProbeID: "probe", Report: "{}"},
+		&db.ScanGroupBudget{ScanGroup: "group", RepositoryID: 1, MaxCostUSD: 5},
 		&db.FindingVerification{FindingID: 1, ScanID: 1, Status: "verified", Report: "{}"},
 		&db.FindingAttackPath{FindingID: 1, ScanID: 1, ProductionViability: "VIABLE", Report: "{}"},
+		&db.FindingObservation{FindingID: 1, ScanID: 1, RepositoryID: 1, Commit: "abc123", Severity: "High", Evidence: `{"trace":"t"}`},
 		&db.RemediationAttempt{FindingID: 1, PatchScanID: 1, Attempt: 1, Patch: "diff", BaseCommit: "abc123"},
 		&db.RemediationValidation{FindingID: 1, RemediationAttemptID: 1, ScanID: 1, RootCauseStatus: "failed_to_bypass", Report: "{}"},
 		&db.AuditEvent{Kind: "finding.status", SubjectType: "finding", SubjectID: 1, Payload: "{}"},
@@ -263,6 +299,8 @@ func seedHistory(t *testing.T, src *gorm.DB) {
 		&db.ChatMessage{ConversationID: 1, Role: "user", Content: "retain this conversation",
 			CreatedAt: time.Date(2020, 2, 3, 4, 5, 6, 123456000, time.UTC)},
 		&db.InterchangeRecord{Feed: "peer", PredicateType: "claim", SubjectDigest: "digest", Record: "{}"},
+		&db.CandidateAssessment{RepositoryID: 1, Fingerprint: "fp", Verdict: "true_positive", ScanID: 2},
+		&db.CandidateDecision{Experiment: "trial", ConfigSHA256: "config", Decision: "adopt", Applied: "sets audit model"},
 	} {
 		must(t, src.Create(row).Error)
 	}

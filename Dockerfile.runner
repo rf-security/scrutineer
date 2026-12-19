@@ -7,40 +7,46 @@
 # update the selected asset and checksum atomically. A mismatched tag/digest in
 # a Renovate PR fails sha256sum below and usually means asset identification
 # failed upstream.
-ARG CLAUDE_AMD64_LOCK=v2.1.304@sha256:ea6ae29e6eea7dd35d4b05a5a1db5a040a0b294c5ab7d0f7fa299db9b6e625c0
-ARG CLAUDE_ARM64_LOCK=v2.1.304@sha256:17cc5d933babad064bed65b3a4fbafab29556fbbfc12aa7888ae1f6c320e08c5
+ARG CLAUDE_AMD64_LOCK=v2.1.346@sha256:60f9a09285b5e4cc8dad9c9851a59ddd9d51012f6cb5b6fa0e2584fc29f1ad6e
+ARG CLAUDE_ARM64_LOCK=v2.1.346@sha256:e586b14e6a44af84be0b100b4409324c37e8e4064c94e9c00757725e0c850373
 
-ARG CODEX_AMD64_LOCK=rust-v0.163.0@sha256:582646c6bf0561eb0de540f7fc85b9121b0091a826bc6e96830b7f1722122182
-ARG CODEX_ARM64_LOCK=rust-v0.163.0@sha256:9d8ecf2d19d3e184877983902d6c85de48b3888dcb72c382a8a0c975845927fb
+ARG CODEX_AMD64_LOCK=rust-v0.177.3@sha256:385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850
+ARG CODEX_ARM64_LOCK=rust-v0.177.3@sha256:a2cc80cb84f729216d0c52304acb358cde6f0899b15306bbc81e995ecee55002
 
-ARG OPENCODE_AMD64_LOCK=v1.19.3@sha256:13a8fb2978302071b86f9d7e00da9c8895f9cd846978379c3bdc6a5333536c9b
-ARG OPENCODE_ARM64_LOCK=v1.19.3@sha256:7900818a6a98881edbbadab4b7525940eff3b9750040c200481f9f56cacee405
+ARG OPENCODE_AMD64_LOCK=v2.5.1@sha256:44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def
+ARG OPENCODE_ARM64_LOCK=v2.5.1@sha256:6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372
 
-ARG COPILOT_AMD64_LOCK=v1.0.100@sha256:65dfb019192afebed7abb385323a232a5ac32fa8c40a230880d4013cffb6b0b3
-ARG COPILOT_ARM64_LOCK=v1.0.100@sha256:e7eee160da29e47fe471997f43366cc0606e3a8a1ae97ac74df612f1894dde6a
+ARG COPILOT_AMD64_LOCK=v1.0.125@sha256:46e3bfbc9d783da4c7013a49cd99528a3f02aa5496ba4e7bfce6397d3f2740e5
+ARG COPILOT_ARM64_LOCK=v1.0.125@sha256:8d5dd92fcebe4c68a49683710bd212fc156a791efdf2087cb07c901bc2385781
 
-ARG SEMGREP_VERSION=1.181.0
+ARG SEMGREP_VERSION=1.189.0
 
 ARG BANDIT_VERSION=1.9.4
 ARG DARNIT_VERSION=0.1.1
 
-FROM golang:1.27.3-trixie@sha256:1896654cfc5c2b5ad74c07f29cb36f5d2d1cbed42e3054070fbfe444e521e83c AS go-tools
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS go-tools
 
 COPY scripts/retry-build-command.sh /usr/local/bin/retry-build-command.sh
 # Go proxy/checksum requests can fail transiently.
-ARG BETTERLEAKS_VERSION=v1.9.0
+ARG BETTERLEAKS_VERSION=v1.10.1
 RUN GOBIN=/out CGO_ENABLED=0 sh /usr/local/bin/retry-build-command.sh go install -ldflags "-X=github.com/betterleaks/betterleaks/version.Version=${BETTERLEAKS_VERSION}" github.com/betterleaks/betterleaks@${BETTERLEAKS_VERSION}
-RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/git-pkgs@v0.21.0
-RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/brief/cmd/brief@v0.14.2
+RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/git-pkgs@v0.22.0
+RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/brief/cmd/brief@v0.16.0
 
-FROM rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS zizmor-build
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS zizmor-build
 ENV CARGO_HTTP_MULTIPLEXING=false
-RUN cargo install --locked --root /out zizmor@1.31.1
+RUN cargo install --locked --root /out zizmor@1.33.1
+
+# Rust std source (no toolchain) for audit-unsafe-rust's std safety contracts, in every profile.
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS rust-std-src
+RUN rustup component add rust-src && \
+    mkdir -p /out && \
+    cp -r "$(rustc --print sysroot)/lib/rustlib/src/rust/library" /out/library
 
 # The runner image carries the proxy commands used by Scrutineer and by
 # harness/container consumers. Both are built CGO-free so they can be copied
 # into the slim runtime without a glibc dependency.
-FROM golang:1.27.3-trixie@sha256:1896654cfc5c2b5ad74c07f29cb36f5d2d1cbed42e3054070fbfe444e521e83c AS scrutineer-build
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS scrutineer-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -68,7 +74,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-venv python3-jsonschema \
         libstdc++6 ripgrep \
  && install -d -m 0755 /etc/apt/keyrings \
- && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+ && curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
@@ -116,7 +122,7 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/claude.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/claude.tgz \
       "https://github.com/anthropics/claude-code/releases/download/${tag}/claude-linux-${arch}.tar.gz"; \
     echo "${sha}  /tmp/claude.tgz" | sha256sum -c -; \
     tar -xzf /tmp/claude.tgz -C /usr/local/bin claude && rm /tmp/claude.tgz
@@ -131,7 +137,7 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/codex.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/codex.tgz \
       "https://github.com/openai/codex/releases/download/${tag}/codex-package-${triple}.tar.gz"; \
     echo "${sha}  /tmp/codex.tgz" | sha256sum -c -; \
     tar -xzf /tmp/codex.tgz -C /tmp bin/codex bin/codex-code-mode-host; \
@@ -152,7 +158,7 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/opencode.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/opencode.tgz \
       "https://github.com/anomalyco/opencode/releases/download/${tag}/opencode-linux-${ocarch}.tar.gz"; \
     echo "${sha}  /tmp/opencode.tgz" | sha256sum -c -; \
     tar -xzf /tmp/opencode.tgz -C /usr/local/bin opencode; \
@@ -182,7 +188,7 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/copilot.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/copilot.tgz \
       "https://github.com/github/copilot-cli/releases/download/${tag}/copilot-linux-${cparch}.tar.gz"; \
     echo "${sha}  /tmp/copilot.tgz" | sha256sum -c -; \
     tar -xzf /tmp/copilot.tgz -C /usr/local/bin copilot; \
@@ -194,6 +200,8 @@ RUN set -eux; \
 
 COPY --from=go-tools /out/* /usr/local/bin/
 COPY --from=zizmor-build /out/bin/zizmor /usr/local/bin/zizmor
+COPY --from=rust-std-src /out/library /usr/local/share/rust-std-src/library
+ENV RUST_STD_SRC=/usr/local/share/rust-std-src/library
 COPY --from=scrutineer-build /out/scrutineer /usr/local/bin/scrutineer
 COPY --from=scrutineer-build /out/harness-proxy /usr/local/bin/harness-proxy
 

@@ -180,8 +180,10 @@ func testRepoDeleteLinkedData(t *testing.T, foreignKeys bool) {
 		"findingdep":     count(&db.FindingDependent{}, "finding_id = ?", finding.ID),
 		"alternatives":   count(&db.PackageAlternative{}, "repository_id = ?", repo.ID),
 		"expected":       count(&db.ExpectedFinding{}, "repository_id = ?", repo.ID),
+		"assessments":    count(&db.CandidateAssessment{}, "repository_id = ?", repo.ID),
 		"verifications":  count(&db.FindingVerification{}, "finding_id = ?", finding.ID),
 		"attackpaths":    count(&db.FindingAttackPath{}, "finding_id = ?", finding.ID),
+		"observations":   count(&db.FindingObservation{}, "finding_id = ?", finding.ID),
 		"attempts":       count(&db.RemediationAttempt{}, "finding_id = ?", finding.ID),
 		"validations":    count(&db.RemediationValidation{}, "finding_id = ?", finding.ID),
 	} {
@@ -475,6 +477,7 @@ func seedRepoDeleteAssessments(t *testing.T, s *Server, repo db.Repository, find
 	for _, row := range []any{
 		&db.PackageAlternative{RepositoryID: repo.ID, PURL: "pkg:npm/replacement", Kind: db.PackageAlternativeFork},
 		&db.ExpectedFinding{RepositoryID: repo.ID, File: "src/test.php", CWE: "CWE-79"},
+		&db.CandidateAssessment{RepositoryID: repo.ID, Fingerprint: "fp", Verdict: "true_positive", ScanID: scan.ID},
 	} {
 		if err := s.DB.Create(row).Error; err != nil {
 			t.Fatal(err)
@@ -491,6 +494,7 @@ func seedFindingAssessments(t *testing.T, s *Server, finding db.Finding, scan db
 	for _, row := range []any{
 		&db.FindingVerification{FindingID: finding.ID, ScanID: scan.ID, Status: "verified", Report: "{}"},
 		&db.FindingAttackPath{FindingID: finding.ID, ScanID: scan.ID, ProductionViability: db.ProductionViabilityViable, Report: "{}"},
+		&db.FindingObservation{FindingID: finding.ID, ScanID: scan.ID, RepositoryID: finding.RepositoryID, Severity: "High"},
 		&db.RemediationValidation{FindingID: finding.ID, ScanID: scan.ID, RemediationAttemptID: attempt.ID, RootCauseStatus: db.ReattackFailedToBypass, Report: "{}"},
 	} {
 		if err := s.DB.Create(row).Error; err != nil {

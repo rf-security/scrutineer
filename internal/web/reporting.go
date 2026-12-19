@@ -714,10 +714,11 @@ func (s *Server) reportingCSV(w http.ResponseWriter, r *http.Request) {
 // for a free-text CSV cell: a value starting with `=`, `+`, `-`, `@`, tab,
 // or CR is evaluated by Excel/LibreOffice/Sheets even when quoted, so it
 // gets a leading apostrophe, which spreadsheets render as a text marker.
-// Every free-text column in a CSV export MUST pass through this — today
-// that is only the model cell, whose value can arrive from an externally
-// supplied sharing bundle (the ingest boundary also drops non-model-id
-// values, but this sink defends itself). The numeric and enumerated
+// Every free-text column in a CSV export MUST pass through this: the model
+// cell here, whose value can arrive from an externally supplied sharing
+// bundle (the ingest boundary also drops non-model-id values, but this sink
+// defends itself), and the configuration and commit cells of the benchmark
+// comparison. The numeric and enumerated
 // columns are machine-formatted and deliberately not guarded: an
 // apostrophe on a future negative number would corrupt real data.
 func csvGuardCell(s string) string {
@@ -833,12 +834,14 @@ func reportExport(data reportData) reporting.Export {
 			ScansStarted:   data.Totals.ScansStarted,
 			ScansCompleted: data.Totals.ScansCompleted,
 			Findings:       data.Totals.Findings,
+			CostUSD:        sumDayCost(data.Days),
+			TotalTokens:    sumDayTokens(data.Days),
 			// Starts and completions are read on different columns, so a run
 			// spanning the boundary lands in one period as a start and the
 			// next as a completion. Spelled out here because the two figures
 			// look like a total and a subset of it and are not.
 			MeasuredBy: "scans_started at started_at, scans_completed at finished_at on runs that reached done, " +
-				findingsField + " at first report; queued runs are counted nowhere",
+				findingsField + " at first report, cost_usd and total_tokens at finished_at on every terminal run; queued runs are counted nowhere",
 		},
 		CostAverages: reporting.CostAverages{
 			Population: "completed scans with a recorded cost",

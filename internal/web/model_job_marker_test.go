@@ -218,6 +218,9 @@ func templateSources(t *testing.T) map[string]string {
 	}
 	out := map[string]string{}
 	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
 		b, err := tmplFS.ReadFile("templates/" + e.Name())
 		if err != nil {
 			t.Fatal(err)

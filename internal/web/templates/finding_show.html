@@ -83,6 +83,7 @@
   <div>
     <dt class="text-muted-foreground font-semibold">Severity</dt>
     <dd>
+      {{if $.Sharing}}{{if $f.Severity}}{{$f.Severity}}{{else}}-{{end}}{{else}}
       <form method="post" action="/findings/{{$f.ID}}/fields" class="flex flex-wrap items-center gap-1">
         <input type="hidden" name="anchor" value="finding-summary">
         <input type="text" class="input h-8 w-28" name="severity" aria-label="Severity" value="{{$f.Severity}}" list="severity-options">
@@ -91,6 +92,7 @@
         </datalist>
         <button type="submit" class="btn-sm-outline">Save</button>
       </form>
+      {{end}}
       {{range $f.SeverityCapList}}<div class="text-xs text-muted-foreground mt-1">{{.}}</div>{{end}}
       {{if $f.SeverityCalibrationIncomplete}}<div class="text-xs text-amber-700 dark:text-amber-400 mt-1">Calibration incomplete</div>{{end}}
     </dd>
@@ -732,6 +734,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
   </details>
   {{end}}
 
+  {{if not $.Sharing}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
       <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
@@ -757,8 +760,9 @@ git commit -m "fix: {{$f.Title}}"</pre>
       </form>
     </section>
   </details>
+  {{end}}
 
-  {{if .ShowExposure}}
+  {{if and (not $.Sharing) .ShowExposure}}
   <details id="exposure" open class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
       <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
@@ -984,6 +988,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
   {{end}}
 </section>
 <section class="accordion">
+  {{if not $.Sharing}}
   <details id="disclosure-fields" class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
       <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
@@ -1057,6 +1062,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
       </form>
     </section>
   </details>
+  {{end}}
 
   <details id="communications" class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
@@ -1066,6 +1072,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
       </h3>
     </summary>
     <section class="pb-4 grid gap-3">
+      {{if not $.Sharing}}
       <form method="post" action="/findings/{{$f.ID}}/communications" class="form grid grid-cols-4 gap-2">
         <select class="input" name="channel">
           {{range (list "email" "ghsa" "issue" "pr" "direct" "registry")}}<option value="{{.}}">{{.}}</option>{{end}}
@@ -1087,6 +1094,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
           <button type="submit" class="btn-sm-outline">Log communication</button>
         </div>
       </form>
+      {{end}}
       {{if .Communications}}
       <div class="overflow-x-auto">
         <table class="table w-full text-sm">
@@ -1118,6 +1126,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
       </h3>
     </summary>
     <section class="pb-4 grid gap-3">
+      {{if not $.Sharing}}
       <form method="post" action="/findings/{{$f.ID}}/references" class="form grid grid-cols-3 gap-2">
         <input type="text" class="input col-span-2" name="url" placeholder="https://..." required>
         <input type="text" class="input" name="tags" placeholder="tags: issue, pr, cve, ghsa, patch">
@@ -1126,6 +1135,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
           <button type="submit" class="btn-sm-outline">Add reference</button>
         </div>
       </form>
+      {{end}}
       {{if .References}}
       <div class="overflow-x-auto">
         <table class="table w-full text-sm">
@@ -1209,6 +1219,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
           <button type="submit" class="btn-sm-outline">Add note</button>
         </div>
       </form>
+      {{if not $.Sharing}}
       <form method="post" action="/findings/{{$f.ID}}/reviews" class="form grid gap-2">
         <span class="text-sm font-semibold">Record a review</span>
         <div class="grid gap-2">
@@ -1247,6 +1258,7 @@ git commit -m "fix: {{$f.Title}}"</pre>
         </div>
       </form>
     </div>
+    {{end}}
   </aside>
 </div>
 <section class="accordion border-t">

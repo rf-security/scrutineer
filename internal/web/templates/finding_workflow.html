@@ -121,6 +121,7 @@
                 title="A real bug, but not a security issue: close it to fix in public">
           Not a security bug
         </button>
+        {{if not .Sharing}}
         {{if .CriticInFlight}}
           <button type="button" class="btn-outline" disabled title="A critic scan is already queued or running for this finding">
             <i data-lucide="loader-circle" class="animate-spin"></i> Viability in progress
@@ -131,9 +132,11 @@
             <i data-lucide="route"></i> Assess viability {{template "model_job_marker"}}
           </button>
         {{end}}
+        {{end}}
         {{template "finding_disclose_early" .}}
 
       {{else if eq $s "triaged"}}
+        {{if not .Sharing}}
         {{if .DisclosureBlocked}}
           <button type="button" class="btn" disabled title="The latest critic assessment is NON_VIABLE">
             <i data-lucide="ban"></i> Disclosure blocked
@@ -186,6 +189,7 @@
                 title="Shrink the reproduction to the smallest one that still triggers the same bug; the original is kept">
           <i data-lucide="shrink"></i> Minimize reproducer
         </button>
+        {{end}}
         {{if and .HasDisclosureDraft (not .DisclosureBlocked)}}
           <button type="submit" name="status" value="ready" class="btn-outline"
                   hx-post="/findings/{{$id}}/status">
@@ -211,13 +215,14 @@
             <i data-lucide="file-check-2"></i> Review disclosure
           </a>
         {{end}}
-        {{if and (not .DisclosureBlocked) (not (or (eq .Severity "High") (eq .Severity "Critical")))}}
+        {{if and (not .Sharing) (not .DisclosureBlocked) (not (or (eq .Severity "High") (eq .Severity "Critical")))}}
           <button type="submit" class="btn-outline" formaction="/findings/{{$id}}/public-issue" data-model-job data-tooltip="Starts a model scan and uses tokens."
                   hx-post="/findings/{{$id}}/public-issue">
             <i data-lucide="message-square-plus"></i> File public issue {{template "model_job_marker"}}
           </button>
         {{end}}
         {{if .DisclosureBlocked}}
+          {{if not .Sharing}}
           {{if .CriticInFlight}}
             <button type="button" class="btn-outline" disabled title="A critic scan is already queued or running for this finding">
               <i data-lucide="loader-circle" class="animate-spin"></i> Viability in progress
@@ -227,6 +232,7 @@
                     hx-post="/findings/{{$id}}/critic">
               <i data-lucide="route"></i> Reassess viability {{template "model_job_marker"}}
             </button>
+          {{end}}
           {{end}}
           <button type="button" class="btn" disabled title="The latest critic assessment is NON_VIABLE">
             <i data-lucide="ban"></i> Reporting blocked
@@ -275,6 +281,7 @@
   </section>
 
   <section class="border-t pt-3 grid gap-2 text-xs text-muted-foreground">
+    {{if not .Sharing}}
     <form id="verification-run" method="post" action="/findings/{{$id}}/verify" hx-post="/findings/{{$id}}/verify" hx-swap="none" class="grid gap-2">
       <div class="flex items-center gap-2">
         <i data-lucide="shield-check" class="size-3.5"></i>
@@ -292,13 +299,16 @@
         <textarea id="verification-feedback" name="feedback" class="input w-full mt-2 text-sm" rows="3" maxlength="4000" {{if .VerifyInFlight}}disabled{{end}}></textarea>
       </details>
     </form>
+    {{end}}
     <div class="flex items-center gap-2">
       <i data-lucide="bug" class="size-3.5"></i>
       <span>Exploitation status</span>
       {{if eq .ExploitedInWild "yes"}}<span class="badge-destructive">yes</span>{{else if eq .ExploitedInWild "no"}}<span class="badge-outline">no</span>{{else}}<span>unknown</span>{{end}}
+      {{if not .Sharing}}
       <button type="button" data-dialog="exploitation-{{$id}}" class="btn-sm-outline ml-auto">
         <i data-lucide="pencil"></i> Edit
       </button>
+      {{end}}
     </div>
     {{if .ExploitedInWildEvidence}}<p class="pl-6">{{.ExploitedInWildEvidence}}</p>{{end}}
   </section>
@@ -334,6 +344,7 @@
   </article>
 </dialog>
 
+{{if not .Sharing}}
 <dialog id="exploitation-{{$id}}" class="dialog" aria-labelledby="exploitation-{{$id}}-title" aria-describedby="exploitation-{{$id}}-desc">
   <article>
     <header>
@@ -362,9 +373,10 @@
   </article>
 </dialog>
 {{end}}
+{{end}}
 
 {{define "finding_disclose_early"}}
-{{if not .DisclosureBlocked}}
+{{if and (not .Sharing) (not .DisclosureBlocked)}}
   {{if .DiscloseInFlight}}
     <button type="button" class="btn-outline" disabled title="A disclosure scan is already queued or running for this finding">
       <i data-lucide="loader-circle" class="animate-spin"></i> {{if .HasDisclosureDraft}}Regeneration in progress{{else}}Drafting disclosure{{end}}

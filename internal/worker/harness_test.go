@@ -410,8 +410,8 @@ func TestSkillJobPromptHonoursToolSet(t *testing.T) {
 	}
 }
 
-// TestCappedEffort pins the one backend whose effort ladder is shorter than
-// scrutineer's: copilot stops at xhigh, everything else takes "max" unchanged.
+// TestCappedEffort pins the backends whose top effort level is not "max":
+// copilot stops at xhigh, codex tops out at ultra, the rest take "max".
 func TestCappedEffort(t *testing.T) {
 	copilot, err := HarnessByName("copilot")
 	if err != nil {
@@ -428,7 +428,8 @@ func TestCappedEffort(t *testing.T) {
 		{"copilot high untouched", copilot, "high", "high"},
 		{"copilot empty untouched", copilot, "", ""},
 		{"claude keeps max", ClaudeHarness{}, "max", "max"},
-		{"codex keeps max", CodexHarness{}, "max", "max"},
+		{"codex max maps to ultra", CodexHarness{}, "max", "ultra"},
+		{"codex xhigh untouched", CodexHarness{}, "xhigh", "xhigh"},
 		{"opencode keeps max", OpencodeHarness{}, "max", "max"},
 	}
 	for _, tc := range tests {

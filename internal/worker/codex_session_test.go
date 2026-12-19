@@ -103,7 +103,7 @@ func TestRunSkillCodexSessions(t *testing.T) {
 			if (err != nil) != tc.wantError || result.SessionID != tc.wantSession {
 				t.Fatalf("RunSkill = %+v, %v; want session %q, error %v", result, err, tc.wantSession, tc.wantError)
 			}
-			calls := codexSessionCalls(t, log, cmp.Or(tc.effort, runner.Effort))
+			calls := codexSessionCalls(t, log, CappedEffort(CodexHarness{}, cmp.Or(tc.effort, runner.Effort)))
 			if len(calls) != tc.wantCalls {
 				t.Fatalf("got %d invocations, want %d: %q", len(calls), tc.wantCalls, calls)
 			}
@@ -136,7 +136,7 @@ func TestQueuedCodexScanPassesEffortAndPersistsReport(t *testing.T) {
 	if repo.Posture != "ready" || scan.Backend != "codex" || scan.InputTokens != 100 || scan.OutputTokens != 20 {
 		t.Fatalf("persisted posture=%q scan=%+v", repo.Posture, scan)
 	}
-	if calls := codexSessionCalls(t, log, "max"); len(calls) != 1 {
+	if calls := codexSessionCalls(t, log, "ultra"); len(calls) != 1 {
 		t.Fatalf("got %d Codex invocations, want one", len(calls))
 	}
 }

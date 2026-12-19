@@ -114,6 +114,20 @@ with `codex.auth_file`. It only *selects* the program: the organization,
 project and model must already be approved for it, and leaving it unset keeps
 the server default.
 
+Programs are often model-specific (a mainline model rejects `daybreak_red`).
+To send a program only for the models that need it, set it on the `models:`
+entry instead; a model's own value wins over `codex.cyber_access_program`, and
+a model with neither sends no flag:
+
+    models:
+      - name: GPT-6 Cyber
+        id:   gpt-6-cyber
+        cyber_access_program: daybreak_red
+      - name: GPT-6.3 Astra
+        id:   gpt-6.3-astra
+        tier: max
+        cyber_access_program: daybreak_blue
+
 The codex backend requires the containerised runner. `--no-container` with
 `-backend codex` is rejected at startup: the codex binary lives in the runner
 image, not on the host, and the local fallback (`LocalClaude`) is claude-only.

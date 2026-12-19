@@ -1525,6 +1525,45 @@ func TestValidateFlagsCodexCyberAccessProgram(t *testing.T) {
 	}
 }
 
+// TestModelCyberAccessPrograms checks models[].cyber_access_program is
+// collected per model id and validated like the codex-wide value.
+func TestModelCyberAccessPrograms(t *testing.T) {
+	if got := modelCyberAccessPrograms([]config.Model{{ID: "gpt-plain"}}); got != nil {
+		t.Fatalf("no programs configured = %v, want nil", got)
+	}
+	got := modelCyberAccessPrograms([]config.Model{
+		{ID: "gpt-cyber", CyberAccessProgram: "daybreak_red"},
+		{ID: "gpt-plain"},
+	})
+	if len(got) != 1 || got["gpt-cyber"] != "daybreak_red" {
+		t.Fatalf("modelCyberAccessPrograms = %v", got)
+	}
+
+	base := func() *flags {
+		return &flags{
+			backend:                       "codex",
+			codexModelCyberAccessPrograms: map[string]string{"gpt-cyber": "daybreak_red"},
+			cloneMode:                     "shallow",
+			runtime:                       "docker",
+			selinux:                       "auto",
+			subprojectScope:               "hard",
+		}
+	}
+	if err := validateFlags(base()); err != nil {
+		t.Fatalf("valid per-model program: %v", err)
+	}
+	nonCodex := base()
+	nonCodex.backend = "claude"
+	if err := validateFlags(nonCodex); err == nil || !strings.Contains(err.Error(), "requires backend") {
+		t.Fatalf("non-Codex backend error = %v", err)
+	}
+	unknown := base()
+	unknown.codexModelCyberAccessPrograms["gpt-cyber"] = "daybreak_green"
+	if err := validateFlags(unknown); err == nil || !strings.Contains(err.Error(), "models[gpt-cyber]") {
+		t.Fatalf("unknown per-model program error = %v", err)
+	}
+}
+
 func TestEnforceCodexAccountAuthConcurrency(t *testing.T) {
 	f := &flags{codexAuthFile: "/secure/auth.json", concurrency: 12}
 	enforceCodexAccountAuthConcurrency(f, quietLog())

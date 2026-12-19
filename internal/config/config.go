@@ -292,6 +292,8 @@ type Config struct {
 	// (cmd/sharing). It is optional; unset values fall back to the matching
 	// root config, so a deployment that runs the portal against the same
 	// database as the main app needs no sharing block at all.
+	// AccessGrants are explicit, read-only additions to the repositories GitHub
+	// reports with write, maintain, or admin permission.
 	Sharing SharingConfig `yaml:"sharing"`
 }
 
@@ -559,8 +561,9 @@ func ParseBackendPreflightTTL(s string) (time.Duration, error) {
 	return d, nil
 }
 
-// SharingConfig holds settings specific to the external maintainer portal
-// (cmd/sharing).
+// SharingConfig holds non-secret settings specific to the external maintainer
+// portal (cmd/sharing). OAuth and session secrets remain environment-only in
+// internal/sharing.
 type SharingConfig struct {
 	// Database optionally points the sharing portal at a different database
 	// connection than the main app — e.g. a read replica or a least-privilege
@@ -568,6 +571,10 @@ type SharingConfig struct {
 	// block, and unset fields inherit the root database config (see
 	// Config.SharingDatabase), so setting only `dsn` reuses the root driver.
 	Database DatabaseConfig `yaml:"database"`
+
+	// AccessGrants give individual GitHub users read access to listed
+	// repositories (see SharingAccessGrant).
+	AccessGrants []SharingAccessGrant `yaml:"access_grants"`
 }
 
 // SharingDatabase returns the database configuration the sharing portal
@@ -594,6 +601,17 @@ func (c *Config) SharingDatabase() DatabaseConfig {
 type DatabaseConfig struct {
 	Driver string `yaml:"driver"`
 	DSN    string `yaml:"dsn"`
+}
+
+// SharingAccessGrant gives one immutable GitHub user identity read access to
+// findings for an exact set of repositories. GitHubUserID is the numeric ID
+// returned by GET /user; a login is deliberately not accepted because it can
+// be renamed or reused. Repository entries are canonical https GitHub URLs.
+type SharingAccessGrant struct {
+	GitHubUserID int64      `yaml:"github_user_id"`
+	Repositories []string   `yaml:"repositories"`
+	Reason       string     `yaml:"reason"`
+	ExpiresAt    *time.Time `yaml:"expires_at"`
 }
 
 // ParseScanTimeout validates and parses a scan_timeout string. Empty

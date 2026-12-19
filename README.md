@@ -69,6 +69,7 @@ Read [threatmodel.md](threatmodel.md) for isolation limits and [running.md](docs
 - [docs/oss-crs.md](docs/oss-crs.md) -- running Scrutineer as an OSS-CRS auditing CRS for source-only campaigns with the `scrutineer audit` command behind it
 - [docs/interchange.md](docs/interchange.md) -- federation interchange format: in-toto record envelope, salted finding hashes, the claim-check endpoint, the public and members-only feeds with their export/import syncs (threat surface: T14 in [threatmodel.md](threatmodel.md))
 - [docs/codex.md](docs/codex.md) -- the codex backend: what differs from claude, sandbox interaction, adding another backend
+- [docs/sharing.md](docs/sharing.md) -- external maintainer portal, GitHub authorization, and explicit read-only repository grants
 - [docs/opencode.md](docs/opencode.md) -- OpenCode provider credentials, images, auth state, readiness, and egress
 - [docs/copilot.md](docs/copilot.md) -- the copilot backend: GitHub token credential handling and egress
 - [docs/podman.md](docs/podman.md) -- security model and known gaps for the podman / rootless runtime (sandbox isolation, hardened-mode verification)

@@ -2,26 +2,32 @@ package worker
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"slices"
 	"time"
 
 	ecosystems "github.com/ecosyste-ms/ecosystems-go"
 	"github.com/git-pkgs/enrichment"
+	"github.com/git-pkgs/purl"
 	"gorm.io/gorm"
 
 	"scrutineer/internal/db"
 )
 
-// Per-source cache TTLs. Commits/issues/advisories move on a
-// disclosure-relevant cadence (lead-maintainer turnover, freshly published
-// CVEs) so they refresh weekly; registry ownership, dependents and repo
-// cosmetics drift slowly enough for a month.
+// Per-source cache TTLs. Advisories refresh daily so a newly published
+// advisory reaches scans quickly. Commits and issues move on a
+// disclosure-relevant cadence (lead-maintainer turnover) so they refresh
+// weekly; registry ownership, dependents and repo cosmetics drift slowly
+// enough for a month.
 const (
 	ttlCommits    = 7 * 24 * time.Hour
 	ttlIssues     = 7 * 24 * time.Hour
-	ttlAdvisories = 7 * 24 * time.Hour
+	ttlAdvisories = 24 * time.Hour
 	ttlPackages   = 30 * 24 * time.Hour
 	ttlDependents = 30 * 24 * time.Hour
 	ttlRepo       = 30 * 24 * time.Hour
@@ -95,11 +101,62 @@ func ResolvePURLRepositoryURL(ctx context.Context, purl string) string {
 		return ""
 	}
 	for _, pkg := range pkgs {
-		if pkg.RepositoryUrl != nil && *pkg.RepositoryUrl != "" {
-			return *pkg.RepositoryUrl
+		if u, err := pkg.RepositoryURL.Get(); err == nil && u != "" {
+			return u
 		}
 	}
 	return ""
+}
+
+// ResolvePURLRepositoryURLs resolves package identities in bulk, retaining
+// the original versioned PURLs as result keys.
+func ResolvePURLRepositoryURLs(ctx context.Context, purls []string) (map[string]string, error) {
+	client, err := ecosystems.NewClient(userAgent)
+	if err != nil {
+		return nil, err
+	}
+	return resolvePURLRepositoryURLs(ctx, client, purls)
+}
+
+func repositoryLookupPURL(raw string) string {
+	p, err := purl.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	p = p.WithoutVersion()
+	p.Subpath = ""
+	return p.String()
+}
+
+func resolvePURLRepositoryURLs(ctx context.Context, client *ecosystems.Client, purls []string) (map[string]string, error) {
+	identities := make([]string, 0, len(purls))
+	for _, raw := range purls {
+		if key := repositoryLookupPURL(raw); key != "" {
+			identities = append(identities, key)
+		}
+	}
+	slices.Sort(identities)
+	identities = slices.Compact(identities)
+	packages, err := client.BulkLookup(ctx, identities)
+	if err != nil {
+		return nil, err
+	}
+	byIdentity := make(map[string]string, len(packages))
+	for key, pkg := range packages {
+		if pkg == nil {
+			continue
+		}
+		if repo, err := pkg.RepositoryURL.Get(); err == nil && repo != "" {
+			byIdentity[repositoryLookupPURL(key)] = repo
+		}
+	}
+	result := make(map[string]string, len(purls))
+	for _, raw := range purls {
+		if repo := byIdentity[repositoryLookupPURL(raw)]; repo != "" {
+			result[raw] = repo
+		}
+	}
+	return result, nil
 }
 
 // ecosystemsSource describes one cached upstream payload: which columns it
@@ -140,8 +197,9 @@ func ecosystemsSources() []ecosystemsSource {
 // re-fetched, so a scan whose cache is current is a no-op; with staleOnly
 // false (the eager on-add path) every source is fetched. Best-effort:
 // upstream client and fetch failures are logged and skipped, never fatal, so a
-// flaky ecosyste.ms neither blocks a scan nor breaks repo creation. Local
-// (file://) repos are skipped since they have no upstream entry.
+// flaky ecosyste.ms neither blocks a scan nor breaks repo creation, and a
+// transport-level failure abandons the remaining sources (see unreachable).
+// Local (file://) repos are skipped since they have no upstream entry.
 func RefreshEcosystems(ctx context.Context, gdb *gorm.DB, repoID uint, staleOnly bool, log *slog.Logger) error {
 	return refreshEcosystems(ctx, gdb, repoID, staleOnly, log, nil)
 }
@@ -172,7 +230,22 @@ func refreshEcosystems(ctx context.Context, gdb *gorm.DB, repoID uint, staleOnly
 		}
 		body, err := src.fetch(ctx, fetcher, repo.URL)
 		if err != nil {
+			// A cancelled scan or an expired deadline is the caller giving
+			// up, not upstream being down; reported separately so the
+			// unreachable warning stays a signal about ecosyste.ms.
+			if ctx.Err() != nil {
+				log.Warn("ecosystems enrichment cancelled", "repo", repoID, "source", src.key, "err", err)
+				return nil
+			}
+			if unreachable(err) {
+				log.Warn("ecosystems unreachable, skipping enrichment", "repo", repoID, "source", src.key, "err", err)
+				return nil
+			}
 			log.Warn("ecosystems fetch failed", "repo", repoID, "source", src.key, "err", err)
+			continue
+		}
+		// Pending or absent data must not erase cached summaries or advance their TTL.
+		if body == nil {
 			continue
 		}
 		if err := gdb.Model(&db.Repository{}).Where("id = ?", repoID).Updates(map[string]any{
@@ -189,6 +262,30 @@ func refreshEcosystems(ctx context.Context, gdb *gorm.DB, repoID uint, staleOnly
 		}
 	}
 	return nil
+}
+
+// unreachable reports whether err means the host could not be reached at all:
+// name resolution, the dial itself, or the TLS handshake. Those are the shapes
+// a denied domain produces, and it produces them for every ecosyste.ms host
+// alike, so the pass stops after the first instead of paying one timeout per
+// source on every scan.
+//
+// Deliberately NOT included: a response that is merely slow or absent. The six
+// sources span five hosts (repos, packages, advisories, commits, issues), each
+// with its own 30s client timeout, so treating one host's response timeout as
+// "everything is down" would let a single degraded host permanently starve the
+// sources ordered after it: a failed fetch never writes its `fetched_at`, so
+// the staleOnly pass restarts at the same one every scan. A slow host, like a
+// plain 404, stays per-source.
+func unreachable(err error) bool {
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	var certErr *tls.CertificateVerificationError
+	var recordErr tls.RecordHeaderError
+	// A TLS-intercepting proxy or a captive portal answering the domain fails
+	// the handshake, not the dial, so neither is a net.OpError.
+	return errors.As(err, &dnsErr) || errors.As(err, &opErr) ||
+		errors.As(err, &certErr) || errors.As(err, &recordErr)
 }
 
 // stale reports whether the source's cached payload is missing or older than
@@ -249,7 +346,7 @@ func (f *productionEcosystemsFetcher) fetchCommits(ctx context.Context, repoURL 
 		return nil, err
 	}
 	if commits == nil {
-		return nil, fmt.Errorf("commits summary not found")
+		return nil, nil
 	}
 	return json.Marshal(commits)
 }
@@ -260,7 +357,7 @@ func (f *productionEcosystemsFetcher) fetchIssues(ctx context.Context, repoURL s
 		return nil, err
 	}
 	if issues == nil {
-		return nil, fmt.Errorf("issues summary not found")
+		return nil, nil
 	}
 	return json.Marshal(issues)
 }

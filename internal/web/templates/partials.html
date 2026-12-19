@@ -1,3 +1,7 @@
+{{/* model_job_marker flags a button that starts a model scan and uses tokens.
+     Every such button also carries data-model-job (enforced by TestModelJobButtonsAreMarked). */}}
+{{define "model_job_marker"}}<i data-lucide="sparkles" class="model-job size-3.5" aria-hidden="true"></i><span class="sr-only">uses model tokens</span>{{end}}
+
 {{define "crumbs"}}
 <ol class="text-muted-foreground flex flex-wrap items-center gap-1.5 text-sm sm:gap-2.5 mb-2">
   {{range $i, $c := .}}
@@ -72,4 +76,34 @@
     <p class="text-muted-foreground text-sm">{{.Body}}</p>
   </header>
 </div>
+{{end}}
+
+{{define "repo-sort-menu"}}
+<div class="dropdown-menu">
+  <button type="button" class="btn-outline" aria-haspopup="menu" aria-expanded="false">
+    <i data-lucide="arrow-down-wide-narrow"></i>
+    {{$sk := sortkey .Sort}}{{if .Priorities}}Priority{{else if eq $sk "name"}}Name{{else if eq $sk "stars"}}Stars{{else if eq $sk "language"}}Language{{else if eq $sk "findings"}}Findings{{else}}Newest{{end}}
+    <i data-lucide="chevron-down"></i>
+  </button>
+  <div data-popover aria-hidden="true" data-align="end">
+    <div role="menu">
+      {{range (list "newest" "findings" "name" "stars" "language")}}
+        <a role="menuitem" href="/?q={{$.Q}}&language={{$.Language}}&origin={{$.Origin}}&sort={{.}}"
+           {{if and (not $.Priorities) (eq . (sortkey $.Sort))}}aria-current="true"{{end}}>{{.}}</a>
+      {{end}}
+      <a role="menuitem" href="/?view=priorities&q={{.Q}}&language={{.Language}}&origin={{.Origin}}"{{if .Priorities}} aria-current="true"{{end}}>priority</a>
+    </div>
+  </div>
+</div>
+{{end}}
+
+{{/* live-table subscribes to scan status events and re-requests URL to replace
+     the one element named by Target, which keeps the reader's scroll, filters
+     and sort. Render it OUTSIDE that element: the swap replaces the target, and
+     this element owns the EventSource driving it. The delay debounces the burst
+     a finishing scan group produces into a single request. */}}
+{{define "live-table"}}
+<div hx-ext="sse" sse-connect="/events?events=scan-status"
+     hx-get="{{.URL}}" hx-trigger="sse:scan-status delay:300ms"
+     hx-target="{{.Target}}" hx-swap="outerHTML" hidden></div>
 {{end}}

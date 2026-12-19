@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,13 +12,17 @@ import (
 // side of a finding's primary location.
 const snippetContextLines = 5
 
+// snippetMaxBytes caps how much of a source file is read when extracting a
+// snippet, since the path is reported by an untrusted runner.
+const snippetMaxBytes = 1 << 20
+
 // readSnippet returns the source lines around the finding's primary
 // location (file:line) read from srcDir, with snippetContextLines of
 // context on either side. It applies the same untrusted-path discipline as
 // vidSinks: the location must parse to a path with a line number, stay
-// inside the checkout after symlink resolution, and point at a regular
-// file. Returns "" when any of that fails or the line is past EOF, so
-// callers treat a missing snippet as not-captured rather than an error.
+// inside the descriptor-rooted checkout, and point at a regular file. Returns
+// "" when any of that fails or the line is past EOF, so callers treat a
+// missing snippet as not-captured rather than an error.
 func readSnippet(srcDir, location string) string {
 	loc := strings.TrimPrefix(strings.TrimSpace(location), "./")
 	m := vidLocRE.FindStringSubmatch(loc)
@@ -29,18 +34,17 @@ func readSnippet(srcDir, location string) string {
 	if err != nil || path == "" || line < 1 || !filepath.IsLocal(path) {
 		return ""
 	}
-	root, err := filepath.EvalSymlinks(srcDir)
+	root := openSourceRoot(srcDir)
+	if root == nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+	f, err := openSourceFile(root, path)
 	if err != nil {
 		return ""
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Join(srcDir, path))
-	if err != nil || !strings.HasPrefix(resolved, root+string(filepath.Separator)) {
-		return ""
-	}
-	if fi, err := os.Stat(resolved); err != nil || !fi.Mode().IsRegular() {
-		return ""
-	}
-	data, err := os.ReadFile(resolved)
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, snippetMaxBytes))
 	if err != nil {
 		return ""
 	}
@@ -51,4 +55,25 @@ func readSnippet(srcDir, location string) string {
 	start := max(line-1-snippetContextLines, 0)
 	end := min(line+snippetContextLines, len(lines))
 	return strings.Join(lines[start:end], "\n")
+}
+
+// openSourceRoot rejects a symlink at srcDir itself and verifies that the
+// descriptor still names the directory inspected before opening it. All child
+// operations through the returned Root are then confined beneath that inode,
+// including when a runner changes symlinks concurrently.
+func openSourceRoot(srcDir string) *os.Root {
+	entryInfo, err := os.Lstat(srcDir)
+	if err != nil || !entryInfo.IsDir() {
+		return nil
+	}
+	root, err := os.OpenRoot(srcDir)
+	if err != nil {
+		return nil
+	}
+	rootInfo, err := root.Stat(".")
+	if err != nil || !rootInfo.IsDir() || !os.SameFile(entryInfo, rootInfo) {
+		_ = root.Close()
+		return nil
+	}
+	return root
 }

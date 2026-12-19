@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	sbomMaxUploadBytes = 32 << 20
-	sbomResolveTimeout = 10 * time.Minute
+	sbomMaxUploadBytes  = 32 << 20
+	sbomResolveTimeout  = 10 * time.Minute
+	sbomInsertBatchSize = 50
 )
 
 func (s *Server) registerSBOMRoutes(mux *http.ServeMux) {
@@ -31,7 +32,10 @@ func (s *Server) registerSBOMRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) sbomList(w http.ResponseWriter, r *http.Request) {
-	q := s.DB.Model(&db.SBOMUpload{})
+	// Generated per-repository snapshots share this table but are one row per
+	// dependencies scan; listing them here would bury the operator's uploads.
+	// They surface via the repository and portfolio views instead.
+	q := s.DB.Model(&db.SBOMUpload{}).Where("origin = ?", db.SBOMOriginUploaded)
 	sortCol, dir := splitSort(r.URL.Query().Get("sort"))
 	switch sortCol {
 	case "name":
@@ -57,7 +61,7 @@ func (s *Server) sbomList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) sbomNew(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, "sbom_new.html", nil)
+	s.render(w, r, "sbom_new.html", map[string]any{pageTitleKey: "Upload SBOM"})
 }
 
 func (s *Server) sbomUpload(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +91,7 @@ func (s *Server) sbomUpload(w http.ResponseWriter, r *http.Request) {
 		Format:        string(doc.Type),
 		SpecVersion:   doc.SpecVersion,
 		Raw:           data,
+		Origin:        db.SBOMOriginUploaded,
 		PackageCount:  len(doc.Packages),
 		ImportPending: true,
 	}
@@ -101,7 +106,7 @@ func (s *Server) sbomUpload(w http.ResponseWriter, r *http.Request) {
 			Scope:     scope[p.ID],
 		})
 	}
-	if err := s.DB.Create(&up).Error; err != nil {
+	if err := s.DB.Session(&gorm.Session{CreateBatchSize: sbomInsertBatchSize}).Create(&up).Error; err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -149,7 +154,7 @@ func (s *Server) sbomShow(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if err := s.DB.Preload("Packages.Repository").First(&up, id).Error; err != nil {
+	if err := s.DB.Preload("Packages.SourceRepository").First(&up, id).Error; err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -173,8 +178,8 @@ func (s *Server) sbomShow(w http.ResponseWriter, r *http.Request) {
 
 	reposByID := make(map[uint]db.Repository)
 	for _, p := range pkgs {
-		if p.Repository != nil {
-			reposByID[p.Repository.ID] = *p.Repository
+		if p.SourceRepository != nil {
+			reposByID[p.SourceRepository.ID] = *p.SourceRepository
 		}
 	}
 	repoIDs := make([]uint, 0, len(reposByID))
@@ -221,16 +226,16 @@ func (s *Server) sbomShow(w http.ResponseWriter, r *http.Request) {
 
 	resolved, withRepo := 0, 0
 	for _, p := range pkgs {
-		if p.RepositoryID != nil || p.ResolveError != "" {
+		if p.SourceRepositoryID != nil || p.ResolveError != "" {
 			resolved++
 		}
-		if p.RepositoryID != nil {
+		if p.SourceRepositoryID != nil {
 			withRepo++
 		}
 	}
 
 	s.render(w, r, "sbom_show.html", map[string]any{
-		"SBOM": up, "Packages": pkgs,
+		"SBOM": up, "Packages": pkgs, pageTitleKey: up.Name,
 		"Findings": findings, "FindingsTotal": findingsTotal,
 		"Advisories": advisories, "AdvisoriesTotal": advisoriesTotal,
 		"Repos":    reposByID,
@@ -311,40 +316,94 @@ func (s *Server) sbomDelete(w http.ResponseWriter, r *http.Request) {
 	s.redirect(w, r, "/sboms")
 }
 
-// resolveSBOMPackages walks every unresolved package in the upload, looks up
-// its source repository via packages.ecosyste.ms, FirstOrCreates the repo,
-// enqueues the default triage skill if the repo is new, and links the
-// package row. Runs in the background after the operator confirms import so the page can render
-// immediately.
+func (s *Server) autoResolveGeneratedSBOM(scan *db.Scan) {
+	if scan.Status != db.ScanDone || scan.SubPath != "" {
+		return
+	}
+	var uploads []db.SBOMUpload
+	if err := s.DB.Select("id").Where("scan_id = ? AND origin = ? AND current = ?", scan.ID, db.SBOMOriginGenerated, true).Find(&uploads).Error; err != nil {
+		s.Log.Error("find generated SBOM", "scan", scan.ID, "err", err)
+		return
+	}
+	for _, upload := range uploads {
+		s.goResolve(upload.ID)
+	}
+}
+
+// Uploaded snapshots triage direct dependencies; generated ones only link repositories.
 func (s *Server) resolveSBOMPackages(uploadID uint) {
 	ctx, cancel := context.WithTimeout(context.Background(), sbomResolveTimeout)
 	defer cancel()
 
+	var upload db.SBOMUpload
+	if err := s.DB.First(&upload, uploadID).Error; err != nil || upload.ImportPending {
+		return
+	}
 	var pkgs []db.SBOMPackage
-	s.DB.Where("sbom_upload_id = ? AND repository_id IS NULL", uploadID).Find(&pkgs)
+	if err := s.DB.Where("sbom_upload_id = ? AND source_repository_id IS NULL", uploadID).Order("id").Find(&pkgs).Error; err != nil {
+		s.Log.Error("load SBOM packages", "sbom", uploadID, "err", err)
+		return
+	}
+	purls := make([]string, 0, len(pkgs))
+	for _, p := range pkgs {
+		if p.PURL != "" {
+			purls = append(purls, p.PURL)
+		}
+	}
+	var resolved map[string]string
+	var lookupErr error
+	if s.ecosystemsEnrichment && len(purls) > 0 {
+		resolved, lookupErr = s.resolvePURLs(ctx, purls)
+	}
 
 	for i := range pkgs {
 		p := &pkgs[i]
 		if p.PURL == "" {
-			s.DB.Model(p).Update("resolve_error", "no purl")
+			s.recordSBOMResolveError(p, noPURLError)
 			continue
 		}
-		repoURL := s.resolvePURL(ctx, p.PURL)
+		if !s.ecosystemsEnrichment {
+			// Whatever an earlier enabled run concluded is more precise than
+			// "the operator turned enrichment off", so a re-resolve with the
+			// setting flipped keeps it instead of overwriting it.
+			if p.ResolveError == "" {
+				s.recordSBOMResolveError(p, ecosystemsDisabled)
+			}
+			continue
+		}
+		if lookupErr != nil {
+			s.recordSBOMResolveError(p, "repository lookup failed: "+lookupErr.Error())
+			continue
+		}
+		repoURL := resolved[p.PURL]
 		if repoURL == "" {
-			s.DB.Model(p).Update("resolve_error", "no repository_url for purl")
+			s.recordSBOMResolveError(p, "no repository_url for purl")
 			continue
 		}
 		input, err := ParseRepoInput(repoURL)
 		if err != nil {
-			s.DB.Model(p).Update("resolve_error", err.Error())
+			s.recordSBOMResolveError(p, err.Error())
 			continue
 		}
-		repo, _, err := s.createOrTriageRepo(ctx, input, "", p.Scope != sbom.ScopeTransitive)
+		triage := upload.Origin == db.SBOMOriginUploaded && p.Scope != sbom.ScopeTransitive
+		origin := db.RepositoryOriginDependency
+		if triage {
+			origin = db.RepositoryOriginUser
+		}
+		repo, _, err := s.createOrTriageRepo(ctx, input, "", triage, origin)
 		if err != nil {
-			s.DB.Model(p).Update("resolve_error", err.Error())
+			s.recordSBOMResolveError(p, err.Error())
 			continue
 		}
-		s.DB.Model(p).Updates(map[string]any{"repository_id": repo.ID, "resolve_error": ""})
+		if err := s.DB.Model(p).Updates(map[string]any{"source_repository_id": repo.ID, "resolve_error": ""}).Error; err != nil {
+			s.Log.Error("link SBOM package", "package", p.ID, "err", err)
+		}
+	}
+}
+
+func (s *Server) recordSBOMResolveError(pkg *db.SBOMPackage, reason string) {
+	if err := s.DB.Model(pkg).Update("resolve_error", reason).Error; err != nil {
+		s.Log.Error("save SBOM resolution error", "package", pkg.ID, "err", err)
 	}
 }
 

@@ -7,47 +7,74 @@
 # update the selected asset and checksum atomically. A mismatched tag/digest in
 # a Renovate PR fails sha256sum below and usually means asset identification
 # failed upstream.
-ARG CLAUDE_AMD64_LOCK=v2.1.215@sha256:fbbecf88a9f2c397c07f0d1568d55e0dba346983836252492144ff389ab5729d
-ARG CLAUDE_ARM64_LOCK=v2.1.215@sha256:16279120e232ad9e97a5377232dd45b1f375ea917bf37205a5419c2919a36432
-ARG CODEX_VERSION=0.142.5
-ARG OPENCODE_VERSION=1.17.12
-ARG SEMGREP_VERSION=1.167.0
+ARG CLAUDE_AMD64_LOCK=v2.1.346@sha256:60f9a09285b5e4cc8dad9c9851a59ddd9d51012f6cb5b6fa0e2584fc29f1ad6e
+ARG CLAUDE_ARM64_LOCK=v2.1.346@sha256:e586b14e6a44af84be0b100b4409324c37e8e4064c94e9c00757725e0c850373
 
-FROM golang:1.26.5-trixie@sha256:4ee9ffa999b4583ce281939cdff828763083610292f252279a0cee77473bd9a7 AS go-tools
-RUN GOBIN=/out go install github.com/git-pkgs/git-pkgs@v0.15.3 && \
-    GOBIN=/out go install github.com/git-pkgs/brief/cmd/brief@v0.9.3
+ARG CODEX_AMD64_LOCK=rust-v0.177.3@sha256:385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850
+ARG CODEX_ARM64_LOCK=rust-v0.177.3@sha256:a2cc80cb84f729216d0c52304acb358cde6f0899b15306bbc81e995ecee55002
 
-FROM rust:1.96-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376 AS zizmor-build
+ARG OPENCODE_AMD64_LOCK=v2.5.1@sha256:44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def
+ARG OPENCODE_ARM64_LOCK=v2.5.1@sha256:6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372
+
+ARG COPILOT_AMD64_LOCK=v1.0.125@sha256:46e3bfbc9d783da4c7013a49cd99528a3f02aa5496ba4e7bfce6397d3f2740e5
+ARG COPILOT_ARM64_LOCK=v1.0.125@sha256:8d5dd92fcebe4c68a49683710bd212fc156a791efdf2087cb07c901bc2385781
+
+ARG SEMGREP_VERSION=1.189.0
+
+ARG BANDIT_VERSION=1.9.4
+ARG DARNIT_VERSION=0.1.1
+
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS go-tools
+
+COPY scripts/retry-build-command.sh /usr/local/bin/retry-build-command.sh
+# Go proxy/checksum requests can fail transiently.
+ARG BETTERLEAKS_VERSION=v1.10.1
+RUN GOBIN=/out CGO_ENABLED=0 sh /usr/local/bin/retry-build-command.sh go install -ldflags "-X=github.com/betterleaks/betterleaks/version.Version=${BETTERLEAKS_VERSION}" github.com/betterleaks/betterleaks@${BETTERLEAKS_VERSION}
+RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/git-pkgs@v0.22.0
+RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/brief/cmd/brief@v0.16.0
+
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS zizmor-build
 ENV CARGO_HTTP_MULTIPLEXING=false
-RUN cargo install --locked --root /out zizmor@1.26.1
+RUN cargo install --locked --root /out zizmor@1.33.1
 
-# The scrutineer binary is baked in only for its `proxy` subcommand: under
-# rootless podman --hardened the egress proxy runs as a sidecar from THIS image
-# (`scrutineer proxy`) instead of a second published image. Built CGO-free and
-# static like the main server image, so it drops into the slim runtime as a
-# plain copy with no glibc dependency.
-FROM golang:1.26.5-trixie@sha256:4ee9ffa999b4583ce281939cdff828763083610292f252279a0cee77473bd9a7 AS scrutineer-build
+# Rust std source (no toolchain) for audit-unsafe-rust's std safety contracts, in every profile.
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS rust-std-src
+RUN rustup component add rust-src && \
+    mkdir -p /out && \
+    cp -r "$(rustc --print sysroot)/lib/rustlib/src/rust/library" /out/library
+
+# The runner image carries the proxy commands used by Scrutineer and by
+# harness/container consumers. Both are built CGO-free so they can be copied
+# into the slim runtime without a glibc dependency.
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS scrutineer-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /out/scrutineer ./cmd/scrutineer
+RUN CGO_ENABLED=0 go build -o /out/scrutineer ./cmd/scrutineer && \
+    CGO_ENABLED=0 go build -o /out/harness-proxy github.com/alpha-omega-security/harness/cmd/harness-proxy
 
 FROM debian:trixie-slim@sha256:020c0d20b9880058cbe785a9db107156c3c75c2ac944a6aa7ab59f2add76a7bd
 ARG CLAUDE_AMD64_LOCK
 ARG CLAUDE_ARM64_LOCK
-ARG CODEX_VERSION
-ARG OPENCODE_VERSION
+ARG CODEX_AMD64_LOCK
+ARG CODEX_ARM64_LOCK
+ARG OPENCODE_AMD64_LOCK
+ARG OPENCODE_ARM64_LOCK
+ARG COPILOT_AMD64_LOCK
+ARG COPILOT_ARM64_LOCK
 ARG SEMGREP_VERSION
+ARG BANDIT_VERSION
+ARG DARNIT_VERSION
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git bash coreutils \
-        python3 python3-venv \
+        ca-certificates curl git bash coreutils jq \
+        python3 python3-venv python3-jsonschema \
         libstdc++6 ripgrep \
  && install -d -m 0755 /etc/apt/keyrings \
- && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+ && curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
@@ -55,18 +82,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && apt-get update && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
 
-# semgrep in a venv so PEP 668 doesn't require --break-system-packages.
-# Smoke-test required CLIs at build time so missing packages or broken venv
-# symlinks fail the image build instead of later scan jobs.
+# semgrep, bandit and darnit in venvs so PEP 668 doesn't require
+# --break-system-packages. They get one each rather than sharing: the three are
+# pinned and bumped independently, and a shared environment would let a
+# semgrep bump drag the others' dependencies with it.
+# darnit-mcp is a metapackage whose dependencies carry no version, so the
+# packages the audit runs (darnit-core, darnit-baseline) are pinned with it.
+# cel-python's c7nlib imports packaging without declaring it.
+# Smoke-test required CLIs at build time so missing packages, broken venv
+# symlinks or a misplaced framework TOML fail the image build instead of
+# later scan jobs.
 RUN python3 -m venv /opt/semgrep && \
     /opt/semgrep/bin/pip install --no-cache-dir "semgrep==${SEMGREP_VERSION}" "setuptools<81" && \
     ln -s /opt/semgrep/bin/semgrep /usr/local/bin/semgrep && \
     ln -s /opt/semgrep/bin/pysemgrep /usr/local/bin/pysemgrep && \
+    python3 -m venv /opt/bandit && \
+    /opt/bandit/bin/pip install --no-cache-dir "bandit==${BANDIT_VERSION}" && \
+    ln -s /opt/bandit/bin/bandit /usr/local/bin/bandit && \
+    python3 -m venv /opt/darnit && \
+    /opt/darnit/bin/pip install --no-cache-dir "darnit-mcp==${DARNIT_VERSION}" "darnit-core==${DARNIT_VERSION}" "darnit-baseline==${DARNIT_VERSION}" packaging && \
+    ln -s /opt/darnit/bin/darnit /usr/local/bin/darnit && \
+    /opt/darnit/bin/python -c 'import sys; from darnit.config import load_framework_config, validate_framework_config; from darnit_baseline.implementation import OSPSBaselineImplementation; errors = validate_framework_config(load_framework_config(OSPSBaselineImplementation().get_framework_config_path())); sys.exit("\n".join(map(str, errors)) if errors else 0)' && \
     python3 --version && \
+    jq --version && \
+    jsonschema --version && \
     curl --version && \
     gh --version && \
     semgrep --version && \
-    pysemgrep --version
+    pysemgrep --version && \
+    bandit --version && \
+    darnit --version
 
 ARG TARGETARCH
 RUN set -eux; \
@@ -77,46 +122,88 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/claude.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/claude.tgz \
       "https://github.com/anthropics/claude-code/releases/download/${tag}/claude-linux-${arch}.tar.gz"; \
     echo "${sha}  /tmp/claude.tgz" | sha256sum -c -; \
     tar -xzf /tmp/claude.tgz -C /usr/local/bin claude && rm /tmp/claude.tgz
 
-# OpenAI codex CLI (-backend codex). The musl tarball contains a single
-# static binary named codex-${triple}; install it as /usr/local/bin/codex.
+# OpenAI codex CLI (-backend codex). Use the release's package archive so the
+# CLI and its version-matched code-mode host are installed atomically.
 RUN set -eux; \
     case "${TARGETARCH}" in \
-      amd64) triple=x86_64-unknown-linux-musl;  sha=cb933ec3cb61bf4b5fc88eecf5e6149829faa6172535b6ef0afb0154beb4aab8 ;; \
-      arm64) triple=aarch64-unknown-linux-musl; sha=b18c75c49645918fae23beba0ab41c05f07941601510a2451ba97fe519573c38 ;; \
+      amd64) triple=x86_64-unknown-linux-musl;  lock="${CODEX_AMD64_LOCK}" ;; \
+      arm64) triple=aarch64-unknown-linux-musl; lock="${CODEX_ARM64_LOCK}" ;; \
       *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL -o /tmp/codex.tgz \
-      "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-${triple}.tar.gz"; \
+    tag="${lock%@*}"; \
+    sha="${lock#*@sha256:}"; \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/codex.tgz \
+      "https://github.com/openai/codex/releases/download/${tag}/codex-package-${triple}.tar.gz"; \
     echo "${sha}  /tmp/codex.tgz" | sha256sum -c -; \
-    tar -xzf /tmp/codex.tgz -C /tmp; \
-    install -m 0755 "/tmp/codex-${triple}" /usr/local/bin/codex; \
-    rm /tmp/codex.tgz "/tmp/codex-${triple}"; \
-    codex --version
+    tar -xzf /tmp/codex.tgz -C /tmp bin/codex bin/codex-code-mode-host; \
+    install -m 0755 /tmp/bin/codex /usr/local/bin/codex; \
+    install -m 0755 /tmp/bin/codex-code-mode-host /usr/local/bin/codex-code-mode-host; \
+    rm -rf /tmp/codex.tgz /tmp/bin; \
+    codex --version; \
+    test -x /usr/local/bin/codex-code-mode-host
 
 # opencode CLI (-backend opencode). The glibc tarball contains a single
 # `opencode` binary; it links libstdc++ dynamically (bun runtime), which
 # is why libstdc++6 is in the apt install list above.
 RUN set -eux; \
     case "${TARGETARCH}" in \
-      amd64) ocarch=x64;   sha=b41e3ae69b5033f6fba8b9fcf4cb19f0dc8093d449266ef01a5cd142f6f7064d ;; \
-      arm64) ocarch=arm64; sha=b36060c4c5bc8fee8e507a600af0ad8b2aa5e0c451f7f34cc3763a0d557b44d6 ;; \
+      amd64) ocarch=x64;   lock="${OPENCODE_AMD64_LOCK}" ;; \
+      arm64) ocarch=arm64; lock="${OPENCODE_ARM64_LOCK}" ;; \
       *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL -o /tmp/opencode.tgz \
-      "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-${ocarch}.tar.gz"; \
+    tag="${lock%@*}"; \
+    sha="${lock#*@sha256:}"; \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/opencode.tgz \
+      "https://github.com/anomalyco/opencode/releases/download/${tag}/opencode-linux-${ocarch}.tar.gz"; \
     echo "${sha}  /tmp/opencode.tgz" | sha256sum -c -; \
     tar -xzf /tmp/opencode.tgz -C /usr/local/bin opencode; \
     rm /tmp/opencode.tgz; \
     opencode --version
 
+# GitHub Copilot CLI (-backend copilot). The glibc tarball contains a single
+# `copilot` binary; it links libstdc++ dynamically (same as opencode's bun
+# runtime), which is why libstdc++6 is already in the apt install list above.
+#
+# The binary is a self-extracting bundle: on first run it unpacks a package
+# containing a native addon (runtime.node) into a cache dir and dlopen()s it.
+# The default cache dir is $XDG_CACHE_HOME/copilot or $HOME/.cache/copilot,
+# and the runner sets HOME=/tmp where /tmp is a noexec tmpfs, so that dlopen
+# fails with "failed to map segment from shared object". Unpacking here at
+# build time into an exec-capable rootfs path and pointing
+# COPILOT_PKG_CACHE_HOME (first entry in copilot's package search order) at it
+# keeps the runtime lookup off the noexec tmpfs. A read-only rootfs is fine:
+# the package is already unpacked, and the harness passes --no-auto-update so
+# copilot never tries to write a newer one.
+ENV COPILOT_PKG_CACHE_HOME=/usr/local/lib/copilot
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) cparch=x64;   lock="${COPILOT_AMD64_LOCK}" ;; \
+      arm64) cparch=arm64; lock="${COPILOT_ARM64_LOCK}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    tag="${lock%@*}"; \
+    sha="${lock#*@sha256:}"; \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/copilot.tgz \
+      "https://github.com/github/copilot-cli/releases/download/${tag}/copilot-linux-${cparch}.tar.gz"; \
+    echo "${sha}  /tmp/copilot.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/copilot.tgz -C /usr/local/bin copilot; \
+    rm /tmp/copilot.tgz; \
+    mkdir -p "${COPILOT_PKG_CACHE_HOME}"; \
+    copilot --version; \
+    test -d "${COPILOT_PKG_CACHE_HOME}/pkg"; \
+    chmod -R a+rX "${COPILOT_PKG_CACHE_HOME}"
+
 COPY --from=go-tools /out/* /usr/local/bin/
 COPY --from=zizmor-build /out/bin/zizmor /usr/local/bin/zizmor
+COPY --from=rust-std-src /out/library /usr/local/share/rust-std-src/library
+ENV RUST_STD_SRC=/usr/local/share/rust-std-src/library
 COPY --from=scrutineer-build /out/scrutineer /usr/local/bin/scrutineer
+COPY --from=scrutineer-build /out/harness-proxy /usr/local/bin/harness-proxy
 
 RUN useradd -ms /bin/bash runner
 USER runner

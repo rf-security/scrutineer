@@ -3,6 +3,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -70,7 +71,12 @@ type Worker struct {
 	// the default, `.scrutineer/`, when staging the skill context.
 	MetadataDir string
 	Runner      SkillRunner
-	OnEvent     func(scanID, repoID uint, name, data string) // optional SSE bridge
+	// FullClone applies the global -clone full setting to skill workspaces.
+	FullClone bool
+	// SubmoduleCredentialURLs lists URL prefixes whose submodules are fetched
+	// with the host's git credential helper.
+	SubmoduleCredentialURLs []string
+	OnEvent                 func(scanID, repoID uint, name, data string) // optional SSE bridge
 	// OnFindingCreated, when non-nil, is called after a findings-emitting
 	// scan persists a fresh Finding row. The web layer wires it up to
 	// auto-enqueue a revalidate scan over High/Critical findings from
@@ -78,13 +84,11 @@ type Worker struct {
 	// this callback is the seam.
 	OnFindingCreated func(scan *db.Scan, finding *db.Finding)
 	// OnRevalidateVerdict, when non-nil, is called after parseRevalidateOutput
-	// applies a verdict to a finding. The web layer wires it up to
-	// auto-enqueue a verify scan when revalidate confirms a High/Critical
-	// finding as a true positive, completing the triage pipeline for
-	// imports and high-severity scan output. severity is the
-	// post-adjustment severity: revalidate may have rated the finding
-	// lower than the original claim, and the chain to verify uses the
-	// revised value.
+	// applies a verdict to a finding. The web layer wires it up to enqueue a
+	// critic for every true positive and verify for High/Critical true
+	// positives. severity is the post-adjustment severity: revalidate may have
+	// rated the finding lower than the original claim, and downstream gates use
+	// the revised value.
 	OnRevalidateVerdict func(scan *db.Scan, finding *db.Finding, verdict, severity string)
 	// OnScanFinalized, when non-nil, is called once after a scan finishes its
 	// analysis with findings committed and the worker has no further writes
@@ -97,6 +101,15 @@ type Worker struct {
 	// dedup run sees the full finding set, and the worker has no queue access
 	// of its own so this callback is the seam.
 	OnScanFinalized func(scan *db.Scan)
+	// OnScanGroupSettled, when non-nil, is called for a scan launched as part
+	// of a batch (non-empty ScanGroup) that reached a terminal state without
+	// OnScanFinalized firing — a timeout, a cancel or a runner error. It
+	// exists so a consumer that waits for a whole cohort to drain still hears
+	// about the siblings that produced nothing: the last scan home decides
+	// for the batch, and which one that is has nothing to do with whether it
+	// succeeded. Exactly one of OnScanFinalized and OnScanGroupSettled fires
+	// per scan, so a consumer wired to both is not called twice.
+	OnScanGroupSettled func(scan *db.Scan)
 	// OnScanFailed, when non-nil, is called after a terminal failed scan has
 	// been persisted. Unlike OnScanFinalized it covers runner errors and
 	// timeouts, which do not have a committed analysis result.
@@ -106,6 +119,19 @@ type Worker struct {
 	// which an open finding is automatically transitioned to 'rejected'.
 	// 0 means disabled.
 	AutoRejectMissedCount int
+
+	// SubprojectScope is the instance-default workspace-staging mode for a
+	// subproject-scoped scan: "hard" stages only the sub-folder; "soft"/""
+	// stages the whole clone with the sub-path as an advisory hint. A scan's
+	// own Scan.ScopeMode overrides it. See config.SubprojectScope. (The CLI's
+	// -subproject-scope flag defaults this to "hard"; the empty field here is
+	// soft, which only a programmatically-constructed worker sees.)
+	SubprojectScope string
+	// MonorepoAttribution enables per-subproject attribution of registry data
+	// (packages, advisories, maintainers, disclosure channel) matched by
+	// manifest name. Off keeps the pre-monorepo repo-wide behaviour. See
+	// config.MonorepoAttribution.
+	MonorepoAttribution bool
 
 	// Queue is the queue this worker is registered on. Required for the
 	// prereq gate to re-enqueue a scan whose upstream skills have not yet
@@ -122,26 +148,50 @@ type Worker struct {
 	// skill's schema.json fail the scan. When false the validator output
 	// is emitted to the log and the kind-specific parser still runs.
 	SchemaStrict bool
+	// CandidateExperiments are the validated candidate_experiments entries,
+	// keyed by name. The web layer reads them through its Worker.
+	CandidateExperiments map[string]CandidateExperiment
 
 	mu      sync.Mutex
-	running map[uint]context.CancelFunc
+	running map[uint]*runningScan
 
 	// cacheMu serialises clone/fetch on the per-URL repo and dependent
 	// caches. One Mutex per URL keeps two scans from racing inside the
 	// same physical dir while leaving scans of different URLs free to
 	// run in parallel.
 	cacheMu sync.Map
+	// ossScannerFetched records when each OSS Scanner registry URL was last
+	// fetched so verify scans reuse a recent clone.
+	ossScannerFetched sync.Map
 
 	// PrepareRepoSrc overrides the default per-URL repo-cache populate
 	// step in doSkill. Tests set it to skip the network; production
 	// leaves it nil and falls through to prepareRepoSrc.
-	PrepareRepoSrc func(ctx context.Context, url, ref, workRoot string, emit func(Event)) (string, error)
+	PrepareRepoSrc            func(ctx context.Context, url, ref, workRoot string, emit func(Event)) (string, error)
+	PrepareRepoSrcWithOptions func(
+		ctx context.Context,
+		url, ref, workRoot string,
+		options RepoSrcOptions,
+		emit func(Event),
+	) (string, error)
 
 	// RefreshEcosystemsCache, when non-nil, runs the stale-only ecosyste.ms
 	// cache refresh at scan start so rescans see fresh-enough data.
-	// main wires it to RefreshEcosystems; tests leave it nil so scans stay
-	// hermetic. Best-effort: errors are logged, never fail the scan.
+	// main wires it to RefreshEcosystems, and leaves it nil under
+	// `ecosystems_enrichment: false` so a scan makes no ecosyste.ms call at
+	// all; tests leave it nil so scans stay hermetic. Best-effort: errors are
+	// logged, never fail the scan.
 	RefreshEcosystemsCache func(ctx context.Context, repoID uint) error
+
+	// OSSScannerRegistry is the git URL of the Anthropic OSS Scanner registry.
+	// Empty disables the lookup. Best-effort: a failed fetch never fails a scan.
+	OSSScannerRegistry string
+	// PrepareOSSScannerRegistry overrides fetching the registry clone. Tests
+	// set it to a fixture directory; nil uses the shared clone cache.
+	PrepareOSSScannerRegistry func(ctx context.Context, url string, emit func(Event)) (string, error)
+	// DockerfileBuilder builds the staged OSS Scanner Dockerfile for verify
+	// scans. Nil, the default, leaves the Dockerfile as guidance only.
+	DockerfileBuilder *DockerfileBuilder
 
 	// VIDCommand overrides the vid binary name for computeVID. Tests
 	// point it at a stub; empty falls through to "vid" on PATH.
@@ -150,6 +200,8 @@ type Worker struct {
 	// vidMissingOnce gates the missing-binary warning so a deployment
 	// without vid on PATH logs it once, not once per finding.
 	vidMissingOnce sync.Once
+	// BackendPreflight enables opt-in cached live model probes for skill runs.
+	BackendPreflight *BackendPreflightCache
 
 	// LogFlushInterval overrides defaultLogFlushInterval. Tests set it to
 	// a tiny or huge value to assert flush behaviour without sleeping.
@@ -171,8 +223,14 @@ type Worker struct {
 	// (on overage), restoring it when the window resets. Off by default; only a
 	// subscription token reports overage, so it is inert on an API key.
 	DowngradeOnOverage bool
+	PauseOnOverage     bool
+	// Serializes policy-pause writes and auto-resume, not ordinary scan work.
+	overageMu sync.Mutex
 	// Now overrides time.Now in tests.
 	Now func() time.Time
+
+	// groups tracks live spend for scans under a shared group budget.
+	groups groupSpend
 
 	autoResumeMu    sync.Mutex
 	autoResumeTimer *time.Timer
@@ -181,6 +239,9 @@ type Worker struct {
 	// rlStatus holds the latest in-memory rate_limit_event per window type.
 	rlStatusMu sync.Mutex
 	rlStatus   map[string]RateLimitInfo
+	// Restored at startup alongside the account-resume timer; guarded by rlStatusMu.
+	persistedOverageHold  bool
+	persistedOverageReset *time.Time
 }
 
 // recordRateLimit stores the latest rate-limit status for its window type and,
@@ -198,7 +259,10 @@ func (w *Worker) recordRateLimit(info RateLimitInfo) {
 	w.rlStatus[info.Type] = info
 	after := w.onOverageLocked()
 	w.rlStatusMu.Unlock()
-	if w.DowngradeOnOverage && before != after && w.Log != nil {
+	if w.PauseOnOverage {
+		w.applyOveragePolicy(before)
+	}
+	if w.DowngradeOnOverage && !w.PauseOnOverage && before != after && w.Log != nil {
 		if after {
 			w.Log.Info("model overage fallback engaged: account on overage, new scans use the mid tier")
 		} else {
@@ -254,7 +318,7 @@ func (w *Worker) OnOverage() bool {
 // both enabled and currently active. The web layer calls it at enqueue to rewrite
 // max/high tier preferences to mid, and to surface the fallback banner.
 func (w *Worker) ShouldDowngradeModel() bool {
-	return w != nil && w.DowngradeOnOverage && w.OnOverage()
+	return w != nil && !w.PauseOnOverage && w.DowngradeOnOverage && w.OnOverage()
 }
 
 func (w *Worker) logFlushInterval() time.Duration {
@@ -301,23 +365,89 @@ func (w *Worker) maxRateLimitAutoResumeDelay() time.Duration {
 	return defaultMaxRateLimitAutoResumeAge
 }
 
-// Cancel aborts an in-flight scan. Returns true if a running job was found and
-// signalled; false means the scan is queued (or already finished) and the
-// caller should flip the DB row itself so the queue handler drops it.
-func (w *Worker) Cancel(scanID uint) bool {
-	w.mu.Lock()
-	cancel, ok := w.running[scanID]
-	w.mu.Unlock()
-	if ok {
-		cancel()
+// CancelledByUser is the default reason recorded on a cancelled scan, and the
+// one an operator's Cancel button carries. Exported so the web layer records
+// the same text on a queued row it flips itself.
+const CancelledByUser = "cancelled by user"
+
+// errorColumn names scans.error in the Updates maps and Select lists below, the
+// way internal/web names it errorKey. The column is written from a dozen places
+// in this file, and spelling it out once more collides with the KindError event
+// kind, which carries the same string for an unrelated reason.
+const errorColumn = "error"
+
+// runningScan tracks one in-flight scan: the func that aborts it, plus the
+// reason the abort should be recorded under. Without the reason, every
+// cancellation reads "cancelled by user" whatever asked for it, so a scan
+// stopped by a maintainer's opt-out would be misattributed to the operator.
+type runningScan struct {
+	cancelMu sync.Mutex
+	cancel   context.CancelFunc
+	reason   string
+}
+
+// CancelWithAudit records a cancellation request before signalling the runner,
+// whose row takes reason as its error when it unwinds; an empty reason falls
+// back to CancelledByUser and a nil audit skips the record. It returns true when
+// a running job was found or false when the scan is queued or already finished,
+// in which case the caller should flip the row itself. The callback must not request
+// another cancellation of the same scan. A failed audit leaves the runner
+// untouched; repeated requests with the same reason do not repeat the audit.
+func (w *Worker) CancelWithAudit(scanID uint, reason string, audit func() error) (bool, error) {
+	if reason == "" {
+		reason = CancelledByUser
 	}
-	return ok
+	w.mu.Lock()
+	rs, ok := w.running[scanID]
+	w.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	// Database I/O must not hold the worker-wide mutex or stall unrelated jobs.
+	rs.cancelMu.Lock()
+	defer rs.cancelMu.Unlock()
+	w.mu.Lock()
+	active := w.running[scanID] == rs
+	previousReason := rs.reason
+	w.mu.Unlock()
+	if !active {
+		return false, nil
+	}
+	if audit != nil && previousReason != reason {
+		if err := audit(); err != nil {
+			return true, err
+		}
+	}
+	w.mu.Lock()
+	rs.reason = reason
+	w.mu.Unlock()
+	rs.cancel()
+	return true, nil
+}
+
+// cancelReason is the reason the in-flight scan was cancelled under, empty when
+// nothing asked for a specific one (a shutdown, or a job that is not running).
+func (w *Worker) cancelReason(scanID uint) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if rs, ok := w.running[scanID]; ok {
+		return rs.reason
+	}
+	return ""
 }
 
 func (w *Worker) publish(scanID, repoID uint, name, data string) {
 	if w.OnEvent != nil {
 		w.OnEvent(scanID, repoID, name, data)
 	}
+}
+
+// apiBaseFor picks the skill API address context.json advertises to a job.
+func (w *Worker) apiBaseFor(skillName string) string {
+	if r, ok := w.Runner.(HostSplitRunner); ok && r.runsOnHost(skillName) {
+		return r.HostAPIBase
+	}
+	return w.APIBase
 }
 
 // workRoot returns the per-scan workspace directory under DataDir.
@@ -378,11 +508,11 @@ func (w *Worker) harnessStateDirID(scanID uint) string {
 	return filepath.Join(w.DataDir, harnessStateDirName, fmt.Sprintf("scan-%d", scanID))
 }
 
-// RemoveScanArtifacts deletes the on-disk per-scan workspace and harness
-// state directory for scanID. Normal terminal cleanup removes workspaces,
-// while resumable scans (failed or max-turns-hit) keep their state dir so a
-// retry can resume the session; this explicit removal path reclaims both. It
-// is a no-op when the
+// RemoveScanArtifacts deletes the on-disk per-scan workspace, harness state
+// directory and saved partial report for scanID. Normal terminal cleanup
+// removes workspaces, while resumable scans (failed or max-turns-hit) keep
+// their state dir and saved report so a retry can resume the session; this
+// explicit removal path reclaims all three. It is a no-op when the
 // directories are already gone. Passing every scan id of a repository covers
 // resume lineages too: a retry reuses its root's workspace id, and the root
 // scan is itself in the repo, while the retry's own id maps to a directory
@@ -391,6 +521,7 @@ func (w *Worker) RemoveScanArtifacts(scanID uint) error {
 	return errors.Join(
 		os.RemoveAll(w.workRoot(scanID)),
 		os.RemoveAll(w.harnessStateDirID(scanID)),
+		os.RemoveAll(w.resumeReportDirID(scanID)),
 	)
 }
 
@@ -444,7 +575,9 @@ func (w *Worker) applyResume(scan *db.Scan, sj *SkillJob, emit func(Event)) {
 // scan resumable.
 func (w *Worker) scanEmitter(scan *db.Scan) (func(Event), func()) {
 	interval := w.logFlushInterval()
-	lastFlush := time.Now()
+	lastFlush := w.now()
+	// Captured now because the scan token is cleared when the scan finishes.
+	credentials := scanCredentials(scan)
 	var logBuilder strings.Builder
 	logBuilder.Grow(len(scan.Log))
 	logBuilder.WriteString(scan.Log)
@@ -455,38 +588,61 @@ func (w *Worker) scanEmitter(scan *db.Scan) (func(Event), func()) {
 		if e.Kind == KindSession {
 			if e.SessionID != "" && e.SessionID != scan.SessionID {
 				scan.SessionID = e.SessionID
-				w.DB.Model(&db.Scan{}).Where("id = ?", scan.ID).Update("session_id", e.SessionID)
+				scan.SessionCostUSD = 0
+				w.DB.Model(&db.Scan{}).Where("id = ?", scan.ID).Updates(map[string]any{
+					"session_id": e.SessionID, "session_cost_usd": 0,
+				})
 			}
 			return
 		}
 		if e.Kind == KindRateLimit && e.RateLimit != nil {
 			w.recordRateLimit(*e.RateLimit)
 		}
+		if e.Kind == KindResult {
+			e = w.recordScanResult(scan, e)
+		}
+		// Redact before FormatEvent, which cuts tool text to 300 bytes and can
+		// leave part of a credential that no longer matches in full. Agent is a
+		// subagent's task description, which FormatEvent prints as a prefix.
+		e.Text = redactText(e.Text, credentials)
+		e.Agent = redactText(e.Agent, credentials)
 		line := FormatEvent(e)
 		logBuilder.WriteString(line)
 		logBuilder.WriteByte('\n')
-		if time.Since(lastFlush) >= interval {
+		if w.now().Sub(lastFlush) >= interval {
 			snapshot()
 			w.DB.Model(&db.Scan{}).Where("id = ?", scan.ID).Update("log", scan.Log)
-			lastFlush = time.Now()
-		}
-		if e.Kind == KindResult {
-			// Claude reports total_cost_usd in its result event; harnesses
-			// that only report token counts (codex) get the cost computed
-			// from list prices so /usage and the scan row show a real
-			// figure instead of $0.
-			if e.CostUSD == 0 {
-				e.CostUSD = CostFromUsage(scan.Model, e.Usage)
-			}
-			scan.CostUSD += e.CostUSD
-			scan.Turns += e.Turns
-			scan.InputTokens += e.Usage.InputTokens
-			scan.OutputTokens += e.Usage.OutputTokens
-			scan.CacheReadTokens += e.Usage.CacheReadTokens
-			scan.CacheWriteTokens += e.Usage.CacheWriteTokens
+			lastFlush = w.now()
 		}
 		w.publish(scan.ID, scan.RepositoryID, "scan-log", line+"\n")
 	}, snapshot
+}
+
+func (w *Worker) recordScanResult(scan *db.Scan, e Event) Event {
+	if e.SessionCostUSD > 0 {
+		e.CostUSD = max(e.SessionCostUSD-scan.SessionCostUSD, 0)
+		scan.SessionCostUSD = max(e.SessionCostUSD, scan.SessionCostUSD)
+	} else if e.CostUSD == 0 {
+		e.CostUSD = CostFromUsage(scan.Model, e.Usage)
+	}
+	scan.CostUSD += e.CostUSD
+	scan.Turns += e.Turns
+	scan.InputTokens += e.Usage.InputTokens
+	scan.OutputTokens += e.Usage.OutputTokens
+	scan.CacheReadTokens += e.Usage.CacheReadTokens
+	scan.CacheWriteTokens += e.Usage.CacheWriteTokens
+	if e.SessionCostUSD > 0 {
+		// Save the total and its charged increment together before a crash can resume it.
+		if err := w.DB.Model(&db.Scan{}).Where("id = ?", scan.ID).Updates(map[string]any{
+			"cost_usd": scan.CostUSD, "session_cost_usd": scan.SessionCostUSD,
+			"turns": scan.Turns, "input_tokens": scan.InputTokens,
+			"output_tokens": scan.OutputTokens, "cache_read_tokens": scan.CacheReadTokens,
+			"cache_write_tokens": scan.CacheWriteTokens,
+		}).Error; err != nil {
+			w.Log.Warn("save scan cost", "scan", scan.ID, "err", err)
+		}
+	}
+	return e
 }
 
 // clearSessionStore wipes a finished scan's resume state so its next
@@ -499,11 +655,17 @@ func (w *Worker) clearSessionStore(scan *db.Scan) {
 	if rmErr := os.RemoveAll(w.harnessStateDir(scan)); rmErr != nil {
 		w.Log.Warn("session store cleanup failed", "scan", scan.ID, "err", rmErr)
 	}
+	w.removeResumeReport(scan)
 }
 
 func (w *Worker) Register(q *queue.Queue) {
 	w.Queue = q
 	w.migrateLegacyState()
+	if removed, err := w.sweepOrphanScanArtifacts(); err != nil {
+		w.Log.Warn("orphan scan artifact sweep failed", "removed", removed, "err", err)
+	} else if removed > 0 {
+		w.Log.Info("removed orphan scan artifacts", "count", removed)
+	}
 	q.Register(JobSkill, w.wrap(w.doSkill))
 	q.Register(JobExposure, w.wrap(w.doExposure))
 	w.scheduleNextAccountResume()
@@ -552,6 +714,35 @@ func (w *Worker) migrateLegacyState() {
 // The returned report string lands in Scan.Report.
 type handler func(ctx context.Context, scan *db.Scan, emit func(Event)) (report string, err error)
 
+// loadQueuedScan returns nil for stale queue messages: either the scan was
+// deleted or it has already left the queued state. Database failures remain
+// errors so goqite can retry them.
+func (w *Worker) loadQueuedScan(scanID uint) (*db.Scan, error) {
+	var scan db.Scan
+	err := w.DB.Preload("Repository").First(&scan, scanID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		w.Log.Info("dropping stale job: scan deleted", "scan", scanID)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load scan %d: %w", scanID, err)
+	}
+	if scan.Status != db.ScanQueued {
+		w.Log.Info("dropping stale job", "scan", scan.ID, "status", scan.Status)
+		return nil, nil
+	}
+	if scan.SessionID != "" && scan.SessionCostUSD == 0 && scan.ParentScanID != nil {
+		var parent db.Scan
+		err := w.DB.Select("session_cost_usd").
+			Where("id = ? AND session_id = ?", *scan.ParentScanID, scan.SessionID).Find(&parent).Error
+		if err != nil {
+			return nil, fmt.Errorf("load parent session cost for scan %d: %w", scan.ID, err)
+		}
+		scan.SessionCostUSD = parent.SessionCostUSD
+	}
+	return &scan, nil
+}
+
 // wrap turns a handler into a goqite jobs.Func: decode payload, load the
 // scan row, run the handler, persist status/log/report. Errors from the
 // handler mark the scan failed but return nil to goqite so it does not
@@ -562,24 +753,16 @@ func (w *Worker) wrap(h handler) func(context.Context, []byte) error {
 		if err := json.Unmarshal(body, &p); err != nil {
 			return fmt.Errorf("decode payload: %w", err)
 		}
-		var scan db.Scan
-		if err := w.DB.Preload("Repository").First(&scan, p.ScanID).Error; err != nil {
-			return fmt.Errorf("load scan %d: %w", p.ScanID, err)
+		scan, err := w.loadQueuedScan(p.ScanID)
+		if err != nil || scan == nil {
+			return err
 		}
-		if scan.Status != db.ScanQueued {
-			w.Log.Info("dropping stale job", "scan", scan.ID, "status", scan.Status)
-			return nil
+		release, proceed, err := w.admitScan(ctx, scan, p.Attempt)
+		if !proceed {
+			return err
 		}
-
-		if scan.Kind == JobSkill {
-			deferred, err := w.preflightSkill(ctx, &scan, p.Attempt)
-			if err != nil {
-				return err
-			}
-			if deferred {
-				return nil
-			}
-		}
+		saved := true
+		defer func() { release(saved) }()
 
 		timeout := w.ScanTimeout
 		if timeout <= 0 {
@@ -589,9 +772,9 @@ func (w *Worker) wrap(h handler) func(context.Context, []byte) error {
 		defer cancel()
 		w.mu.Lock()
 		if w.running == nil {
-			w.running = make(map[uint]context.CancelFunc)
+			w.running = make(map[uint]*runningScan)
 		}
-		w.running[scan.ID] = cancel
+		w.running[scan.ID] = &runningScan{cancel: cancel}
 		w.mu.Unlock()
 		defer func() {
 			w.mu.Lock()
@@ -599,40 +782,209 @@ func (w *Worker) wrap(h handler) func(context.Context, []byte) error {
 			w.mu.Unlock()
 		}()
 
-		if err := w.startScan(&scan); err != nil {
-			return err
+		if err := w.startScanUnlessOverage(scan); err != nil {
+			return w.dropUnclaimedScan(scan, err)
 		}
+		// The claim is the only moment a row leaves `queued`, and finalizeScan
+		// is minutes away: without this the list pages keep showing the scan as
+		// queued for its whole run.
+		w.publish(scan.ID, scan.RepositoryID, "scan-status", string(scan.Status))
 
-		if w.RefreshEcosystemsCache != nil && !scan.Repository.IsLocal() {
+		if w.RefreshEcosystemsCache != nil && !scan.Repository.IsLocal() && !scan.IsCandidate() {
 			if err := w.RefreshEcosystemsCache(ctx, scan.RepositoryID); err != nil {
 				w.Log.Warn("ecosystems refresh failed", "scan", scan.ID, "repo", scan.RepositoryID, "err", err)
 			}
 		}
 
-		emit, snapshotLog := w.scanEmitter(&scan)
+		emit, snapshotLog := w.scanEmitter(scan)
 
-		report, err := h(ctx, &scan, emit)
-		return w.finalizeScan(ctx, &scan, report, err, timeout, emit, snapshotLog)
+		var report string
+		err = ctx.Err()
+		if err == nil {
+			report, err = h(ctx, scan, emit)
+		}
+		err = w.finalizeScan(ctx, scan, report, err, timeout, emit, snapshotLog)
+		saved = err == nil
+		return err
 	}
 }
 
-// startScan records the running state and its audit event in one transaction
-// so a scan never appears to have started without a corresponding timeline
-// entry.
+// admitScan takes the group hold then runs the checks a queued scan passes before its claim.
+func (w *Worker) admitScan(ctx context.Context, scan *db.Scan, attempt int) (release func(saved bool), proceed bool, err error) {
+	if scan.Repository.FederationOptedOut() {
+		return nil, false, w.cancelOptedOut(scan)
+	}
+	if scan.IsCandidate() {
+		if exp, ok := w.CandidateExperiments[scan.CandidateExperiment]; !ok || exp.ConfigSHA256 != scan.CandidateConfigSHA256 {
+			return nil, false, w.cancelQueuedScan(scan, CandidateConfigCancelReason)
+		}
+	}
+	release, err = w.holdGroupSpend(scan)
+	if capped, ok := errors.AsType[*groupCapError](err); ok {
+		return nil, false, w.skipGroupCapped(scan, capped)
+	}
+	if err != nil {
+		return nil, false, w.deferUnreadGroupBudget(ctx, scan, attempt, err)
+	}
+	if scan.Kind == JobSkill {
+		deferred, err := w.preflightSkillUnlessOverage(ctx, scan, attempt)
+		if err != nil || deferred {
+			release(true)
+			return nil, false, err
+		}
+	}
+	// A sibling may have spent the rest of the budget during preflight.
+	if capped := w.heldGroupCapped(scan); capped != nil {
+		release(true)
+		return nil, false, w.skipGroupCapped(scan, capped)
+	}
+	return release, true, nil
+}
+
+// OptOutCancelReason is the error text left on a scan stopped because the
+// repository's maintainer asked federated instances not to scan it. Shared
+// with the web layer so the reason reads the same whether the sweep on the
+// opt-out itself or this gate flipped the row.
+const OptOutCancelReason = "cancelled: maintainer opted out of federated scanning"
+
+// CandidateConfigCancelReason is the error text left on a queued candidate
+// whose experiment was removed from the config or changed since enqueue.
+const CandidateConfigCancelReason = "cancelled: candidate experiment removed or changed"
+
+// cancelOptedOut drops a job whose repository opted out between enqueue and
+// dispatch. The enqueue gate refuses new scans, but a row already on the
+// queue still reaches the worker, and running it is exactly what the opt-out
+// forbids; the web sweep cannot close that window on its own because a scan
+// can be claimed from the queue while it runs.
+func (w *Worker) cancelOptedOut(scan *db.Scan) error {
+	return w.cancelQueuedScan(scan, OptOutCancelReason)
+}
+
+// cancelQueuedScan drops a job the dispatch gate refused, leaving reason on
+// the row. A failed write is returned so goqite redelivers the job instead of
+// acknowledging it and stranding the row in `queued`.
+func (w *Worker) cancelQueuedScan(scan *db.Scan, reason string) error {
+	now := time.Now()
+	scan.Status = db.ScanCancelled
+	scan.StatusPriority = db.StatusPriorityFor(db.ScanCancelled)
+	scan.Error = reason
+	scan.FinishedAt = &now
+	scan.APIToken = ""
+	// A pause and repository deletion may have won since dispatch loaded
+	// this row. Only transition an existing queued scan; Save would upsert it.
+	res := w.DB.Model(&db.Scan{}).Where("id = ? AND status = ?", scan.ID, db.ScanQueued).
+		Updates(map[string]any{
+			"status": scan.Status, "status_priority": scan.StatusPriority,
+			errorColumn: scan.Error, "finished_at": scan.FinishedAt, "api_token": "",
+		})
+	if res.Error != nil {
+		return fmt.Errorf("cancel queued scan %d: %w", scan.ID, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return nil
+	}
+	w.publish(scan.ID, scan.RepositoryID, "scan-status", string(scan.Status))
+	w.Log.Warn("dropping job", "scan", scan.ID, "repo", scan.RepositoryID, "reason", reason)
+	return nil
+}
+
+// errScanClaimLost means the row left `queued` between the dispatch gate
+// reading it and this worker claiming it, so whoever moved it already owns its
+// fate. errRepoOptedOut means the maintainer opted out in that same window.
+// Neither is a job failure: wrap drops the job.
+var (
+	errScanClaimLost = errors.New("scan is no longer queued")
+	errRepoOptedOut  = errors.New("repository opted out of federated scanning")
+)
+
+// dropUnclaimedScan turns a claim startScan refused into the job's outcome: nil
+// when the row was taken out from under this pickup, so goqite drops the job
+// instead of retrying expensive work, and err itself for a real failure. An
+// opt-out gets its terminal row written here, since the rolled-back claim left
+// the scan queued with nothing else about to run it.
+func (w *Worker) dropUnclaimedScan(scan *db.Scan, err error) error {
+	switch {
+	case errors.Is(err, errRepoOptedOut):
+		return w.cancelOptedOut(scan)
+	case errors.Is(err, errScanClaimLost):
+		w.Log.Info("dropping job: scan left the queue during pickup", "scan", scan.ID)
+		return nil
+	}
+	return err
+}
+
+// startScan claims a queued scan for this worker and records its audit event in
+// one transaction, so a scan never appears to have started without a
+// corresponding timeline entry.
+//
+// The claim is conditional rather than a blind Save, because nothing serialises
+// the dispatch gate above against the opt-out sweep: a Save would write every
+// column and resurrect as running a row the sweep had just cancelled. The
+// opt-out re-read comes after the UPDATE on purpose: the row is write-locked
+// from there until commit, so an opt-out either landed before it, and is seen
+// here in time to roll the claim back, or lands after and finds a running row
+// for its own sweep to stop. Reading first would leave a gap between the read
+// and the write for exactly the interleaving this closes.
 func (w *Worker) startScan(scan *db.Scan) error {
 	now := time.Now()
-	scan.Status = db.ScanRunning
-	scan.StatusPriority = db.StatusPriorityFor(db.ScanRunning)
-	scan.StartedAt = &now
-	scan.Log = ""
-	scan.Error = ""
+	backend := scan.Backend
 	if br, ok := w.Runner.(BackendReporter); ok {
-		scan.Backend = br.Backend()
+		backend = br.Backend()
 	}
-	return w.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Save(scan).Error; err != nil {
+	return db.TimedTransaction(w.DB, w.scanTransactionLog(scan, "start_scan"), func(tx *gorm.DB) error {
+		res := tx.Model(&db.Scan{}).Where("id = ? AND status = ?", scan.ID, db.ScanQueued).
+			Updates(map[string]any{
+				"status":          db.ScanRunning,
+				"status_priority": db.StatusPriorityFor(db.ScanRunning),
+				"started_at":      &now,
+				"log":             "",
+				errorColumn:       "",
+				"backend":         backend,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errScanClaimLost
+		}
+		var repo db.Repository
+		if err := tx.Select("id, federation_opt_out_at, threat_model, scan_config").First(&repo, scan.RepositoryID).Error; err != nil {
 			return err
 		}
+		if repo.FederationOptedOut() {
+			return errRepoOptedOut
+		}
+		// Snapshot the inputs this run was handed, including digests of the
+		// repository threat model and scan config as they stand inside this
+		// transaction. Guarded on emptiness in SQL rather than on the
+		// in-memory value: the claim above can run more than once per row,
+		// because resuming a paused scan puts it back to `queued` instead of
+		// creating a new one, and rewriting the recipe then would replace the
+		// state at first pickup with the state at the latest resume — losing
+		// exactly the provenance the column exists to keep. `backend` is a
+		// standing example: it is re-resolved on every claim, so a scan
+		// paused before a -backend switch and resumed after would have its
+		// recipe silently restamped with the new one.
+		recipe, err := buildScanRecipe(scan, backend, repo.ThreatModel, repo.ScanConfig,
+			w.CandidateExperiments[scan.CandidateExperiment].PromptSHA256)
+		if err != nil {
+			return err
+		}
+		sealed := tx.Model(&db.Scan{}).
+			Where("id = ? AND (recipe IS NULL OR recipe = '')", scan.ID).
+			Update("recipe", recipe)
+		if sealed.Error != nil {
+			return sealed.Error
+		}
+		if sealed.RowsAffected > 0 {
+			scan.Recipe = recipe
+		}
+		scan.Status = db.ScanRunning
+		scan.StatusPriority = db.StatusPriorityFor(db.ScanRunning)
+		scan.StartedAt = &now
+		scan.Log = ""
+		scan.Error = ""
+		scan.Backend = backend
 		return db.LogScanEvent(tx, db.AuditEventScanStarted, scan)
 	})
 }
@@ -643,14 +995,30 @@ func (w *Worker) startScan(scan *db.Scan) error {
 // the status. It returns an error only when the terminal save fails, which
 // wrap propagates to goqite.
 func (w *Worker) finalizeScan(ctx context.Context, scan *db.Scan, report string, err error, timeout time.Duration, emit func(Event), snapshotLog func()) error {
-	finishScan(ctx, scan, report, err, timeout, emit)
+	// Read before wrap's deferred cleanup drops the entry, so a cancellation
+	// that named a reason keeps it instead of falling back to the operator's.
+	finishScan(ctx, scan, report, err, timeout, w.cancelReason(scan.ID), emit)
+	if scan.Status == db.ScanPaused && scan.Error == OveragePauseReason {
+		w.overageMu.Lock()
+		defer w.overageMu.Unlock()
+		_, reset := w.overageState()
+		scan.PausedUntil = reset
+		scan.Error = appendAutoResume(OveragePauseReason, reset)
+		w.scheduleAccountResumeAtValue(reset)
+	}
+	// Before the workspace is deleted below. It also runs before the log
+	// snapshot so the scan log says what was kept.
+	w.saveResumeReport(scan, emit)
 	snapshotLog()
-	if scan.Status == db.ScanDone && !scan.MaxTurnsHit {
+	if scan.Status == db.ScanDone && !scan.MaxTurnsHit && !scan.CostCapped {
 		w.clearSessionStore(scan)
 	}
 	scan.StatusPriority = db.StatusPriorityFor(scan.Status)
+	if scan.Status.Terminal() {
+		scan.APIToken = ""
+	}
 	if eventKind, ok := db.ScanLifecycleEventKind(scan.Status); ok {
-		if saveErr := w.DB.Transaction(func(tx *gorm.DB) error {
+		if saveErr := db.TimedTransaction(w.DB, w.scanTransactionLog(scan, "finalize_scan"), func(tx *gorm.DB) error {
 			if err := tx.Save(scan).Error; err != nil {
 				return err
 			}
@@ -661,7 +1029,9 @@ func (w *Worker) finalizeScan(ctx context.Context, scan *db.Scan, report string,
 	} else if saveErr := w.DB.Save(scan).Error; saveErr != nil {
 		return saveErr
 	}
-	w.maybeFireScanFinalized(scan, err)
+	if !w.maybeFireScanFinalized(scan, err) {
+		w.maybeFireScanGroupSettled(scan)
+	}
 	w.maybeFireScanFailed(scan)
 	if accErr, isAccountErr := errors.AsType[*AccountError](err); isAccountErr && scan.Status == db.ScanPaused {
 		w.pauseQueuedOnAccountError(scan.ID)
@@ -685,7 +1055,7 @@ func (w *Worker) finalizeScan(ctx context.Context, scan *db.Scan, report string,
 	// cached size so the repo list reads it from the row instead of walking
 	// the filesystem per render (#126).
 	if !scan.Repository.IsLocal() {
-		w.refreshRepoDiskUsage(scan.RepositoryID)
+		w.refreshRepoDiskUsage(scan.RepositoryID, scan.IsCandidate())
 	}
 	if scan.Status.Terminal() {
 		if rmErr := os.RemoveAll(w.scanWorkRoot(scan)); rmErr != nil {
@@ -719,27 +1089,59 @@ func (w *Worker) resolveAccountReset(accErr *AccountError, emit func(Event)) *ti
 }
 
 // maybeFireScanFinalized invokes the OnScanFinalized hook once a scan has
-// finished its analysis with findings committed. A fail_on threshold leaves
-// Status=ScanFailed but the findings are already persisted (see
-// finishErroredScan), so a deep-dive that trips fail_on must still trigger
-// downstream dedup — exactly the high-severity case we most want deduped.
-func (w *Worker) maybeFireScanFinalized(scan *db.Scan, runErr error) {
-	if w.OnScanFinalized == nil {
-		return
-	}
+// finished its analysis with findings committed, and reports whether the scan
+// reached that state. A fail_on threshold leaves Status=ScanFailed but the
+// findings are already persisted (see finishErroredScan), so a deep-dive that
+// trips fail_on must still trigger downstream dedup — exactly the
+// high-severity case we most want deduped.
+//
+// The return value is about the scan, not about the hook: it says the scan
+// finalized, whether or not a hook was installed to hear it. That keeps
+// maybeFireScanGroupSettled the exact complement of this call.
+func (w *Worker) maybeFireScanFinalized(scan *db.Scan, runErr error) bool {
 	_, failOnThreshold := errors.AsType[*FailOnThresholdError](runErr)
-	if scan.Status == db.ScanDone || failOnThreshold {
+	if scan.Status != db.ScanDone && !failOnThreshold {
+		return false
+	}
+	if w.OnScanFinalized != nil && !scan.IsCandidate() {
 		w.OnScanFinalized(scan)
 	}
+	return true
+}
+
+// maybeFireScanGroupSettled invokes the OnScanGroupSettled hook for a batched
+// scan that reached a terminal state the finalized hook does not cover: a
+// timeout, a cancel or a runner error. A consumer waiting for the cohort to
+// drain has to hear these. Without it, the batch whose last sibling fails
+// leaves every earlier sibling already suppressed on its account and nothing
+// left to re-trigger the work — the cohort silently gets no pass at all.
+func (w *Worker) maybeFireScanGroupSettled(scan *db.Scan) {
+	if w.OnScanGroupSettled == nil || scan.ScanGroup == "" || !scan.Status.Terminal() || scan.IsCandidate() {
+		return
+	}
+	w.OnScanGroupSettled(scan)
+}
+
+// SettleScanGroup reports a scan that reached a terminal state without
+// passing through finalizeScan, so the cohort hook still fires. Cancellation
+// from the web layer flips a queued row in place (scanCancel, scansCancelAll,
+// federation opt-out) — the worker never sees it, so a batch whose last
+// outstanding sibling is cancelled that way would leave every earlier sibling
+// already suppressed and nothing left to trigger the pass.
+//
+// The hook's own preconditions still apply, so a caller may hand over any
+// terminal scan without checking whether it was grouped.
+func (w *Worker) SettleScanGroup(scan *db.Scan) {
+	w.maybeFireScanGroupSettled(scan)
 }
 
 func (w *Worker) maybeFireScanFailed(scan *db.Scan) {
-	if w.OnScanFailed != nil && scan.Status == db.ScanFailed {
+	if w.OnScanFailed != nil && scan.Status == db.ScanFailed && !scan.IsCandidate() {
 		w.OnScanFailed(scan)
 	}
 }
 
-func finishScan(ctx context.Context, scan *db.Scan, report string, err error, timeout time.Duration, emit func(Event)) {
+func finishScan(ctx context.Context, scan *db.Scan, report string, err error, timeout time.Duration, cancelReason string, emit func(Event)) {
 	scan.FinishedAt = new(time.Now())
 	scan.MaxTurnsHit = false
 	switch {
@@ -749,7 +1151,11 @@ func finishScan(ctx context.Context, scan *db.Scan, report string, err error, ti
 		emit(Event{Kind: KindError, Text: scan.Error})
 	case errors.Is(ctx.Err(), context.Canceled):
 		scan.Status = db.ScanCancelled
-		scan.Error = "cancelled by user"
+		if cancelReason == OveragePauseReason {
+			scan.Status = db.ScanPaused
+			scan.Report = report
+		}
+		scan.Error = cmp.Or(cancelReason, CancelledByUser)
 		emit(Event{Kind: KindError, Text: scan.Error})
 	case err != nil:
 		finishErroredScan(scan, report, err, emit)
@@ -761,7 +1167,7 @@ func finishScan(ctx context.Context, scan *db.Scan, report string, err error, ti
 
 func finishErroredScan(scan *db.Scan, report string, err error, emit func(Event)) {
 	scan.Status = db.ScanFailed
-	scan.Error = err.Error()
+	scan.Error = redactText(err.Error(), scanCredentials(scan))
 	_, maxTurns := errors.AsType[*MaxTurnsReachedError](err)
 	_, failOnThreshold := errors.AsType[*FailOnThresholdError](err)
 	_, schemaValidation := errors.AsType[*SchemaValidationError](err)
@@ -845,20 +1251,39 @@ func appendAutoResumeFailure(msg string, err error) string {
 func (w *Worker) pauseQueuedOnAccountError(triggerID uint) {
 	now := w.now().UTC()
 	reason := accountPauseReason(nil)
-	res := w.DB.Model(&db.Scan{}).
-		Where("status = ?", db.ScanQueued).
-		Updates(map[string]any{
-			"status":          db.ScanPaused,
-			"status_priority": db.StatusPriorityFor(db.ScanPaused),
-			"error":           reason,
-			"finished_at":     &now,
-		})
-	if res.Error != nil {
-		w.Log.Warn("pause-on-account-error failed", "trigger", triggerID, "err", res.Error)
+	var paused int
+	err := w.DB.Transaction(func(tx *gorm.DB) error {
+		var queued []db.Scan
+		if err := tx.Omit("log", "report").Where("status = ?", db.ScanQueued).Find(&queued).Error; err != nil {
+			return err
+		}
+		for _, scan := range queued {
+			res := tx.Model(&db.Scan{}).Where("id = ? AND status = ?", scan.ID, db.ScanQueued).Updates(map[string]any{
+				"status":          db.ScanPaused,
+				"status_priority": db.StatusPriorityFor(db.ScanPaused),
+				errorColumn:       reason,
+				"finished_at":     &now,
+			})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				continue
+			}
+			scan.Status, scan.Error, scan.FinishedAt = db.ScanPaused, reason, &now
+			if err := db.LogScanEvent(tx, db.AuditEventScanPaused, &scan); err != nil {
+				return err
+			}
+			paused++
+		}
+		return nil
+	})
+	if err != nil {
+		w.Log.Warn("pause-on-account-error failed", "trigger", triggerID, "err", err)
 		return
 	}
-	if res.RowsAffected > 0 {
-		w.Log.Info("paused queued scans after Claude account error", "count", res.RowsAffected, "trigger", triggerID)
+	if paused > 0 {
+		w.Log.Info("paused queued scans after Claude account error", "count", paused, "trigger", triggerID)
 	}
 }
 
@@ -893,7 +1318,7 @@ func (w *Worker) applyAccountPauseReset(triggerID uint, baseError string, resetA
 	trigRes := w.DB.Model(&db.Scan{}).
 		Where("id = ? AND status = ? AND (paused_until IS NULL OR paused_until < ?)", triggerID, db.ScanPaused, effective).
 		Updates(map[string]any{
-			"error":        appendAutoResume(baseError, effective),
+			errorColumn:    appendAutoResume(baseError, effective),
 			"paused_until": effective,
 		})
 	if trigRes.Error != nil {
@@ -920,7 +1345,7 @@ func (w *Worker) applyAccountPauseReset(triggerID uint, baseError string, resetA
 		Where("id != ? AND status = ? AND error LIKE ? AND (paused_until IS NULL OR paused_until < ?)",
 			triggerID, db.ScanPaused, accountPauseReasonBase+"%", effective).
 		Updates(map[string]any{
-			"error":        accountPauseReason(effective),
+			errorColumn:    accountPauseReason(effective),
 			"paused_until": effective,
 		}).Error; err != nil {
 		return nil, err
@@ -928,7 +1353,7 @@ func (w *Worker) applyAccountPauseReset(triggerID uint, baseError string, resetA
 	// Trigger rows carry Claude detail, so rewrite them individually. The
 	// update re-checks the guard to avoid clobbering concurrent changes.
 	var triggers []db.Scan
-	if err := w.DB.Select("id", "error").
+	if err := w.DB.Select("id", errorColumn).
 		Where("id != ? AND status = ? AND error LIKE ? AND error NOT LIKE ? AND (paused_until IS NULL OR paused_until < ?)",
 			triggerID, db.ScanPaused, AccountPausePrefix+"%", accountPauseReasonBase+"%", effective).
 		Find(&triggers).Error; err != nil {
@@ -939,7 +1364,7 @@ func (w *Worker) applyAccountPauseReset(triggerID uint, baseError string, resetA
 			Where("id = ? AND status = ? AND error LIKE ? AND error NOT LIKE ? AND (paused_until IS NULL OR paused_until < ?)",
 				tr.ID, db.ScanPaused, AccountPausePrefix+"%", accountPauseReasonBase+"%", effective).
 			Updates(map[string]any{
-				"error":        replaceAutoResume(tr.Error, effective),
+				errorColumn:    replaceAutoResume(tr.Error, effective),
 				"paused_until": effective,
 			})
 		if res.Error != nil {
@@ -1003,44 +1428,74 @@ func (w *Worker) scheduleNextAccountResume() {
 	if w.DB == nil || w.Queue == nil {
 		return
 	}
-	var scan db.Scan
-	err := w.DB.Select("id", "paused_until").
-		Where("status = ? AND error LIKE ? AND paused_until IS NOT NULL", db.ScanPaused, AccountPausePrefix+"%").
+	w.overageMu.Lock()
+	defer w.overageMu.Unlock()
+	var scans []db.Scan
+	err := w.DB.Select(errorColumn, "paused_until").
+		Where("status = ? AND (error LIKE ? OR error LIKE ?)", db.ScanPaused, AccountPausePrefix+"%", OveragePauseReason+"%").
 		Order("paused_until ASC").
-		Limit(1).
-		Find(&scan).Error
-	if err != nil || scan.ID == 0 || scan.PausedUntil == nil {
+		Find(&scans).Error
+	if err != nil {
+		if w.PauseOnOverage {
+			w.setPersistedOverageHold(true, nil)
+			w.logOverageError(err)
+		}
+		w.scheduleAccountResumeAfter(w.autoResumeRetryDelay())
 		return
 	}
-	w.scheduleAccountResumeAt(*scan.PausedUntil)
+	var resets []*time.Time
+	var earliest *time.Time
+	for _, scan := range scans {
+		if strings.HasPrefix(scan.Error, OveragePauseReason) {
+			resets = append(resets, scan.PausedUntil)
+		}
+		if scan.PausedUntil != nil && (earliest == nil || scan.PausedUntil.Before(*earliest)) {
+			earliest = scan.PausedUntil
+		}
+	}
+	active, reset := w.overageResetState(resets)
+	w.setPersistedOverageHold(active, reset)
+	w.scheduleAccountResumeAtValue(earliest)
 }
 
 func (w *Worker) resumeAccountPaused(ctx context.Context) (int, error) {
+	if w.PauseOnOverage {
+		w.overageMu.Lock()
+		defer w.overageMu.Unlock()
+	}
 	if w.Queue == nil {
 		return 0, errors.New("queue not configured")
 	}
 	var scans []db.Scan
-	if err := w.DB.Select("id", "kind", "finding_id", "error", "paused_until").
-		Where("status = ? AND error LIKE ? AND paused_until IS NOT NULL AND paused_until <= ?",
-			db.ScanPaused, AccountPausePrefix+"%", w.now().UTC()).
+	if err := w.DB.Omit("log", "report").
+		Where("status = ? AND (error LIKE ? OR error LIKE ?) AND paused_until IS NOT NULL AND paused_until <= ?",
+			db.ScanPaused, AccountPausePrefix+"%", OveragePauseReason+"%", w.now().UTC()).
 		Order("id").
 		Find(&scans).Error; err != nil {
 		return 0, err
 	}
 	var resumed int
 	for _, sc := range scans {
-		updates := map[string]any{
-			"status":          db.ScanQueued,
-			"status_priority": db.StatusPriorityFor(db.ScanQueued),
-			"error":           "",
-			"finished_at":     nil,
-			"paused_until":    nil,
+		var claimed bool
+		if err := w.DB.Transaction(func(tx *gorm.DB) error {
+			res := tx.Model(&db.Scan{}).Where("id = ? AND status = ?", sc.ID, db.ScanPaused).Updates(map[string]any{
+				"status":          db.ScanQueued,
+				"status_priority": db.StatusPriorityFor(db.ScanQueued),
+				errorColumn:       "",
+				"finished_at":     nil,
+				"paused_until":    nil,
+			})
+			if res.Error != nil || res.RowsAffected == 0 {
+				return res.Error
+			}
+			claimed = true
+			resumedScan := sc
+			resumedScan.Status, resumedScan.Error, resumedScan.FinishedAt, resumedScan.PausedUntil = db.ScanQueued, "", nil, nil
+			return db.LogScanEvent(tx, db.AuditEventScanResumeRequested, &resumedScan)
+		}); err != nil {
+			return resumed, err
 		}
-		res := w.DB.Model(&db.Scan{}).Where("id = ? AND status = ?", sc.ID, db.ScanPaused).Updates(updates)
-		if res.Error != nil {
-			return resumed, res.Error
-		}
-		if res.RowsAffected == 0 {
+		if !claimed {
 			continue
 		}
 		priority := PrioScan
@@ -1049,13 +1504,20 @@ func (w *Worker) resumeAccountPaused(ctx context.Context) (int, error) {
 		}
 		if err := w.Queue.Enqueue(ctx, sc.Kind, sc.ID, priority); err != nil {
 			now := w.now().UTC()
-			restoreErr := w.DB.Model(&db.Scan{}).Where("id = ?", sc.ID).Updates(map[string]any{
-				"status":          db.ScanPaused,
-				"status_priority": db.StatusPriorityFor(db.ScanPaused),
-				"error":           appendAutoResumeFailure(sc.Error, err),
-				"finished_at":     &now,
-				"paused_until":    sc.PausedUntil,
-			}).Error
+			restored := sc
+			restored.Error, restored.FinishedAt = appendAutoResumeFailure(sc.Error, err), &now
+			restoreErr := w.DB.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Model(&db.Scan{}).Where("id = ?", sc.ID).Updates(map[string]any{
+					"status":          db.ScanPaused,
+					"status_priority": db.StatusPriorityFor(db.ScanPaused),
+					errorColumn:       restored.Error,
+					"finished_at":     &now,
+					"paused_until":    sc.PausedUntil,
+				}).Error; err != nil {
+					return err
+				}
+				return db.LogScanEvent(tx, db.AuditEventScanResumeEnqueueFailed, &restored)
+			})
 			return resumed, errors.Join(err, restoreErr)
 		}
 		resumed++

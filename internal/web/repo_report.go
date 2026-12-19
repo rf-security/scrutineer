@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"gorm.io/gorm"
 
@@ -41,20 +42,26 @@ func (s *Server) repoReport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	audience := audienceAnalyst
-	suffix := ""
-	if r.URL.Query().Get("audience") == "upstream" {
+	upstream := r.URL.Query().Get("audience") == "upstream"
+	if upstream {
 		audience = audienceUpstream
-		suffix = "-upstream"
 	}
 
 	body := renderRepoReport(s.DB, &repo, audience)
 
-	filename := fmt.Sprintf("scrutineer-%s-%s%s.md",
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+repoReportFilename(&repo, upstream)+`"`)
+	_, _ = w.Write([]byte(body))
+}
+
+func repoReportFilename(repo *db.Repository, upstream bool) string {
+	suffix := ""
+	if upstream {
+		suffix = "-upstream"
+	}
+	return fmt.Sprintf("scrutineer-%s-%s%s.md",
 		sanitiseFilename(repo.Name),
 		time.Now().UTC().Format("20060102"), suffix)
-	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-	_, _ = w.Write([]byte(body))
 }
 
 func renderRepoReport(gdb *gorm.DB, repo *db.Repository, audience reportAudience) string {
@@ -128,7 +135,7 @@ func writeReportMetadata(b *strings.Builder, repo *db.Repository) {
 // the repo plus its parsed report JSON (if any).
 func latestDeepDive(gdb *gorm.DB, repoID uint) (*db.Scan, map[string]any) {
 	var scan db.Scan
-	if err := gdb.Where("repository_id = ? AND skill_name = ? AND status = ?",
+	if err := db.ProductionScans(gdb).Where("repository_id = ? AND skill_name = ? AND status = ?",
 		repoID, deepDiveSkillName, db.ScanDone).
 		Order("id desc").First(&scan).Error; err != nil {
 		return nil, nil
@@ -495,7 +502,7 @@ func writeReportFinding(b *strings.Builder, gdb *gorm.DB, f db.Finding, latest *
 
 	if f.Snippet != "" {
 		path, _ := splitFileLine(f.Location)
-		fmt.Fprintf(b, "#### Source\n\n```%s\n%s\n```\n\n", highlightLang(path), f.Snippet)
+		fmt.Fprintf(b, "#### Source\n\n```%s\n%s\n```\n\n", highlightLang(path, ""), f.Snippet)
 	}
 
 	writeProse(b, "#### Trace", f.Trace)
@@ -678,10 +685,10 @@ func writeReportDependencies(b *strings.Builder, gdb *gorm.DB, repoID uint) {
 }
 
 func writeReportMaintainers(b *strings.Builder, gdb *gorm.DB, repoID uint) {
-	var rows []db.Maintainer
-	gdb.Joins("JOIN repository_maintainers rm ON rm.maintainer_id = maintainers.id").
-		Where("rm.repository_id = ?", repoID).
-		Order("maintainers.login").Find(&rows)
+	rows, err := db.RepositoryMaintainers(gdb, repoID)
+	if err != nil {
+		return
+	}
 	if len(rows) == 0 {
 		return
 	}
@@ -794,6 +801,25 @@ func shortCommit(c string) string {
 		return c[:n]
 	}
 	return c
+}
+
+const (
+	sha1HexLen   = 40
+	sha256HexLen = 64
+)
+
+// shortRef abbreviates a ref that is a full SHA-1 or SHA-256 commit id and
+// returns branch and tag names unchanged.
+func shortRef(ref string) string {
+	if len(ref) != sha1HexLen && len(ref) != sha256HexLen {
+		return ref
+	}
+	for _, c := range ref {
+		if !unicode.Is(unicode.ASCII_Hex_Digit, c) {
+			return ref
+		}
+	}
+	return shortCommit(ref)
 }
 
 func formatScanDate(s *db.Scan) string {

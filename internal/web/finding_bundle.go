@@ -36,6 +36,7 @@ type bundleManifest struct {
 	Status       string            `json:"status"`
 	Contents     map[string]string `json:"contents"`
 	Note         string            `json:"note,omitempty"`
+	Warnings     []string          `json:"warnings,omitempty"`
 }
 
 // findingBundleDownload writes a tar.gz containing every per-finding
@@ -99,6 +100,10 @@ type bundleEntry struct {
 }
 
 func (s *Server) bundleEntries(f *db.Finding, repo *db.Repository) ([]bundleEntry, error) {
+	return s.bundleEntriesAt(f, repo, time.Now())
+}
+
+func (s *Server) bundleEntriesAt(f *db.Finding, repo *db.Repository, generatedAt time.Time) ([]bundleEntry, error) {
 	// Coordinator bundles need to fail loudly: a silent half-build that
 	// drops references or packages can produce an advisory that looks
 	// complete but is missing crucial context. Each Find() is tolerant
@@ -108,15 +113,18 @@ func (s *Server) bundleEntries(f *db.Finding, repo *db.Repository) ([]bundleEntr
 	if err := s.DB.Where("finding_id = ?", f.ID).Order("id desc").Find(&refs).Error; err != nil {
 		return nil, fmt.Errorf("load references: %w", err)
 	}
-	var pkgs []db.Package
-	if err := s.DB.Where("repository_id = ?", f.RepositoryID).Find(&pkgs).Error; err != nil {
+	pkgs, err := findingAdvisoryPackages(s.DB, *f, nil)
+	if err != nil {
 		return nil, fmt.Errorf("load packages: %w", err)
 	}
 	var fdRows []db.FindingDependent
 	if err := s.DB.Where("finding_id = ?", f.ID).Find(&fdRows).Error; err != nil {
 		return nil, fmt.Errorf("load finding dependents: %w", err)
 	}
-	deps := loadFindingDependents(s, fdRows)
+	deps, err := loadFindingDependents(s, fdRows)
+	if err != nil {
+		return nil, fmt.Errorf("load dependents: %w", err)
+	}
 	hasDependents, err := repoHasDependents(s.DB, f.RepositoryID)
 	if err != nil {
 		return nil, fmt.Errorf("count dependents: %w", err)
@@ -153,7 +161,7 @@ func (s *Server) bundleEntries(f *db.Finding, repo *db.Repository) ([]bundleEntr
 		contents["csaf.json"] = "CSAF 2.0 document (with VEX product_status for dependents)"
 	}
 
-	report := renderFindingReport(s.DB, f, &scan, repo)
+	report := renderFindingReportAt(s.DB, f, &scan, repo, generatedAt)
 	entries = append(entries, bundleEntry{Name: "report.md", Data: []byte(report)})
 	contents["report.md"] = "Human-readable markdown report for the recipient"
 
@@ -162,13 +170,30 @@ func (s *Server) bundleEntries(f *db.Finding, repo *db.Repository) ([]bundleEntr
 		contents["patch.diff"] = "Suggested unified diff; applied to commit recorded in the OSV affected[] git range"
 	}
 
-	if poc := bundlePoC(f.Validation); len(poc) > 0 {
+	var warnings []string
+	poc, captured, err := s.findingPoCEntries(f)
+	if errors.Is(err, errCapturedPoC) {
+		warnings = append(warnings, fmt.Sprintf("%v. poc/ is rebuilt from the validation text.", err))
+	} else if err != nil {
+		return nil, fmt.Errorf("build PoC: %w", err)
+	}
+	if !captured {
+		poc, err = bundlePoC(f.Validation)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("poc/ omitted: %v. Original validation is preserved in report.md.", err))
+		}
+	}
+	if len(poc) > 0 {
 		entries = append(entries, poc...)
 		contents["poc/"] = "Runnable reproduction: run.sh plus probe/input files extracted from the finding's Validation step; README.md carries the verbatim prose"
+		if captured {
+			contents["poc/"] = "PoC files captured from the scan workspace, preserved verbatim"
+			contents["poc-manifest.json"] = "Capture provenance, file sizes and SHA-256 checksums"
+		}
 	}
 
 	manifest := bundleManifest{
-		GeneratedAt:  time.Now().UTC().Format(time.RFC3339),
+		GeneratedAt:  generatedAt.UTC().Format(time.RFC3339),
 		GeneratorURL: "https://github.com/alpha-omega-security/scrutineer",
 		FindingID:    f.ID,
 		Repository:   firstNonEmpty(repo.FullName, repo.Name, repo.URL),
@@ -178,6 +203,7 @@ func (s *Server) bundleEntries(f *db.Finding, repo *db.Repository) ([]bundleEntr
 		Aliases:      aliases,
 		Status:       string(f.Status),
 		Contents:     contents,
+		Warnings:     warnings,
 		Note:         "Bundle composed from data already on the finding; the per-file exports are the same bytes the corresponding /findings/{id}/{file} endpoint serves directly.",
 	}
 	manifestRaw, err := json.MarshalIndent(manifest, "", "  ")
@@ -193,11 +219,14 @@ func (s *Server) bundleEntries(f *db.Finding, repo *db.Repository) ([]bundleEntr
 // at the archive root with 0644; the bundle is meant to be unpacked,
 // inspected, and forwarded by a coordinator, not installed.
 func buildTarGz(entries []bundleEntry) ([]byte, error) {
+	return buildTarGzAt(entries, time.Now())
+}
+
+func buildTarGzAt(entries []bundleEntry, generatedAt time.Time) ([]byte, error) {
 	const filePerm = 0o644
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	now := time.Now()
 	for _, e := range entries {
 		mode := e.Mode
 		if mode == 0 {
@@ -207,7 +236,7 @@ func buildTarGz(entries []bundleEntry) ([]byte, error) {
 			Name:    e.Name,
 			Mode:    mode,
 			Size:    int64(len(e.Data)),
-			ModTime: now,
+			ModTime: generatedAt,
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			return nil, err

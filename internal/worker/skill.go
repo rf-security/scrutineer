@@ -9,12 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
+	"github.com/alpha-omega-security/harness"
 	"gorm.io/gorm"
 
+	"scrutineer/internal/coverage"
 	"scrutineer/internal/db"
+	"scrutineer/internal/ossscanner"
 	"scrutineer/internal/repoconfig"
 	"scrutineer/internal/skills"
+	"scrutineer/internal/verification"
 )
 
 const (
@@ -24,11 +29,13 @@ const (
 	schemaRepairMaxTurns      = 4
 	schemaRepairReportMaxSize = 4000
 	deepDiveSkillName         = "security-deep-dive"
+	embeddedNativeSkillName   = "embedded-native"
 	refusalAuditSkillName     = deepDiveSkillName
 	refusalAuditOutputFile    = "refusal_audit.json"
 	refusalAuditMaxTurns      = 3
 	threatModelSkillName      = "threat-model"
 	reconSkillName            = "recon"
+	historySkillName          = "history"
 )
 
 // skillContext is the JSON document scrutineer writes to ./context.json in
@@ -44,20 +51,37 @@ type skillContext struct {
 	Scrutineer skillContextScrutineer `json:"scrutineer"`
 }
 
+// skillContextOSSScanner is the project's Anthropic OSS Scanner enrolment plus
+// the workspace-relative paths of the maintainer files staged from it.
+type skillContextOSSScanner struct {
+	ossscanner.Enrollment
+	RegistryURL          string `json:"registry_url,omitempty"`
+	ThreatModelFile      string `json:"threat_model_file,omitempty"`
+	DockerfileFile       string `json:"dockerfile_file,omitempty"`
+	ReportGuidelinesFile string `json:"report_guidelines_file,omitempty"`
+	PatchGuidelinesFile  string `json:"patch_guidelines_file,omitempty"`
+}
+
 type skillContextScrutineer struct {
-	APIBase     string `json:"api_base"`               // e.g. http://127.0.0.1:8080/api
-	ScanID      uint   `json:"scan_id"`                // the scan that owns this run
-	Token       string `json:"token"`                  // bearer for api_base
-	RepoID      uint   `json:"repository_id"`          // convenience for URL building
-	SkillID     uint   `json:"skill_id,omitempty"`     // the running skill
-	FindingID   uint   `json:"finding_id,omitempty"`   // set for finding-scoped scans
-	DependentID uint   `json:"dependent_id,omitempty"` // set on exposure scans
+	APIBase              string `json:"api_base"`             // e.g. http://127.0.0.1:8080/api
+	ScanID               uint   `json:"scan_id"`              // the scan that owns this run
+	Token                string `json:"token"`                // bearer for api_base
+	RepoID               uint   `json:"repository_id"`        // convenience for URL building
+	SkillID              uint   `json:"skill_id,omitempty"`   // the running skill
+	FindingID            uint   `json:"finding_id,omitempty"` // set for finding-scoped scans
+	VerificationFeedback string `json:"verification_feedback,omitempty"`
+	DependentID          uint   `json:"dependent_id,omitempty"` // set on exposure scans
 	// ScanRef is the git ref (branch/tag) the clone was checked out to.
 	// Empty means the repository's default branch.
 	ScanRef string `json:"scan_ref,omitempty"`
 	// ScanSubPath scopes code analysis to a sub-folder of ./src (monorepo
-	// support). Empty means the repo root. Skills that walk files honour
-	// this; skills that query external APIs ignore it.
+	// support). Empty means the repo root. Finding-producing / code-analysis
+	// skills honour it, scoping their reads and reported locations to the
+	// sub-folder. Repo-wide projection skills — those whose parser writes
+	// repository-level rows (see worker.repoWideProjectionKinds) — ignore it and
+	// always describe the whole repository; scoping one would overwrite or wipe
+	// repo-level data from a single sub-package's view (that is why repo-overview
+	// runs brief against ./src, not ./src/<subpath>).
 	ScanSubPath string `json:"scan_subpath,omitempty"`
 	// ScanGroup identifies the parallel batch this scan belongs to. An audit
 	// skill passes it to /repositories/{id}/findings?scan_group=... to read
@@ -78,12 +102,32 @@ type skillContextScrutineer struct {
 	// entirely for repositories without a saved configuration.
 	ScanConfig *repoconfig.Config `json:"scan_config,omitempty"`
 	// FocusArea narrows a fan-out security-deep-dive scan to one named
-	// input-processing subsystem from scan_config. Empty means normal scope.
-	FocusArea *repoconfig.FocusArea `json:"focus_area,omitempty"`
+	// input-processing subsystem from scan_config. The full tree stays in
+	// ./src; the area is the audit's scope. Empty means normal scope.
+	FocusArea   *repoconfig.FocusArea    `json:"focus_area,omitempty"`
+	Exploration *skillContextExploration `json:"exploration,omitempty"`
+	// OSSScanner describes the project's Anthropic OSS Scanner enrolment and
+	// the maintainer files staged under ./oss_scanner/. Omitted when none.
+	OSSScanner *skillContextOSSScanner `json:"oss_scanner,omitempty"`
+	// ReportStyleFile is ./report_style.md, the layout, length and tone the
+	// report-style skill derived from the repository's issues and pull
+	// requests. Staged for disclose and public-issue only when the project has
+	// no maintainer report guidelines. ReportStyleScanID is the run it came from.
+	ReportStyleFile   string `json:"report_style_file,omitempty"`
+	ReportStyleScanID uint   `json:"report_style_scan_id,omitempty"`
 	// Recon is the latest completed focus-area map. It is staged only for the
 	// threat-model skill, which incorporates it into a complete scan-config
 	// proposal without letting recon overwrite analyst configuration directly.
 	Recon *skillContextRecon `json:"recon,omitempty"`
+	// Novelty is a bounded host-side git history check staged for revalidate.
+	// It keeps deterministic evidence separate from the model's verdict.
+	Novelty *skillContextNovelty `json:"novelty,omitempty"`
+	// Controls are the threat-model controls that claim to protect the
+	// finding's file, resolved host-side and staged for verify. Absent when
+	// the repository's threat model declares no controls.
+	Controls        *skillContextControls `json:"controls,omitempty"`
+	Preflight       *coverage.Preflight   `json:"preflight,omitempty"`
+	AnalystFeedback []db.FindingFeedback  `json:"analyst_feedback,omitempty"`
 }
 
 type skillContextRecon struct {
@@ -138,16 +182,22 @@ func (w *Worker) doSkill(ctx context.Context, scan *db.Scan, emit func(Event)) (
 	}
 	scan.SkillName = skill.Name
 	scan.SkillVersion = skill.Version
-	w.DB.Model(scan).Updates(map[string]any{
+	if err := w.applyCandidatePrompt(scan, &skill); err != nil {
+		return "", err
+	}
+	// Non-fatal: the in-memory scan already carries both fields and finalizeScan
+	// saves the whole row at the end, so a failure here only leaves the columns
+	// stale for readers watching the table while the scan runs.
+	if err := w.DB.Model(scan).Updates(map[string]any{
 		"skill_name":    skill.Name,
 		"skill_version": skill.Version,
-	})
+	}).Error; err != nil {
+		w.Log.Warn("update scan skill metadata", "scan", scan.ID, "skill", skill.Name, "err", err)
+	}
 
-	// Per-scan workspace keeps concurrent skills on the same repo from
-	// clobbering each other's src/ and report.json. wrap() removes it on
-	// successful completion; failed/cancelled dirs are left so the
-	// operator can inspect what the skill saw. The clone itself lives in
-	// the persistent repo-cache and is copied in by prepareRepoSrc.
+	// Resumes reuse the lineage path but replace agent-writable contents.
+	// Only validated PoC files and the saved partial output file are carried
+	// across the reset.
 	workRoot := w.scanWorkRoot(scan)
 	if err := validateSkillPaths(skill.Name, skill.OutputFile); err != nil {
 		return "", err
@@ -155,16 +205,29 @@ func (w *Worker) doSkill(ctx context.Context, scan *db.Scan, emit func(Event)) (
 	if scan.Repository.IsLocal() && skill.RequiresRemote {
 		return "", fmt.Errorf("skill %q requires a remote repository; cannot run on local directory", skill.Name)
 	}
-	if err := os.MkdirAll(workRoot, dirPerm); err != nil {
-		return "", fmt.Errorf("mkdir work: %w", err)
+	// A workspace that outlived its run (a restart while a retry was already
+	// queued) still holds the output file, so save it before the reset.
+	if scan.SessionID != "" {
+		if err := w.saveLineageReport(workspaceScanID(scan), skill.ID, emit); err != nil {
+			w.Log.Warn("resume report", "scan", scan.ID, "err", err)
+		}
 	}
+	if err := resetSkillWorkspace(workRoot, scan, &skill, emit); err != nil {
+		return "", fmt.Errorf("reset work: %w", err)
+	}
+	restoredReport := w.restoreResumeReport(workRoot, scan, &skill, emit)
 	if scan.Repository.IsLocal() {
 		if err := prepareLocalSrc(scan.Repository.LocalPath(), workRoot, emit); err != nil {
 			return "", fmt.Errorf("copy local source: %w", err)
 		}
 		scan.Commit = gitHead(filepath.Join(workRoot, "src"))
 	} else {
-		cacheCommit, err := w.PrepareSrc(ctx, scan.Repository.URL, scan.Ref, workRoot, emit)
+		w.prepareNoveltyHistory(ctx, scan, &skill)
+		cacheCommit, err := w.prepareSkillRepoSrc(
+			ctx, scan.Repository.URL, scan.Ref, workRoot,
+			RepoSrcOptions{RecurseSubmodules: skill.RecurseSubmodules, FullHistory: w.FullClone || skill.FullHistory},
+			w.workspaceCapFor(skill.Name), emit,
+		)
 		if err != nil {
 			if report, ok := w.handleCloneError(scan, err, emit); ok {
 				return report, nil
@@ -172,30 +235,33 @@ func (w *Worker) doSkill(ctx context.Context, scan *db.Scan, emit func(Event)) (
 			return "", err
 		}
 		scan.Commit = cacheCommit
+		if scan.IsCandidate() && scan.Commit != scan.Ref {
+			return "", fmt.Errorf("candidate commit drift: resolved %s, pinned %s", scan.Commit, scan.Ref)
+		}
 		w.clearCloneError(scan)
 	}
-	if err := w.prepareDiffRescan(ctx, scan, workRoot, emit); err != nil {
-		return "", err
+	if skill.Name == embeddedNativeSkillName {
+		if err := stageEmbeddedNativeComponents(ctx, workRoot, scan.SubPath); err != nil {
+			return "", err
+		}
 	}
-	focusArea, err := scanFocusArea(scan)
+	hardScope, err := w.prepareSkillSource(ctx, workRoot, scan, &skill, emit)
 	if err != nil {
 		return "", err
 	}
-	if err := applyRepositoryPathFilters(workRoot, &skill, scan.Repository.ScanConfig, emit); err != nil {
-		return "", fmt.Errorf("apply path filters: %w", err)
-	}
-	if focusArea != nil {
-		if err := applyFocusAreaPathFilter(workRoot, *focusArea, emit); err != nil {
-			return "", fmt.Errorf("apply focus-area path filter: %w", err)
-		}
-	}
 
 	skillDir := w.Runner.SkillDir(workRoot, skill.Name)
-	if err := w.stageWorkspace(workRoot, skillDir, scan, &skill); err != nil {
+	if err := w.prepareExploration(ctx, workRoot, scan); err != nil {
 		return "", err
 	}
+	document, err := w.stageWorkspace(ctx, workRoot, skillDir, scan, &skill)
+	if err != nil {
+		return "", err
+	}
+	w.attachOSSScanner(ctx, workRoot, skillDir, scan, &skill, &document, emit)
+	w.attachReportStyle(workRoot, skillDir, scan, &skill, &document, emit)
 
-	prompt := buildLoggedPrompt(&skill)
+	prompt := buildLoggedPrompt(&skill, scan.Backend)
 	scan.Prompt = prompt
 	w.DB.Model(scan).Update("prompt", prompt)
 
@@ -204,6 +270,7 @@ func (w *Worker) doSkill(ctx context.Context, scan *db.Scan, emit func(Event)) (
 		ScanID:          scan.ID,
 		WorkRoot:        workRoot,
 		SubPath:         scan.SubPath,
+		FocusArea:       scan.FocusArea,
 		Model:           scan.Model,
 		Effort:          scan.Effort,
 		Name:            skill.Name,
@@ -214,14 +281,46 @@ func (w *Worker) doSkill(ctx context.Context, scan *db.Scan, emit func(Event)) (
 		AllowedTools:    skill.AllowedTools,
 		SrcReady:        true,
 		Profile:         scan.Profile,
+		EgressPolicy:    scan.EgressPolicy,
 		RequiresProfile: skill.RequiresProfile,
+		restoredReport:  restoredReport,
 	}
 	w.applyResume(scan, &sj, emit)
-	res, err := w.Runner.RunSkill(ctx, sj, emit)
+	w.configureCapabilityPreflight(ctx, scan, &skill, &sj, document)
+	w.configureBackendPreflight(ctx, scan, &sj, document)
+	return w.runAndParseSkill(ctx, scan, &skill, sj, workRoot, hardScope, emit)
+}
+
+// runAndParseSkill runs the skill (under the scan or group cost cap when there
+// is one) then validates and parses its report.
+func (w *Worker) runAndParseSkill(ctx context.Context, scan *db.Scan, skill *db.Skill, sj SkillJob, workRoot string, hardScope bool, emit func(Event)) (string, error) {
+	scan.CostCapped = false
+	runCtx, runEmit, guard, stop, err := w.startCostGuardRun(ctx, scan, emit)
+	if err != nil {
+		return "", err
+	}
+	defer stop()
+	res, err := w.runSkillWithFallback(runCtx, scan, skill, sj, workRoot, hardScope, runEmit)
 	w.applySkillResult(scan, res)
+	res.Report = w.dropStaleRestoredReport(scan, sj, res.Report, emit)
+	if err != nil {
+		guard.foldPending()
+	}
+	if capped, ok := errors.AsType[*groupCapError](err); ok {
+		emit(Event{Kind: KindText, Text: capped.Error() + "; stopping before the first model call"})
+		return "", w.markCostCapped(scan)
+	}
+	// A run that finished despite the trip keeps its full report.
+	if err != nil && guard.Tripped() && ctx.Err() == nil {
+		return w.finishCostCappedRun(ctx, skill, scan, sj, res.Report, emit)
+	}
 	if err != nil {
 		if _, ok := errors.AsType[*MaxTurnsReachedError](err); ok && res.Report != "" {
-			w.parsePartialSkillReport(&skill, scan, res.Report, emit)
+			// Set before parsing so parseFindingsOutput's markNotObserved
+			// guard sees this is a partial report; the caller records it on
+			// the scan row later.
+			scan.MaxTurnsHit = true
+			w.parsePartialSkillReport(ctx, skill, scan, res.Report, emit)
 		}
 		return res.Report, err
 	}
@@ -229,21 +328,73 @@ func (w *Worker) doSkill(ctx context.Context, scan *db.Scan, emit func(Event)) (
 	report := res.Report
 	if report != "" {
 		var err error
-		report, err = w.repairAndParseSkillOutput(ctx, &skill, scan, sj, report, emit)
+		report, err = w.repairAndParseSkillOutput(ctx, skill, scan, sj, report, emit)
+		if errors.Is(err, errCostCapped) {
+			return w.finishCostCappedRun(ctx, skill, scan, sj, report, emit)
+		}
 		if err != nil {
 			return report, err
 		}
-		w.auditSkillRefusals(ctx, &skill, scan, sj, emit)
+		w.auditSkillRefusals(ctx, skill, scan, sj, emit)
 	}
 	return report, nil
+}
+
+// runSkillWithFallback runs the skill once and, when a hard-scoped sub-package
+// could not resolve its dependencies in isolation — it needs a sibling package
+// that is unpublished or version-skewed — re-stages the whole repository (soft)
+// and runs it again. Only a dependency-resolution signature triggers the retry;
+// an ordinary build or analysis failure is left to stand as a real result. That
+// failure usually surfaces in the agent's streamed narration during the run
+// rather than in the final report.json (which stays valid findings), so the
+// first run watches the emit stream for it as well as the returned report/error.
+func (w *Worker) runSkillWithFallback(ctx context.Context, scan *db.Scan, skill *db.Skill, sj SkillJob, workRoot string, hardScope bool, emit func(Event)) (SkillResult, error) {
+	// Set-once flag; the check stops after the first hit. Guarded because the
+	// runner may emit from more than one goroutine (e.g. the egress sidecar
+	// drain).
+	var depResolveFail atomic.Bool
+	capture := func(e Event) {
+		if e.Text != "" && !depResolveFail.Load() && isDependencyResolutionFailure(e.Text) {
+			depResolveFail.Store(true)
+		}
+		emit(e)
+	}
+	res, err := w.Runner.RunSkill(ctx, sj, capture)
+	if context.Cause(ctx) == errCostCapped {
+		return res, err
+	}
+	// A candidate keeps its baseline's scope, so it reports the failure rather than widening.
+	if !hardScope || scan.ScopeMode == "soft" || scan.IsCandidate() || !dependencyResolutionFailed(depResolveFail.Load(), res, err) {
+		return res, err
+	}
+	emit(Event{Kind: KindText, Text: "hard-scope dependency resolution failed; widening to the whole repository (soft) and retrying"})
+	w.DB.Model(scan).Update("scope_mode", "soft")
+	scan.ScopeMode = "soft"
+	if wErr := w.reStageWholeTree(ctx, scan, skill, workRoot, emit); wErr != nil {
+		w.Log.Warn("re-stage whole tree for soft fallback", "scan", scan.ID, "err", wErr)
+		return res, err
+	}
+	return w.Runner.RunSkill(ctx, sj, emit)
+}
+
+// dependencyResolutionFailed reports whether a run failed specifically because
+// its dependencies could not be resolved — detected from the streamed narration
+// (streamed), the final report, or the returned error. It is the one condition
+// the automatic whole-repository retry is meant to rescue.
+func dependencyResolutionFailed(streamed bool, res SkillResult, err error) bool {
+	if streamed || isDependencyResolutionFailure(res.Report) {
+		return true
+	}
+	return err != nil && isDependencyResolutionFailure(err.Error())
 }
 
 // applySkillResult writes back the fields RunSkill reports about the run
 // itself (as opposed to the skill's report) onto the scan row: session id
 // and commit onto the in-memory struct (persisted by wrap()'s closing Save),
 // and Profile/Backend to the DB immediately so a retry sees them even if the
-// scan later fails hard. Called from every RunSkill call site so the four
-// fields stay in one place.
+// scan later fails hard. Provider and runner image provenance use the same
+// immediate path. Called from every RunSkill call site so the fields stay in
+// one place.
 func (w *Worker) applySkillResult(scan *db.Scan, res SkillResult) {
 	if res.SessionID != "" && res.SessionID != scan.SessionID {
 		scan.SessionID = res.SessionID
@@ -259,59 +410,87 @@ func (w *Worker) applySkillResult(scan *db.Scan, res SkillResult) {
 		scan.Backend = res.Backend
 		w.DB.Model(scan).Update("backend", res.Backend)
 	}
+	// A resumed scan keeps its row and may run another image, so each container
+	// run replaces the version, even with an empty one it could not read.
+	if res.BackendVersion != scan.BackendVersion && (res.BackendVersion != "" || res.RunnerImage != "") {
+		scan.BackendVersion = res.BackendVersion
+		w.DB.Model(scan).Update("backend_version", res.BackendVersion)
+	}
+	if res.Provider != "" && res.Provider != scan.Provider {
+		scan.Provider = res.Provider
+		w.DB.Model(scan).Update("provider", res.Provider)
+	}
+	if res.RunnerImage != "" && res.RunnerImage != scan.RunnerImage {
+		scan.RunnerImage = res.RunnerImage
+		w.DB.Model(scan).Update("runner_image", res.RunnerImage)
+	}
+	if res.RunnerImageDigest != "" && res.RunnerImageDigest != scan.RunnerImageDigest {
+		scan.RunnerImageDigest = res.RunnerImageDigest
+		w.DB.Model(scan).Update("runner_image_digest", res.RunnerImageDigest)
+	}
 }
 
 // parsePartialSkillReport runs parseSkillOutput against a max-turns
 // partial and logs on failure. The scan is already returning a
 // MaxTurnsReachedError so the parse error has nowhere useful to
 // propagate; logging keeps a silently-malformed partial from vanishing.
-func (w *Worker) parsePartialSkillReport(skill *db.Skill, scan *db.Scan, report string, emit func(Event)) {
-	if err := w.parseSkillOutput(skill, scan, report, emit); err != nil {
+func (w *Worker) parsePartialSkillReport(ctx context.Context, skill *db.Skill, scan *db.Scan, report string, emit func(Event)) {
+	if err := w.parseSkillOutput(ctx, skill, scan, report, emit); err != nil {
 		w.Log.Warn("parse partial skill output after max turns", "scan", scan.ID, "skill", skill.Name, "err", err)
 	}
 }
 
 func (w *Worker) repairAndParseSkillOutput(ctx context.Context, skill *db.Skill, scan *db.Scan, sj SkillJob, report string, emit func(Event)) (string, error) {
 	if skill.SchemaJSON != "" {
-		if detail := ValidateSkillReport(skill.Name, skill.SchemaJSON, report); detail != "" {
-			if repairedReport, ok := w.repairSchemaReport(ctx, skill, scan, sj, report, detail, emit); ok {
+		if detail := ValidateSkillReport(skill.Name, skill.SchemaJSON, skill.PoCField, report); detail != "" {
+			repairedReport, ok, err := w.repairSchemaReport(ctx, skill, scan, sj, report, detail, emit)
+			if ok {
 				report = repairedReport
+			}
+			if err != nil {
+				return report, err
 			}
 		}
 	}
-	if err := w.parseSkillOutput(skill, scan, report, emit); err != nil {
+	if err := w.parseSkillOutput(ctx, skill, scan, report, emit); err != nil {
 		return report, err
 	}
 	return report, nil
 }
 
-func (w *Worker) repairSchemaReport(ctx context.Context, skill *db.Skill, scan *db.Scan, sj SkillJob, report, detail string, emit func(Event)) (string, bool) {
+func (w *Worker) repairSchemaReport(ctx context.Context, skill *db.Skill, scan *db.Scan, sj SkillJob, report, detail string, emit func(Event)) (string, bool, error) {
 	outputFile := skillOutputFile(skill)
 	if scan.SessionID == "" {
-		return "", false
+		return "", false, nil
 	}
 
 	emit(Event{Kind: KindText, Text: fmt.Sprintf("validation: %s failed validation; asking the agent to repair it", outputFile)})
-	repairJob := sj
+	repairJob := sj.followup()
 	repairJob.ResumeSessionID = scan.SessionID
 	repairJob.ResumePrompt = buildSchemaRepairPrompt(skill, detail, report)
 	repairJob.MaxTurns = schemaRepairMaxTurns
-	res, err := w.Runner.RunSkill(ctx, repairJob, emit)
-	w.applySkillResult(scan, res)
+	res, err := w.runFollowupSkill(ctx, scan, repairJob, emit)
+	if errors.Is(err, errCostCapped) {
+		// A repair cut off mid-write may be worse than the original.
+		if res.Report != "" && ValidateSkillReport(skill.Name, skill.SchemaJSON, skill.PoCField, res.Report) == "" {
+			return res.Report, true, err
+		}
+		return "", false, err
+	}
 	if err != nil {
 		emit(Event{Kind: KindError, Text: fmt.Sprintf("validation: repair attempt for %s failed: %v; parsing original output", outputFile, err)})
-		return "", false
+		return "", false, nil
 	}
 	if res.Report == "" {
 		emit(Event{Kind: KindError, Text: fmt.Sprintf("validation: repair attempt did not produce %s; parsing original output", outputFile)})
-		return "", false
+		return "", false, nil
 	}
-	if detail = ValidateSkillReport(skill.Name, skill.SchemaJSON, res.Report); detail == "" {
+	if detail = ValidateSkillReport(skill.Name, skill.SchemaJSON, skill.PoCField, res.Report); detail == "" {
 		emit(Event{Kind: KindText, Text: fmt.Sprintf("validation: repaired %s validates", outputFile)})
-		return res.Report, true
+		return res.Report, true, nil
 	}
 	emit(Event{Kind: KindText, Text: fmt.Sprintf("validation: repaired %s still does not validate; parsing original output", outputFile)})
-	return "", false
+	return "", false, nil
 }
 
 func buildSchemaRepairPrompt(skill *db.Skill, detail, report string) string {
@@ -346,16 +525,51 @@ func truncateSchemaRepairReport(report string) string {
 	return report[:schemaRepairReportMaxSize] + "\n... truncated ..."
 }
 
-func (w *Worker) parseSkillOutput(skill *db.Skill, scan *db.Scan, report string, emit func(Event)) error {
+func (w *Worker) parseSkillOutput(ctx context.Context, skill *db.Skill, scan *db.Scan, report string, emit func(Event)) (err error) {
+	defer func() {
+		if err != nil {
+			scan.Report = report
+		}
+	}()
 	if skill.SchemaJSON != "" {
-		if detail := ValidateSkillReport(skill.Name, skill.SchemaJSON, report); detail != "" {
+		if detail, recoverable := reportValidationForParsing(skill, report); detail != "" {
 			emit(reportValidationEvent(skill, detail))
-			if w.SchemaStrict {
+			if w.SchemaStrict && !recoverable {
 				return &SchemaValidationError{Skill: skill.Name, Detail: detail}
 			}
 		}
 	}
+	if err := w.parseSkillOutputKind(ctx, skill, scan, report, emit); err != nil {
+		return err
+	}
+	if scan.RescanMode != db.ScanRescanModeDiff {
+		if skill.Name == historySkillName {
+			return applyHistoryCoverage(scan, report)
+		}
+		return nil
+	}
+	claim, hasClaim, err := extractSkillCoverageClaim(report)
+	if err != nil || !hasClaim {
+		return err
+	}
+	return applySkillCoverageClaim(scan, claim)
+}
+
+func (w *Worker) parseSkillOutputKind(ctx context.Context, skill *db.Skill, scan *db.Scan, report string, emit func(Event)) error {
+	if scan.IsCandidate() {
+		if skill.OutputKind != "findings" {
+			return fmt.Errorf("candidate scans only support output_kind findings, got %q", skill.OutputKind)
+		}
+		findings, err := reportFindings(skill, scan, report, emit)
+		scan.FindingsCount = len(findings)
+		return err
+	}
 	switch skill.OutputKind {
+	case "reflection":
+		if skill.Name != "reflect" {
+			return fmt.Errorf("reflection output is reserved for the reflect skill")
+		}
+		return w.parseReflectionOutput(scan, report)
 	case "findings":
 		return w.parseFindingsOutput(skill, scan, report, emit)
 	case "maintainers":
@@ -363,42 +577,52 @@ func (w *Worker) parseSkillOutput(skill *db.Skill, scan *db.Scan, report string,
 	case "repo_metadata":
 		return w.parseRepoMetadataOutput(scan, report, emit)
 	case "packages":
-		return w.parsePackagesOutput(scan, report, emit)
+		return w.parsePackagesOutput(ctx, scan, report, emit)
 	case "advisories":
-		return w.parseAdvisoriesOutput(scan, report, emit)
+		return w.parseAdvisoriesOutput(ctx, scan, report, emit)
 	case "advisory_audit":
 		return w.parseAdvisoryAuditOutput(skill, scan, report, emit)
 	case "dependencies":
-		return w.parseDependenciesOutput(scan, report, emit)
+		return w.parseDependenciesOutput(ctx, scan, report, emit)
 	case "finding_dedup":
 		return w.parseFindingDedupOutput(scan, report, emit)
 	case "verify":
 		return w.parseVerifyOutput(scan, report, emit)
 	case "revalidate":
 		return w.parseRevalidateOutput(scan, report, emit)
+	case "critic":
+		return w.parseCriticOutput(ctx, scan, report, emit)
 	case "breaking_change":
 		return w.parseBreakingChangeOutput(scan, report, emit)
 	case "mitigation":
 		return w.parseMitigationOutput(scan, report, emit)
+	case "minimize":
+		return w.parseMinimizeOutput(scan, report, emit)
 	case "disclose":
 		return w.parseDiscloseOutput(scan, report, emit)
 	case "release_watch":
 		return w.parseReleaseWatchOutput(scan, report, emit)
 	case "subprojects":
-		return w.parseSubprojectsOutput(scan, report, emit)
+		return w.parseSubprojectsOutput(ctx, scan, report, emit)
 	case "repo_overview":
 		return w.parseRepoOverviewOutput(scan, report, emit)
 	case "posture":
 		return w.parsePostureOutput(scan, report, emit)
+	case "compliance":
+		return w.parseComplianceOutput(ctx, scan, report, emit)
 	case "patch":
-		return w.parsePatchOutput(scan, report, emit)
+		return w.parsePatchOutput(ctx, scan, report, emit)
+	case "reattack":
+		return w.parseReattackOutput(scan, report, emit)
+	case "report_style":
+		return parseReportStyleOutput(report)
 	}
 	return nil
 }
 
 func (w *Worker) handleCloneError(scan *db.Scan, err error, emit func(Event)) (string, bool) {
 	var ure *RepoUnreachableError
-	if !errors.As(err, &ure) {
+	if scan.IsCandidate() || !errors.As(err, &ure) {
 		return "", false
 	}
 	w.DB.Model(&db.Repository{}).Where("id = ?", scan.RepositoryID).
@@ -409,10 +633,24 @@ func (w *Worker) handleCloneError(scan *db.Scan, err error, emit func(Event)) (s
 }
 
 func (w *Worker) clearCloneError(scan *db.Scan) {
-	if scan.Repository.CloneError != "" {
+	if scan.Repository.CloneError != "" && !scan.IsCandidate() {
 		w.DB.Model(&db.Repository{}).Where("id = ?", scan.RepositoryID).
 			Update("clone_error", "")
 	}
+}
+
+// reportValidationForParsing keeps schema failures strict while allowing the
+// verify parser to preserve a schema-valid but internally inconsistent rubric
+// as ungraded after the repair loop has had its chance to fix it.
+func reportValidationForParsing(skill *db.Skill, report string) (string, bool) {
+	if detail := ValidateReportSchema(skill.SchemaJSON, report); detail != "" {
+		return detail, false
+	}
+	if detail := validateReportPoC(skill.PoCField, report); detail != "" {
+		return detail, false
+	}
+	detail := ValidateReportSemantics(skill.Name, report)
+	return detail, detail != "" && skill.Name == verifySkillName
 }
 
 // parseFindingsOutput feeds the existing spec-deep parser so skill-driven
@@ -422,6 +660,10 @@ func (w *Worker) clearCloneError(scan *db.Scan) {
 // creating a duplicate, so analyst triage state survives a rescan (#75).
 func (w *Worker) parseFindingsOutput(skill *db.Skill, scan *db.Scan, report string, emit func(Event)) error {
 	_, err := w.ingestFindings(skill, scan, report, emit)
+	var failOn *FailOnThresholdError
+	if err == nil || errors.As(err, &failOn) {
+		w.recordDeepDiveFeedbackConfirmations(skill, scan, report, emit)
+	}
 	return err
 }
 
@@ -429,24 +671,12 @@ func (w *Worker) parseFindingsOutput(skill *db.Skill, scan *db.Scan, report stri
 // findings with their database IDs set (dedup resolves to the existing row)
 // so callers like parseAdvisoryAuditOutput can map report-local ids to rows.
 func (w *Worker) ingestFindings(skill *db.Skill, scan *db.Scan, report string, emit func(Event)) ([]db.Finding, error) {
-	rep, err := parseReport([]byte(report))
+	if scan.IsCandidate() {
+		return nil, db.ErrCandidateProductionWrite
+	}
+	findings, err := reportFindings(skill, scan, report, emit)
 	if err != nil {
 		return nil, err
-	}
-	findings := rep.toFindings(scan.ID, scan.RepositoryID, scan.Commit, scan.SubPath)
-	findings = groupByFingerprint(findings, scan.SkillName)
-
-	if skill.MinConfidence != "" {
-		kept := findings[:0]
-		for _, f := range findings {
-			if db.ConfidenceAtLeast(f.Confidence, skill.MinConfidence) {
-				kept = append(kept, f)
-			}
-		}
-		if dropped := len(findings) - len(kept); dropped > 0 {
-			emit(Event{Kind: KindText, Text: fmt.Sprintf("dropped %d finding(s) below min_confidence=%s", dropped, skill.MinConfidence)})
-		}
-		findings = kept
 	}
 	scan.FindingsCount = len(findings)
 
@@ -471,7 +701,11 @@ func (w *Worker) ingestFindings(skill *db.Skill, scan *db.Scan, report string, e
 
 		wasCreated, perr := w.persistFinding(scan, f)
 		if perr != nil {
-			return nil, perr
+			if _, ok := errors.AsType[*PoCCaptureError](perr); !ok {
+				return nil, perr
+			}
+			emit(Event{Kind: KindError, Text: perr.Error()})
+			w.Log.Warn("capture PoC", "finding", f.ID, "scan", scan.ID, "err", perr)
 		}
 		if wasCreated {
 			created++
@@ -481,7 +715,11 @@ func (w *Worker) ingestFindings(skill *db.Skill, scan *db.Scan, report string, e
 	}
 
 	missed := 0
-	if scan.RescanMode != db.ScanRescanModeDiff {
+	// A diff-mode rescan looks at a slice of the repo, and a cost-capped or
+	// max-turns run stopped before it could revisit everything. Neither is
+	// in scope to re-observe prior findings, so absence must not drive
+	// missed_count or auto-reject.
+	if scan.RescanMode != db.ScanRescanModeDiff && !scan.CostCapped && !scan.MaxTurnsHit {
 		missed = w.markNotObserved(scan, seenThisScan)
 	}
 	retracted := w.markRetracted(scan, seenThisScan)
@@ -495,12 +733,50 @@ func (w *Worker) ingestFindings(skill *db.Skill, scan *db.Scan, report string, e
 	return findings, nil
 }
 
+// reportFindings returns the findings a scan's report yields, deduped and
+// filtered exactly as ingestion would, without writing anything. VID and
+// snippet are left empty because they need the checkout on disk.
+func reportFindings(skill *db.Skill, scan *db.Scan, report string, emit func(Event)) ([]db.Finding, error) {
+	rep, err := parseReport([]byte(report))
+	if err != nil {
+		return nil, err
+	}
+	findings := rep.toFindings(scan.ID, scan.RepositoryID, scan.Commit, scan.SubPath, scan.Model)
+	// Grouping keeps the first entry's evidence, so stubs go before it.
+	if schemaRequiresEvidence(skill.SchemaJSON) {
+		findings = dropStubFindings(findings, emit)
+	}
+	findings = groupByFingerprint(findings, scan.SkillName)
+
+	if skill.MinConfidence == "" {
+		return findings, nil
+	}
+	kept := findings[:0]
+	for _, f := range findings {
+		if db.ConfidenceAtLeast(f.Confidence, skill.MinConfidence) {
+			kept = append(kept, f)
+		}
+	}
+	if dropped := len(findings) - len(kept); dropped > 0 {
+		emit(Event{Kind: KindText, Text: fmt.Sprintf("dropped %d finding(s) below min_confidence=%s", dropped, skill.MinConfidence)})
+	}
+	return kept, nil
+}
+
+// ReportFindings is reportFindings with the drop notices discarded.
+func ReportFindings(skill *db.Skill, scan *db.Scan, report string) ([]db.Finding, error) {
+	return reportFindings(skill, scan, report, func(Event) {})
+}
+
 // persistFinding writes one finding into the repository's finding set using
 // fingerprint dedup: a match re-observes the existing row, otherwise a new row
 // is created and OnFindingCreated fires. Shared by the end-of-scan report
 // ingestion and the streamed concurrent-finding log. On the dedup
 // branch f.ID is set to the existing row so callers can report the live id.
 func (w *Worker) persistFinding(scan *db.Scan, f *db.Finding) (created bool, err error) {
+	if scan.IsCandidate() {
+		return false, db.ErrCandidateProductionWrite
+	}
 	f.LastSeenScanID = scan.ID
 	f.LastSeenCommit = scan.Commit
 	f.SeenCount = 1
@@ -516,13 +792,26 @@ func (w *Worker) persistFinding(scan *db.Scan, f *db.Finding) (created bool, err
 			return false, uerr
 		}
 		f.ID = existing.ID
+		if oerr := db.RecordFindingObservation(w.DB, db.ObservationFromFinding(scan, f)); oerr != nil {
+			return false, fmt.Errorf("record finding observation: %w", oerr)
+		}
+		if err := w.captureFindingPoC(scan, f); err != nil {
+			return false, &PoCCaptureError{err}
+		}
 		return false, nil
 	}
 	if cerr := w.DB.Create(f).Error; cerr != nil {
 		return false, fmt.Errorf("save finding: %w", cerr)
 	}
+	if oerr := db.RecordFindingObservation(w.DB, db.ObservationFromFinding(scan, f)); oerr != nil {
+		return false, fmt.Errorf("record finding observation: %w", oerr)
+	}
+	captureErr := w.captureFindingPoC(scan, f)
 	if w.OnFindingCreated != nil {
 		w.OnFindingCreated(scan, f)
+	}
+	if captureErr != nil {
+		return true, &PoCCaptureError{captureErr}
 	}
 	return true, nil
 }
@@ -533,15 +822,20 @@ func (w *Worker) persistFinding(scan *db.Scan, f *db.Finding) (created bool, err
 // Reference and history failures are logged but not fatal; the finding
 // row write itself does propagate so a real DB error stops the scan.
 func (w *Worker) reobserveFinding(existing, f *db.Finding, scan *db.Scan) error {
-	// A finding already last-seen in this same scan was streamed into the
-	// concurrent-finding log earlier in this run. Reconciling it from
-	// the final report must be idempotent: do not bump seen_count or write
-	// another observed-history row, or a streamed finding would count as
-	// seen twice by one scan.
-	sameScan := existing.LastSeenScanID == scan.ID
+	// The observation row, not LastSeenScanID, says whether this scan already
+	// counted the finding: a sibling may have re-observed it since.
+	var priorObservations int64
+	if err := w.DB.Model(&db.FindingObservation{}).
+		Where("finding_id = ? AND scan_id = ?", existing.ID, scan.ID).
+		Count(&priorObservations).Error; err != nil {
+		return fmt.Errorf("lookup finding %d observation: %w", existing.ID, err)
+	}
+	seenThisScan := priorObservations > 0
+	// Content refresh belongs to the scan that created the row.
+	ownedByThisScan := existing.ScanID == scan.ID
 
 	seenCount := existing.SeenCount + 1
-	if sameScan {
+	if seenThisScan {
 		seenCount = existing.SeenCount
 	}
 	updates := map[string]any{
@@ -553,7 +847,7 @@ func (w *Worker) reobserveFinding(existing, f *db.Finding, scan *db.Scan) error 
 		"location":            f.Location,
 		"locations":           f.Locations,
 	}
-	if sameScan {
+	if ownedByThisScan {
 		// The existing row is this run's own streamed preview, which may
 		// carry only the minimal fields the POST endpoint requires. The
 		// final report is the authoritative full version of the same
@@ -570,6 +864,10 @@ func (w *Worker) reobserveFinding(existing, f *db.Finding, scan *db.Scan) error 
 			"affected":     f.Affected,
 			"reachability": f.Reachability,
 			"quality_tier": f.QualityTier,
+			"rule":         f.Rule,
+			"anchor":       f.Anchor,
+			"instance":     f.Instance,
+			"summary":      f.Summary,
 			"trace":        f.Trace,
 			"boundary":     f.Boundary,
 			"validation":   f.Validation,
@@ -604,13 +902,20 @@ func (w *Worker) reobserveFinding(existing, f *db.Finding, scan *db.Scan) error 
 	if f.Snippet != "" {
 		updates["snippet"] = f.Snippet
 	}
+	// The fill runs before the counter update: it is idempotent, so a failure
+	// here leaves seen_count untouched and a retry of this scan counts once.
+	if !ownedByThisScan {
+		if err := w.fillFindingIdentity(existing.ID, f); err != nil {
+			return err
+		}
+	}
 	if err := w.DB.Model(&db.Finding{}).Where("id = ?", existing.ID).Updates(updates).Error; err != nil {
 		return fmt.Errorf("update finding %d: %w", existing.ID, err)
 	}
 	if err := w.upsertFindingReferences(existing.ID, f.References); err != nil {
 		w.Log.Warn("upsert finding references", "finding", existing.ID, "scan", scan.ID, "err", err)
 	}
-	if sameScan {
+	if seenThisScan {
 		return nil
 	}
 	if err := w.DB.Create(&db.FindingHistory{
@@ -639,27 +944,28 @@ func (w *Worker) reobserveFinding(existing, f *db.Finding, scan *db.Scan) error 
 	return nil
 }
 
-// upsertFindingReferences inserts any reference URLs not already on the
-// finding. Used in the dedup branch so a re-observed finding picks up new
-// or migration-added references without duplicating ones already present.
-func (w *Worker) upsertFindingReferences(findingID uint, refs []db.FindingReference) error {
-	if len(refs) == 0 {
+// fillFindingIdentity gives a finding with no recorded identity the first one
+// a later scan reports. The empty check runs in the UPDATE itself, so a
+// concurrent observation cannot overwrite an identity another scan recorded.
+// Rows from before the columns existed hold NULL, which counts as empty.
+func (w *Worker) fillFindingIdentity(findingID uint, f *db.Finding) error {
+	if f.Rule == "" && f.Anchor == "" && f.Instance == "" {
 		return nil
 	}
-	var existingURLs []string
-	if err := w.DB.Model(&db.FindingReference{}).
-		Where("finding_id = ?", findingID).
-		Pluck("url", &existingURLs).Error; err != nil {
-		return err
+	err := w.DB.Model(&db.Finding{}).
+		Where("id = ? AND COALESCE(rule, '') = '' AND COALESCE(anchor, '') = '' AND COALESCE(instance, '') = ''", findingID).
+		Updates(map[string]any{"rule": f.Rule, "anchor": f.Anchor, "instance": f.Instance}).Error
+	if err != nil {
+		return fmt.Errorf("fill finding %d identity: %w", findingID, err)
 	}
-	have := make(map[string]bool, len(existingURLs))
-	for _, u := range existingURLs {
-		have[u] = true
-	}
+	return nil
+}
+
+// upsertFindingReferences records skill-emitted references on a re-observed
+// finding. AddFindingReference keeps each URL idempotent and enriches any
+// existing row with non-empty metadata from the new report.
+func (w *Worker) upsertFindingReferences(findingID uint, refs []db.FindingReference) error {
 	for _, r := range refs {
-		if have[r.URL] {
-			continue
-		}
 		if _, err := db.AddFindingReference(w.DB, findingID, r.URL, r.Tags, r.Summary); err != nil {
 			return err
 		}
@@ -728,9 +1034,23 @@ func (e *FailOnThresholdError) Error() string {
 // markNotObserved bumps MissedCount on open findings that this scan was
 // in scope to re-observe (same repo, same skill, same subpath) but whose
 // fingerprint did not appear in the scan output. Closed findings (fixed,
-// published, rejected, duplicate) are left alone. Returns the number of
-// rows touched so the scan log can report it.
+// published, rejected, duplicate, not_security) are left alone. Returns the
+// number of rows touched so the scan log can report it.
+//
+// A focus-area scan only looks at its own slice of the repo, so it is not
+// in scope to re-observe findings from sibling areas and never counts as a
+// miss: with N parallel focus-area deep-dives each one would otherwise bump
+// MissedCount on every open finding from the other N-1, which also drives
+// AutoRejectMissedCount below and would auto-reject valid findings. Only
+// full-repo rescans count. Finding denormalizes RepositoryID/Commit/SubPath
+// from Scan but not FocusArea, and a finding can legitimately be observed
+// under more than one area, so scoping the query by focus area instead is
+// not available without joining back through a scan.
 func (w *Worker) markNotObserved(scan *db.Scan, seen map[string]bool) int {
+	if scan.FocusArea != "" || scan.SkillName == investigateSkillName {
+		return 0
+	}
+
 	sameSkill := w.DB.Model(&db.Scan{}).Select("id").
 		Where("repository_id = ? AND skill_name = ?", scan.RepositoryID, scan.SkillName)
 	var prior []db.Finding
@@ -762,8 +1082,12 @@ func (w *Worker) markNotObserved(scan *db.Scan, seen map[string]bool) int {
 			}
 		}
 
-		if uerr := w.DB.Model(&db.Finding{}).Where("id = ?", f.ID).Updates(updates).Error; uerr != nil {
-			w.Log.Error("mark finding not-observed", "finding", f.ID, "err", uerr)
+		res := w.DB.Model(&db.Finding{}).Where("id = ? AND status = ?", f.ID, f.Status).Updates(updates)
+		if res.Error != nil {
+			w.Log.Error("mark finding not-observed", "finding", f.ID, "err", res.Error)
+			continue
+		}
+		if res.RowsAffected == 0 {
 			continue
 		}
 		_ = w.DB.Create(&db.FindingHistory{
@@ -831,20 +1155,82 @@ func (w *Worker) markRetracted(scan *db.Scan, seen map[string]bool) int {
 	return retracted
 }
 
+// reportedMaintainer is one entry of a maintainers skill report.
+type reportedMaintainer struct {
+	Login    string `json:"login"`
+	Name     string `json:"name"`
+	Email    string `json:"email"`
+	Role     string `json:"role"`
+	Status   string `json:"status"`
+	Evidence string `json:"evidence"`
+}
+
+// fillMissing fills missing shared profile fields; repository activity is recorded separately.
+// The emptiness check sits in each UPDATE's WHERE, so a value an operator or a
+// parallel scan wrote after the lookup is kept, and a failed field loses only itself.
+func (rm reportedMaintainer) fillMissing(gdb *gorm.DB, id uint) error {
+	var status, email, notes string
+	switch rm.Status {
+	case "active":
+		status = string(db.MaintainerActive)
+	case "inactive":
+		status = string(db.MaintainerInactive)
+	}
+	if validEmail(rm.Email) {
+		email = rm.Email
+	}
+	if rm.Evidence != "" {
+		notes = rm.Role + ": " + rm.Evidence
+	}
+	var errs []error
+	for _, f := range []struct{ column, unset, value string }{
+		{"name", "name = ''", rm.Name},
+		{"email", "email = ''", email},
+		{db.MaintainerStatusColumn, "(status = '' OR status = 'unknown')", status},
+		{"notes", "notes = ''", notes},
+	} {
+		if f.value == "" {
+			continue
+		}
+		if err := gdb.Model(&db.Maintainer{}).Where("id = ?", id).Where(f.unset).Update(f.column, f.value).Error; err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", f.column, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// setSubprojectChannel is best-effort: it only touches an existing subproject
+// row and writes the skill-owned channel field only.
+func (w *Worker) setSubprojectChannel(scan *db.Scan, path, channel string) {
+	var ids []uint
+	if err := w.DB.Model(&db.Subproject{}).
+		Where("repository_id = ? AND path = ?", scan.RepositoryID, path).
+		Pluck("id", &ids).Error; err != nil {
+		w.Log.Warn("update subproject disclosure channel", "scan", scan.ID, "path", path, "err", err)
+		return
+	}
+	for _, id := range ids {
+		if err := db.SetSubprojectDisclosureChannel(w.DB, id, channel, db.SourceModel, scan.SkillName); err != nil {
+			w.Log.Warn("update subproject disclosure channel", "scan", scan.ID, "path", path, "err", err)
+		}
+	}
+}
+
 // parseMaintainersOutput upserts Maintainer rows and links them to the
 // scanned repo. Mirrors the legacy doMaintainerAnalysis logic so the
 // maintainers skill and the old Go handler stay interchangeable.
 func (w *Worker) parseMaintainersOutput(scan *db.Scan, report string, emit func(Event)) error {
 	var result struct {
-		Maintainers []struct {
-			Login    string `json:"login"`
-			Name     string `json:"name"`
-			Email    string `json:"email"`
-			Role     string `json:"role"`
-			Status   string `json:"status"`
-			Evidence string `json:"evidence"`
-		} `json:"maintainers"`
-		DisclosureChannel string `json:"disclosure_channel"`
+		Maintainers       []reportedMaintainer `json:"maintainers"`
+		DisclosureChannel string               `json:"disclosure_channel"`
+		// Subprojects optionally carries a per-sub-package disclosure channel
+		// for a monorepo, so a report against one gem in rails/rails routes to
+		// that gem's maintainers rather than the repo-wide channel. Additive:
+		// a report that omits it keeps the pre-monorepo repo-only behaviour.
+		Subprojects []struct {
+			Path              string `json:"path"`
+			DisclosureChannel string `json:"disclosure_channel"`
+		} `json:"subprojects"`
 	}
 	if err := json.Unmarshal([]byte(report), &result); err != nil {
 		return fmt.Errorf("parse maintainers report: %w", err)
@@ -853,39 +1239,74 @@ func (w *Worker) parseMaintainersOutput(scan *db.Scan, report string, emit func(
 	if err := w.DB.First(&repo, scan.RepositoryID).Error; err != nil {
 		return err
 	}
-	if strings.TrimSpace(result.DisclosureChannel) != "" {
-		if err := w.DB.Model(&db.Repository{}).Where("id = ?", repo.ID).
-			Update("disclosure_channel", result.DisclosureChannel).Error; err != nil {
+	// A sub-path-scoped run describes one sub-package, so it must never rewrite
+	// repository-wide state: the top-level disclosure channel or the whole
+	// maintainer association set. Today the skill reads repo-root files and
+	// reports the whole repository even when scoped, so this changes nothing —
+	// the guard is what keeps that safe if the skill is ever made sub-path-aware
+	// (the scan_subpath contract at skillContextScrutineer.ScanSubPath invites
+	// it), when a fragmentary report would otherwise clobber every sibling's
+	// attribution through the wholesale Association.Replace below. A scoped run
+	// still records its own sub-package's disclosure channel — that is the point
+	// of running it.
+	repoWide := scan.SubPath == ""
+	if repoWide && strings.TrimSpace(result.DisclosureChannel) != "" {
+		if err := db.SetDisclosureChannel(w.DB, repo.ID, result.DisclosureChannel, db.SourceModel, scan.SkillName); err != nil {
 			return fmt.Errorf("update disclosure channel: %w", err)
 		}
 	}
+	if w.MonorepoAttribution {
+		for _, sp := range result.Subprojects {
+			path := strings.Trim(sp.Path, "/ \t\n")
+			ch := strings.TrimSpace(sp.DisclosureChannel)
+			if path == "" || ch == "" {
+				continue
+			}
+			w.setSubprojectChannel(scan, path, ch)
+		}
+	}
 	var linked []db.Maintainer
+	partial := false
 	for _, rm := range result.Maintainers {
 		if rm.Login == "" {
 			continue
 		}
 		var m db.Maintainer
-		w.DB.Where(db.Maintainer{Login: rm.Login}).FirstOrCreate(&m)
-		if rm.Name != "" {
-			m.Name = rm.Name
+		if err := w.DB.Where(db.Maintainer{Login: rm.Login}).FirstOrCreate(&m).Error; err != nil {
+			// m is a zero value here: nothing was found and nothing was
+			// created, so there is no row to fill, record activity for or link.
+			w.Log.Warn("upsert maintainer", "scan", scan.ID, "login", rm.Login, "err", err)
+			partial = true
+			continue
 		}
-		if validEmail(rm.Email) {
-			m.Email = rm.Email
+		if err := rm.fillMissing(w.DB, m.ID); err != nil {
+			// Only the field refresh was lost; m still identifies a row that
+			// exists, so it stays in linked. Dropping it would remove a real
+			// maintainer from the repository via the Replace below, which is a
+			// larger loss than a stale name or note.
+			w.Log.Warn("fill maintainer fields", "scan", scan.ID, "login", rm.Login, "err", err)
 		}
-		switch rm.Status {
-		case "active":
-			m.Status = db.MaintainerActive
-		case "inactive":
-			m.Status = db.MaintainerInactive
+		if repoWide {
+			if err := db.RecordMaintainerActivity(w.DB, repo.ID, m.ID, rm.Status); err != nil {
+				w.Log.Warn("record maintainer activity", "scan", scan.ID, "login", rm.Login, "err", err)
+			}
 		}
-		if rm.Evidence != "" {
-			m.Notes = rm.Role + ": " + rm.Evidence
-		}
-		w.DB.Save(&m)
 		linked = append(linked, m)
 	}
-	if len(linked) > 0 {
-		_ = w.DB.Model(&repo).Association("Maintainers").Replace(linked)
+	switch {
+	case !repoWide:
+	case partial:
+		// Replace(linked) with a partial set would unlink every maintainer whose
+		// lookup transiently failed. Leave the association as it was; the next
+		// successful run rewrites it.
+		w.Log.Warn("skipping maintainer association replace: set is partial after lookup failure",
+			"scan", scan.ID, "repository", repo.ID, "resolved", len(linked))
+	case len(linked) > 0:
+		if err := w.DB.Model(&repo).Association("Maintainers").Replace(linked); err != nil {
+			w.Log.Warn("replace repository maintainers", "scan", scan.ID, "repository", repo.ID, "err", err)
+		} else if err := db.PruneMaintainerActivity(w.DB, repo.ID, linked); err != nil {
+			w.Log.Warn("prune maintainer activity", "scan", scan.ID, "repository", repo.ID, "err", err)
+		}
 	}
 	emit(Event{Kind: KindText, Text: fmt.Sprintf("identified %d maintainer(s)", len(result.Maintainers))})
 	return nil
@@ -917,13 +1338,6 @@ func applyRepositoryPathFilters(workRoot string, skill *db.Skill, rawConfig stri
 	return applyPathFiltersWithSkips(workRoot, skill, cfg.Skip, emit)
 }
 
-// applyFocusAreaPathFilter narrows a fan-out audit to the paths belonging to
-// its persisted focus area. Repository skip rules have already been applied;
-// this only removes files outside the area and does not reintroduce anything.
-func applyFocusAreaPathFilter(workRoot string, area repoconfig.FocusArea, emit func(Event)) error {
-	return applyPathFiltersWithPatterns(workRoot, area.Paths, nil, emit)
-}
-
 func applyPathFiltersWithSkips(workRoot string, skill *db.Skill, repositorySkips []string, emit func(Event)) error {
 	paths := skills.SplitPatterns(skill.Paths)
 	ignorePaths := skills.SplitPatterns(skill.IgnorePaths)
@@ -947,7 +1361,7 @@ func stripWorkspaceAgentDirectives(workRoot string, emit func(Event)) error {
 	// instructions into the auditing agent. Runs before the paths filter
 	// because scrutineer.paths bypasses BuiltinSkipPaths and must not be
 	// able to opt these back in. See threatmodel.md T5.
-	stripped, err := stripAgentDirectives(src)
+	stripped, err := harness.StripDirectives(src)
 	if err != nil {
 		return fmt.Errorf("strip agent directives: %w", err)
 	}
@@ -1060,9 +1474,6 @@ func ValidateSkillPaths(name, outputFile string) error {
 //
 // schema.json is also written to workRoot so the `./schema.json` path every
 // SKILL.md references resolves without the model having to glob for it (#221).
-// context.json is mirrored from workRoot into dst so `./context.json` resolves
-// from the skill directory as well as the workspace root; that read means
-// stageSkill must run after stageContext, which is what produces the file.
 func stageSkill(skill *db.Skill, workRoot, dst string) error {
 	if err := os.RemoveAll(dst); err != nil {
 		return err
@@ -1080,16 +1491,6 @@ func stageSkill(skill *db.Skill, workRoot, dst string) error {
 		}
 		if err := os.WriteFile(filepath.Join(workRoot, "schema.json"), []byte(skill.SchemaJSON), filePerm); err != nil {
 			return err
-		}
-	}
-	switch data, err := os.ReadFile(filepath.Join(workRoot, "context.json")); {
-	case errors.Is(err, os.ErrNotExist):
-		// stageContext hasn't run (or this caller doesn't use one); no mirror.
-	case err != nil:
-		return fmt.Errorf("read context.json: %w", err)
-	default:
-		if werr := os.WriteFile(filepath.Join(dst, "context.json"), data, filePerm); werr != nil {
-			return werr
 		}
 	}
 	if skill.SourcePath != "" && skill.Source != "ui" {
@@ -1162,10 +1563,8 @@ func oneLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// stageImportPayload writes the raw report bytes from an import-fallback
-// run into the workspace at import/report, where the ingest skill expects
-// to find them. Every scan without a payload (everything except the
-// import fallback) stages nothing.
+// stageImportPayload writes ingest input or a reflection snapshot at
+// import/report. Scans without a payload stage nothing.
 func stageImportPayload(workRoot string, payload []byte) error {
 	if len(payload) == 0 {
 		return nil
@@ -1177,10 +1576,6 @@ func stageImportPayload(workRoot string, payload []byte) error {
 	return os.WriteFile(filepath.Join(dir, "report"), payload, filePerm)
 }
 
-// stageContext writes the workspace-level context.json that every skill can
-// rely on. Kept small and boring on purpose: skills that need more detail
-// can read it from the clone. The scrutineer block gives skills enough to
-// call back into the host API (list scans, trigger more skills).
 // metadataDir returns the per-staging-repo metadata directory the
 // worker should hand to skills. Empty config falls back to the default
 // so callers never have to repeat the constant.
@@ -1191,14 +1586,14 @@ func (w *Worker) metadataDir() string {
 	return w.MetadataDir
 }
 
-func stageContext(workRoot, apiBase, forkOrg, metadataDir string, scan *db.Scan, repo *db.Repository) error {
-	return stageContextWithRecon(workRoot, apiBase, forkOrg, metadataDir, scan, repo, nil)
-}
-
-func stageContextWithRecon(workRoot, apiBase, forkOrg, metadataDir string, scan *db.Scan, repo *db.Repository, recon *skillContextRecon) error {
-	if err := os.MkdirAll(workRoot, dirPerm); err != nil {
-		return err
-	}
+func buildSkillContext(
+	apiBase, forkOrg, metadataDir string,
+	scan *db.Scan,
+	repo *db.Repository,
+	recon *skillContextRecon,
+	novelty *skillContextNovelty,
+	controls *skillContextControls,
+) (skillContext, error) {
 	ctx := skillContext{
 		Repository: skillContextRepo{
 			URL:           repo.URL,
@@ -1218,17 +1613,29 @@ func stageContextWithRecon(workRoot, apiBase, forkOrg, metadataDir string, scan 
 	}
 	config, err := repoconfig.Parse(repo.ScanConfig)
 	if err != nil {
-		return fmt.Errorf("parse repository scan config: %w", err)
+		return skillContext{}, fmt.Errorf("parse repository scan config: %w", err)
 	}
 	if !config.Empty() {
 		ctx.Scrutineer.ScanConfig = &config
 	}
 	focusArea, err := scanFocusArea(scan)
 	if err != nil {
-		return fmt.Errorf("parse scan focus area: %w", err)
+		return skillContext{}, fmt.Errorf("parse scan focus area: %w", err)
 	}
 	ctx.Scrutineer.FocusArea = focusArea
+	if scan.ExplorationMode != "" {
+		ctx.Scrutineer.Exploration = &skillContextExploration{Mode: scan.ExplorationMode, Path: scan.ExplorationPath}
+	}
 	ctx.Scrutineer.Recon = recon
+	ctx.Scrutineer.Novelty = novelty
+	ctx.Scrutineer.Controls = controls
+	if scan.SkillName == verifySkillName && scan.FindingID != nil {
+		feedback, err := verification.NormalizeFeedback(scan.VerificationFeedback)
+		if err != nil {
+			return skillContext{}, err
+		}
+		ctx.Scrutineer.VerificationFeedback = feedback
+	}
 	if scan.SkillID != nil {
 		ctx.Scrutineer.SkillID = *scan.SkillID
 	}
@@ -1254,7 +1661,7 @@ func stageContextWithRecon(workRoot, apiBase, forkOrg, metadataDir string, scan 
 			HeadCommit:          scan.Commit,
 			DiffFile:            "diff.patch",
 			ChangedFilesFile:    "changed_files.json",
-			CoverageMetadataKey: "coverage",
+			CoverageMetadataKey: coverage.ReportMetadataKey,
 		}
 		if scan.DiffBaseScanID != nil {
 			rc.BaseScanID = *scan.DiffBaseScanID
@@ -1265,11 +1672,7 @@ func stageContextWithRecon(workRoot, apiBase, forkOrg, metadataDir string, scan 
 		}
 		ctx.Scrutineer.Rescan = rc
 	}
-	b, err := json.MarshalIndent(ctx, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(workRoot, "context.json"), b, filePerm)
+	return ctx, nil
 }
 
 // stageWorkspace writes everything other than ./src into the scan
@@ -1279,12 +1682,58 @@ func stageContextWithRecon(workRoot, apiBase, forkOrg, metadataDir string, scan 
 // Pulled out of doSkill to keep that function under the gocognit
 // threshold; the error wrapping stays here so failures still name the
 // staging step.
-func (w *Worker) stageWorkspace(workRoot, skillDir string, scan *db.Scan, skill *db.Skill) error {
+func (w *Worker) stageWorkspace(ctx context.Context, workRoot, skillDir string, scan *db.Scan, skill *db.Skill) (skillContext, error) {
 	recon, err := w.reconContext(scan, skill)
 	if err != nil {
-		return err
+		return skillContext{}, err
 	}
-	return stageWorkspace(workRoot, skillDir, w.APIBase, w.ForkOrg, w.metadataDir(), scan, skill, recon)
+	novelty, err := w.noveltyContext(ctx, workRoot, scan, skill)
+	if err != nil {
+		return skillContext{}, err
+	}
+	controls, err := w.controlsContext(scan, skill)
+	if err != nil {
+		return skillContext{}, err
+	}
+	feedback, err := w.findingFeedback(ctx, workRoot, scan, skill)
+	if err != nil {
+		return skillContext{}, err
+	}
+	if err := w.stageFindingPoC(workRoot, scan, skill); err != nil {
+		return skillContext{}, fmt.Errorf("stage PoC: %w", err)
+	}
+	model, err := w.activeThreatModel(scan.RepositoryID, scan.Repository.ThreatModel, skill.Name)
+	if err != nil {
+		return skillContext{}, fmt.Errorf("filter promoted feedback: %w", err)
+	}
+	if scan.SubPath == "" && scan.ExplorationMode != ExplorationRandomDig {
+		scan.StagedThreatModelSHA256 = textDigest(model)
+	}
+	if err := w.checkCandidateThreatModel(scan); err != nil {
+		return skillContext{}, err
+	}
+	staged := *scan
+	staged.Repository.ThreatModel = model
+	return stageWorkspaceWithInputs(
+		workRoot, skillDir, w.apiBaseFor(skill.Name), w.ForkOrg, w.metadataDir(), &staged, skill, recon, novelty, controls, feedback,
+	)
+}
+
+// checkCandidateThreatModel fails a candidate whose staged threat model differs
+// from its baseline's, which a threat-model scan or a feedback promotion
+// landing while the candidate was queued would cause.
+func (w *Worker) checkCandidateThreatModel(scan *db.Scan) error {
+	if !scan.IsCandidate() {
+		return nil
+	}
+	var baseline db.Scan
+	if err := w.DB.Select("staged_threat_model_sha256").First(&baseline, *scan.CandidateOfScanID).Error; err != nil {
+		return fmt.Errorf("load candidate baseline %d: %w", *scan.CandidateOfScanID, err)
+	}
+	if baseline.StagedThreatModelSHA256 != scan.StagedThreatModelSHA256 {
+		return fmt.Errorf("candidate threat model drift: staged %q, baseline staged %q", scan.StagedThreatModelSHA256, baseline.StagedThreatModelSHA256)
+	}
+	return nil
 }
 
 // StageWorkspace writes the workspace side files shared by production skill
@@ -1292,23 +1741,40 @@ func (w *Worker) stageWorkspace(workRoot, skillDir string, scan *db.Scan, skill 
 // rendered skill bundle, and optional import payloads. Production adds recon
 // context for threat-model in Worker.stageWorkspace.
 func StageWorkspace(workRoot, skillDir, apiBase, forkOrg, metadataDir string, scan *db.Scan, skill *db.Skill) error {
-	return stageWorkspace(workRoot, skillDir, apiBase, forkOrg, metadataDir, scan, skill, nil)
+	_, err := stageWorkspaceWithInputs(workRoot, skillDir, apiBase, forkOrg, metadataDir, scan, skill, nil, nil, nil, nil)
+	return err
 }
 
-func stageWorkspace(workRoot, skillDir, apiBase, forkOrg, metadataDir string, scan *db.Scan, skill *db.Skill, recon *skillContextRecon) error {
-	if err := stageContextWithRecon(workRoot, apiBase, forkOrg, metadataDir, scan, &scan.Repository, recon); err != nil {
-		return fmt.Errorf("stage context: %w", err)
-	}
-	if err := stageThreatModel(workRoot, scan.SubPath, scan.Repository.ThreatModel); err != nil {
-		return fmt.Errorf("stage threat model: %w", err)
+func stageWorkspaceWithInputs(
+	workRoot, skillDir, apiBase, forkOrg, metadataDir string,
+	scan *db.Scan,
+	skill *db.Skill,
+	recon *skillContextRecon,
+	novelty *skillContextNovelty,
+	controls *skillContextControls,
+	feedback []db.FindingFeedback,
+) (skillContext, error) {
+	if scan.ExplorationMode != "" {
+		return stageExploratoryWorkspace(workRoot, skillDir, apiBase, scan, skill)
 	}
 	if err := stageSkill(skill, workRoot, skillDir); err != nil {
-		return fmt.Errorf("stage skill: %w", err)
+		return skillContext{}, fmt.Errorf("stage skill: %w", err)
+	}
+	document, err := buildSkillContext(apiBase, forkOrg, metadataDir, scan, &scan.Repository, recon, novelty, controls)
+	if err != nil {
+		return skillContext{}, fmt.Errorf("build context: %w", err)
+	}
+	document.Scrutineer.AnalystFeedback = feedback
+	if err := writeSkillContext(workRoot, skillDir, document); err != nil {
+		return skillContext{}, fmt.Errorf("stage context: %w", err)
+	}
+	if err := stageThreatModel(workRoot, scan.SubPath, scan.Repository.ThreatModel); err != nil {
+		return skillContext{}, fmt.Errorf("stage threat model: %w", err)
 	}
 	if err := stageImportPayload(workRoot, scan.ImportPayload); err != nil {
-		return fmt.Errorf("stage import payload: %w", err)
+		return skillContext{}, fmt.Errorf("stage import payload: %w", err)
 	}
-	return nil
+	return document, nil
 }
 
 func (w *Worker) reconContext(scan *db.Scan, skill *db.Skill) (*skillContextRecon, error) {
@@ -1362,7 +1828,7 @@ func (w *Worker) parseReconContext(reconScan db.Scan) (*skillContextRecon, error
 		}
 		return nil, fmt.Errorf("load recon schema: %w", err)
 	}
-	report, err := parseReconReport(reconSkill.Name, reconSkill.SchemaJSON, reconScan.Report)
+	report, err := parseReconReport(reconSkill.Name, reconSkill.SchemaJSON, reconSkill.PoCField, reconScan.Report)
 	if err != nil {
 		w.Log.Warn("ignore invalid recon report", "scan", reconScan.ID, "err", err)
 		return nil, nil
@@ -1370,8 +1836,8 @@ func (w *Worker) parseReconContext(reconScan db.Scan) (*skillContextRecon, error
 	return report, nil
 }
 
-func parseReconReport(skillName, schema, raw string) (*skillContextRecon, error) {
-	if detail := ValidateSkillReport(skillName, schema, raw); detail != "" {
+func parseReconReport(skillName, schema, pocField, raw string) (*skillContextRecon, error) {
+	if detail := ValidateSkillReport(skillName, schema, pocField, raw); detail != "" {
 		return nil, errors.New(detail)
 	}
 	var report skillContextRecon
@@ -1390,13 +1856,13 @@ func parseReconReport(skillName, schema, raw string) (*skillContextRecon, error)
 	return &report, nil
 }
 
-// stageThreatModel writes the repository's operator-edited threat model to
-// ./threat_model.json so skills that consume one (security-deep-dive) can
-// load it in preference to fetching the latest threat-model scan from the
-// API. No-op when the repository has no override set, and for
-// subpath-scoped scans: the override is authored against the repository
-// root, and the staged file would take precedence over anything the
-// skill derives from the subproject itself.
+// stageThreatModel writes the repository's stored threat model to
+// ./threat_model.json so skills can load it in preference to fetching the
+// latest threat-model scan from the API. The stored model comes from the
+// latest root default-branch threat-model scan or a workbench edit. No-op
+// when none is stored yet, and for subpath-scoped scans: the model
+// describes the repository root, and the staged file would take precedence
+// over anything the skill derives from the subproject itself.
 func stageThreatModel(workRoot, subPath, model string) error {
 	if model == "" || subPath != "" {
 		return nil

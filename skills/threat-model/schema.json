@@ -56,6 +56,9 @@
     "downstream_responsibilities": { "type": "array", "items": { "type": "string" } },
     "known_misuse":      { "$ref": "#/$defs/misuse_or_na" },
     "known_non_findings": { "type": "array", "items": { "$ref": "#/$defs/non_finding" } },
+    "reflection_notes": { "type": "array", "maxItems": 100, "readOnly": true, "description": "Host-owned historical operational observations. Never security evidence or suppression rules.", "items": { "$ref": "#/$defs/reflection_note" } },
+    "historical_vulnerabilities": { "type": "array", "items": { "$ref": "#/$defs/historical_vulnerability" } },
+    "controls":          { "type": "array", "items": { "$ref": "#/$defs/control" } },
 
     "dispositions": {
       "type": "array",
@@ -68,6 +71,59 @@
   },
 
   "$defs": {
+    "reflection_note": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stage",
+        "scan_id",
+        "kind",
+        "summary",
+        "evidence",
+        "triage_scan_id",
+        "reflection_scan_id",
+        "commit"
+      ],
+      "properties": {
+        "stage": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scan_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "enum": [
+            "tool_failure",
+            "missing_dependency",
+            "reproducer_entrypoint",
+            "missing_transcript",
+            "no_observation"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "evidence": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "triage_scan_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reflection_scan_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "commit": {
+          "type": "string"
+        }
+      }
+    },
     "markdown":   { "type": "string", "contentMediaType": "text/markdown" },
     "provenance": { "type": "string", "enum": ["documented", "inferred"] },
     "source":     { "type": "string", "description": "file:line or URL backing a documented claim" },
@@ -160,6 +216,14 @@
         "component":             { "type": "string" },
         "provenance":            { "$ref": "#/$defs/provenance" },
         "source":                { "$ref": "#/$defs/source" }
+      },
+      "if": {
+        "properties": { "attacker_controllable": { "const": "conditional" } },
+        "required": ["attacker_controllable"]
+      },
+      "then": {
+        "required": ["condition"],
+        "properties": { "condition": { "pattern": "\\S" } }
       }
     },
 
@@ -229,6 +293,22 @@
       }
     },
 
+    "historical_vulnerability": {
+      "type": "object",
+      "required": ["commit", "title", "vuln_type", "code_paths", "implication", "provenance"],
+      "additionalProperties": false,
+      "properties": {
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40,64}$" },
+        "title": { "type": "string", "minLength": 1 },
+        "vuln_type": { "type": "string", "minLength": 1 },
+        "code_paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "uniqueItems": true },
+        "cve_if_any": { "type": ["string", "null"] },
+        "implication": { "type": "string", "minLength": 1 },
+        "provenance": { "$ref": "#/$defs/provenance" },
+        "source": { "$ref": "#/$defs/source" }
+      }
+    },
+
     "misuse_or_na": {
       "oneOf": [
         { "type": "array", "items": { "$ref": "#/$defs/misuse" } },
@@ -254,7 +334,74 @@
         "reported_as": { "type": "string" },
         "why_safe":    { "type": "string" },
         "cites":       { "type": "string", "description": "JSON pointer-ish reference into this report, e.g. out_of_scope[0]" },
-        "suppression": { "type": "string" }
+        "suppression": { "type": "string" },
+        "promoted_from": {
+          "type": "object",
+          "readOnly": true,
+          "description": "Host-owned provenance. Present only on entries the host promoted from an analyst false-positive decision after repeated independent confirmation. Never author or edit it.",
+          "required": ["review_id", "finding_id", "source_commit", "confirmations"],
+          "additionalProperties": false,
+          "properties": {
+            "review_id":     { "type": "integer", "minimum": 1 },
+            "finding_id":    { "type": "integer", "minimum": 1 },
+            "source_commit": { "type": "string" },
+            "confirmations": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["scan_id", "commit"],
+                "additionalProperties": false,
+                "properties": {
+                  "scan_id": { "type": "integer", "minimum": 1 },
+                  "commit":  { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "control": {
+      "type": "object",
+      "description": "A design-level mitigation the model claims is in force over some code or entry point: an authenticated router, a sandbox, CSRF middleware. A claim, not a proof — downstream a matched control has to be bypassed or explained away, not treated as making a finding safe.",
+      "required": ["id", "kind", "protects", "provenance"],
+      "additionalProperties": false,
+      "properties": {
+        "id":   { "type": "string", "description": "unique within this report; downstream records cite it" },
+        "kind": { "type": "string", "minLength": 1, "description": "open enum: authorization, sandbox, input-validation, csrf, rate-limit, other — a kind not listed here is allowed and means the effect is unknown to consumers" },
+        "protects": { "$ref": "#/$defs/control_scope" },
+        "assumptions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "conditions under which the control actually holds, e.g. 'requests reach this package only through the authenticated router'"
+        },
+        "provenance": { "$ref": "#/$defs/provenance" },
+        "source":     { "$ref": "#/$defs/source" }
+      }
+    },
+    "control_scope": {
+      "type": "object",
+      "description": "What the control sits in front of. At least one of paths or entry_points is required: a control scoped to nothing cannot be matched, and is an authoring error rather than a control over everything.",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "anyOf": [
+        { "required": ["paths"] },
+        { "required": ["entry_points"] }
+      ],
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "description": "globs matched against a finding's file, repository-root-relative, in the same dialect as scan_config.focus_areas[].paths"
+        },
+        "entry_points": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1,
+          "description": "names from this report's entry_points[].entry_point"
+        }
       }
     },
 
@@ -275,6 +422,7 @@
       "properties": {
         "focus_areas": {
           "type": "array",
+          "maxItems": 32,
           "items": {
             "type": "object",
             "required": ["name", "paths", "surface"],

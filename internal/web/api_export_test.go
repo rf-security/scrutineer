@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,8 +19,11 @@ import (
 
 	"filippo.io/age"
 	"filippo.io/age/armor"
+	"filippo.io/age/plugin"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/ingest"
+	"scrutineer/internal/worker"
 )
 
 const sevHigh = "High"
@@ -38,6 +44,22 @@ func seedFindings(t *testing.T, s *Server) db.Repository {
 	s.DB.Create(&db.Finding{ScanID: scanA.ID, RepositoryID: repoA.ID, Title: "F2", Severity: "Low", Status: db.FindingNew})
 	s.DB.Create(&db.Finding{ScanID: scanB.ID, RepositoryID: repoB.ID, Title: "G1", Severity: sevHigh, Status: db.FindingNew})
 	return repoA
+}
+
+// seedScopedFindings seeds one repository with a deep-dive scan and a semgrep
+// scan, one High finding on each; the semgrep row is triaged under sub-path
+// "pkg" so status and sub_path filters keep a scanner row for scope to drop.
+func seedScopedFindings(t *testing.T, s *Server) db.Repository {
+	t.Helper()
+	repo := db.Repository{URL: "https://example.com/scoped", Name: "scoped"}
+	s.DB.Create(&repo)
+	dd := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+	sg := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "semgrep"}
+	s.DB.Create(&dd)
+	s.DB.Create(&sg)
+	s.DB.Create(&db.Finding{ScanID: dd.ID, RepositoryID: repo.ID, Title: "audit finding", Severity: sevHigh})
+	s.DB.Create(&db.Finding{ScanID: sg.ID, RepositoryID: repo.ID, Title: "semgrep noise", Severity: sevHigh, Status: db.FindingTriaged, SubPath: "pkg"})
+	return repo
 }
 
 func readJSONL(t *testing.T, body string) []map[string]any {
@@ -64,7 +86,7 @@ func TestExportRepoFindings(t *testing.T) {
 	repoA := seedFindings(t, s)
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repoA.ID), 10)+"/findings?format=jsonl", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -82,7 +104,7 @@ func TestExportRepoFindings(t *testing.T) {
 		if row["repository_id"] != float64(repoA.ID) {
 			t.Errorf("row has repository_id %v, want %d", row["repository_id"], repoA.ID)
 		}
-		for _, k := range []string{"missed_count", "last_missed_scan_id"} {
+		for _, k := range []string{"missed_count", "last_missed_scan_id", "model"} {
 			if _, ok := row[k]; !ok {
 				t.Errorf("export row missing %q", k)
 			}
@@ -95,7 +117,7 @@ func TestStreamJSONLRowsErrorReturns500(t *testing.T) {
 	defer done()
 
 	w := httptest.NewRecorder()
-	streamJSONL[db.Finding](w, s.DB.Raw("SELECT * FROM missing_export_table"), findingExport)
+	streamJSONL[db.Finding](w, s.DB.Raw("SELECT * FROM missing_export_table"), s.Log, findingExport)
 
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status %d, want 500. body=%s", w.Code, w.Body)
@@ -112,13 +134,118 @@ func TestStreamJSONLRowsErrorReturns500(t *testing.T) {
 	}
 }
 
+func TestStreamJSONLRowsErrAbortsPartialResponse(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	type exportRow struct {
+		Value string
+	}
+	w := httptest.NewRecorder()
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler {
+			t.Fatalf("recover() = %v, want http.ErrAbortHandler", got)
+		}
+		rows := readJSONL(t, w.Body.String())
+		if len(rows) != 1 || rows[0]["value"] != "ok" {
+			t.Fatalf("streamed rows = %#v, want one successful row before abort", rows)
+		}
+	}()
+
+	q := s.DB.Raw(`WITH rows(value) AS (
+		VALUES ('ok'), (json_extract('not-json', '$'))
+	) SELECT value FROM rows`)
+	streamJSONL[exportRow](w, q, s.Log, func(row exportRow) map[string]any {
+		return map[string]any{"value": row.Value}
+	})
+}
+
+func TestStreamJSONLWriteErrorAfterPartialWriteAborts(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	type exportRow struct {
+		Value string
+	}
+	w := &failResponseWriter{writeBytes: 1}
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler {
+			t.Fatalf("recover() = %v, want http.ErrAbortHandler", got)
+		}
+		if strings.Contains(w.body.String(), errorKey) {
+			t.Fatalf("partial stream appended API error: %q", w.body.String())
+		}
+	}()
+
+	q := s.DB.Raw(`SELECT 'ok' AS value`)
+	streamJSONL[exportRow](w, q, s.Log, func(row exportRow) map[string]any {
+		return map[string]any{"value": row.Value}
+	})
+}
+
+func TestStreamJSONLWriteErrorAfterZeroByteWriteAborts(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	type exportRow struct {
+		Value string
+	}
+	w := &failResponseWriter{}
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler {
+			t.Fatalf("recover() = %v, want http.ErrAbortHandler", got)
+		}
+		if w.body.Len() != 0 {
+			t.Fatalf("zero-byte write unexpectedly wrote body: %q", w.body.String())
+		}
+	}()
+
+	q := s.DB.Raw(`SELECT 'ok' AS value`)
+	streamJSONL[exportRow](w, q, s.Log, func(row exportRow) map[string]any {
+		return map[string]any{"value": row.Value}
+	})
+}
+
+type failResponseWriter struct {
+	header     http.Header
+	body       bytes.Buffer
+	status     int
+	writeBytes int
+}
+
+type rejectingImportIdentity struct{}
+
+func (*rejectingImportIdentity) Unwrap([]*age.Stanza) ([]byte, error) {
+	return nil, age.ErrIncorrectIdentity
+}
+
+func (w *failResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failResponseWriter) Write(p []byte) (int, error) {
+	n := w.writeBytes
+	if n > len(p) {
+		n = len(p)
+	}
+	w.body.Write(p[:n])
+	return n, errors.New("write failed")
+}
+
+func (w *failResponseWriter) WriteHeader(status int) {
+	w.status = status
+}
+
 func TestExportRepoFindings_severityFilter(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	repoA := seedFindings(t, s)
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repoA.ID), 10)+"/findings?severity=High", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -131,12 +258,62 @@ func TestExportRepoFindings_severityFilter(t *testing.T) {
 	}
 }
 
+// TestExportRepoFindings_scopeFindings pins scope=findings on JSONL: both formats
+// drop scanner rows, keep audits and imports, and combine with the other filters.
+func TestExportRepoFindings_scopeFindings(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := seedScopedFindings(t, s)
+	imp := db.Scan{RepositoryID: repo.ID, Kind: "import", Status: db.ScanDone, SkillName: "trivy"}
+	s.DB.Create(&imp)
+	s.DB.Create(&db.Finding{ScanID: imp.ID, RepositoryID: repo.ID, Title: "imported finding", Severity: "Low", Status: db.FindingTriaged, SubPath: "pkg"})
+
+	titles := func(t *testing.T, qs string) []string {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings"+qs, nil)
+		asOperator(r)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("GET %s: status %d: %s", qs, w.Code, w.Body)
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "application/x-ndjson; charset=utf-8" {
+			t.Fatalf("content-type %q, want application/x-ndjson", ct)
+		}
+		var out []string
+		for _, row := range readJSONL(t, w.Body.String()) {
+			out = append(out, row["title"].(string))
+		}
+		return out
+	}
+
+	cases := []struct {
+		name, qs string
+		want     []string
+	}{
+		{"no scope keeps scanner output", "", []string{"imported finding", "semgrep noise", "audit finding"}},
+		{"default format", "?scope=findings", []string{"imported finding", "audit finding"}},
+		{"explicit jsonl", "?format=jsonl&scope=findings", []string{"imported finding", "audit finding"}},
+		{"combined with severity", "?scope=findings&severity=High", []string{"audit finding"}},
+		{"combined with status", "?scope=findings&status=triaged", []string{"imported finding"}},
+		{"combined with sub_path", "?scope=findings&sub_path=pkg", []string{"imported finding"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := titles(t, tc.qs); !slices.Equal(got, tc.want) {
+				t.Errorf("titles = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExportRepoFindings_unknownRepo(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/9999/findings", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -145,13 +322,288 @@ func TestExportRepoFindings_unknownRepo(t *testing.T) {
 	}
 }
 
+func TestAPIv1DeleteRepository(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	s.Worker.DataDir = t.TempDir()
+
+	repo := db.Repository{URL: "https://github.com/acme/delete-me", Name: "delete-me"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+	s.DB.Create(&scan)
+	if err := s.DB.Create(&db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanPaused, SkillName: "verify"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	finding := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "doomed", Severity: sevHigh}
+	s.DB.Create(&finding)
+	s.DB.Create(&db.FindingReview{FindingID: finding.ID, Verdict: "true_positive", Reviewer: "analyst"})
+	s.DB.Create(&db.FindingNote{FindingID: finding.ID, Body: "note"})
+
+	r := httptest.NewRequest("DELETE", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10), nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204. body=%s", w.Code, w.Body)
+	}
+	for name, n := range map[string]int64{
+		"repositories": countRows(t, s, &db.Repository{}, "id = ?", repo.ID),
+		"scans":        countRows(t, s, &db.Scan{}, "repository_id = ?", repo.ID),
+		"findings":     countRows(t, s, &db.Finding{}, "repository_id = ?", repo.ID),
+		"reviews":      countRows(t, s, &db.FindingReview{}, "finding_id = ?", finding.ID),
+		"notes":        countRows(t, s, &db.FindingNote{}, "finding_id = ?", finding.ID),
+	} {
+		if n != 0 {
+			t.Fatalf("%s rows survived repository delete: %d", name, n)
+		}
+	}
+}
+
+func TestAPIv1DeleteRepositoryRejectsInFlightScans(t *testing.T) {
+	for _, status := range []db.ScanStatus{db.ScanQueued, db.ScanRunning} {
+		t.Run(string(status), func(t *testing.T) {
+			s, done := newTestServer(t)
+			defer done()
+
+			repo := db.Repository{URL: "https://github.com/acme/busy-repo", Name: "busy-repo"}
+			if err := s.DB.Create(&repo).Error; err != nil {
+				t.Fatal(err)
+			}
+			scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: status, SkillName: deepDiveSkillName}
+			if err := s.DB.Create(&scan).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			r := httptest.NewRequest("DELETE", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10), nil)
+			asOperator(r)
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+
+			if w.Code != http.StatusConflict {
+				t.Fatalf("status %d, want 409. body=%s", w.Code, w.Body)
+			}
+			if !strings.Contains(w.Body.String(), "queued or running scans") {
+				t.Fatalf("body %q missing in-flight scan explanation", w.Body.String())
+			}
+			if n := countRows(t, s, &db.Repository{}, "id = ?", repo.ID); n != 1 {
+				t.Fatalf("repository count = %d, want 1 after rejected delete", n)
+			}
+			if n := countRows(t, s, &db.Scan{}, "id = ?", scan.ID); n != 1 {
+				t.Fatalf("scan count = %d, want 1 after rejected delete", n)
+			}
+		})
+	}
+}
+
+func TestAPIv1DeleteRepositoryRejectsInFlightFindingScopedScans(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://github.com/acme/busy-finding-repo", Name: "busy-finding-repo"}
+	if err := s.DB.Create(&repo).Error; err != nil {
+		t.Fatal(err)
+	}
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+	if err := s.DB.Create(&scan).Error; err != nil {
+		t.Fatal(err)
+	}
+	finding := db.Finding{RepositoryID: repo.ID, ScanID: scan.ID, Title: "busy finding", Severity: sevHigh}
+	if err := s.DB.Create(&finding).Error; err != nil {
+		t.Fatal(err)
+	}
+	otherRepo := db.Repository{URL: "https://github.com/acme/worker-repo", Name: "worker-repo"}
+	if err := s.DB.Create(&otherRepo).Error; err != nil {
+		t.Fatal(err)
+	}
+	linked := db.Scan{RepositoryID: otherRepo.ID, FindingID: &finding.ID, Kind: "skill", Status: db.ScanPaused, SkillName: "verify"}
+	if err := s.DB.Create(&linked).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	r := httptest.NewRequest("DELETE", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10), nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409. body=%s", w.Code, w.Body)
+	}
+	if n := countRows(t, s, &db.Repository{}, "id = ?", repo.ID); n != 1 {
+		t.Fatalf("repository count = %d, want 1 after rejected delete", n)
+	}
+	if n := countRows(t, s, &db.Scan{}, "id = ?", linked.ID); n != 1 {
+		t.Fatalf("finding-scoped scan count = %d, want 1 after rejected delete", n)
+	}
+}
+
+func TestAPIv1DeleteFinding(t *testing.T) {
+	for _, foreignKeys := range []bool{true, false} {
+		t.Run("foreign_keys="+strconv.FormatBool(foreignKeys), func(t *testing.T) {
+			testAPIv1DeleteFinding(t, foreignKeys)
+		})
+	}
+}
+
+func testAPIv1DeleteFinding(t *testing.T, foreignKeys bool) {
+	t.Helper()
+	s, done := newTestServer(t)
+	defer done()
+	s.Worker.DataDir = t.TempDir()
+	sqldb, err := s.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqldb.SetMaxOpenConns(1)
+	if err := s.DB.Exec("PRAGMA foreign_keys=" + strconv.FormatBool(foreignKeys)).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	repo := db.Repository{URL: "https://github.com/acme/keep-repo", Name: "keep-repo"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+	s.DB.Create(&scan)
+	finding := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "delete finding", Severity: sevHigh}
+	s.DB.Create(&finding)
+	other := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "keep finding", Severity: "Low"}
+	s.DB.Create(&other)
+	findingScopedScan := db.Scan{RepositoryID: repo.ID, FindingID: &finding.ID, Kind: "skill", Status: db.ScanDone, SkillName: "verify"}
+	s.DB.Create(&findingScopedScan)
+
+	s.DB.Create(&db.FindingNote{FindingID: finding.ID, Body: "note"})
+	s.DB.Create(&db.FindingCommunication{FindingID: finding.ID, Channel: "email", Direction: "outbound"})
+	s.DB.Create(&db.FindingReference{FindingID: finding.ID, URL: "https://example.com/ref"})
+	s.DB.Create(&db.FindingHistory{FindingID: finding.ID, Field: "status", NewValue: "new"})
+	s.DB.Create(&db.FindingReview{FindingID: finding.ID, Verdict: "true_positive", Reviewer: "analyst"})
+	seedFindingAssessments(t, s, finding, scan)
+	if err := s.DB.Create(&db.FindingPoC{FindingID: finding.ID, ScanID: scan.ID, Files: []byte("[]")}).Error; err != nil {
+		t.Fatal(err)
+	}
+	dependent := db.Dependent{RepositoryID: repo.ID, Name: "downstream", Ecosystem: "npm"}
+	s.DB.Create(&dependent)
+	s.DB.Create(&db.FindingDependent{FindingID: finding.ID, DependentID: dependent.ID, Status: db.ExposureKnownAffected})
+	label := db.FindingLabel{Name: "delete-me"}
+	s.DB.Create(&label)
+	if err := s.DB.Model(&finding).Association("Labels").Append(&label); err != nil {
+		t.Fatal(err)
+	}
+	conv := db.Conversation{RepositoryID: repo.ID, FindingID: &finding.ID, Title: "finding chat"}
+	s.DB.Create(&conv)
+	s.DB.Create(&db.ChatMessage{ConversationID: conv.ID, Role: db.ChatRoleUser, Content: "hello"})
+
+	r := httptest.NewRequest("DELETE", "/api/v1/findings/"+strconv.FormatUint(uint64(finding.ID), 10), nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status %d, want 204. body=%s", w.Code, w.Body)
+	}
+	for name, n := range map[string]int64{
+		"finding":       countRows(t, s, &db.Finding{}, "id = ?", finding.ID),
+		"notes":         countRows(t, s, &db.FindingNote{}, "finding_id = ?", finding.ID),
+		"comms":         countRows(t, s, &db.FindingCommunication{}, "finding_id = ?", finding.ID),
+		"refs":          countRows(t, s, &db.FindingReference{}, "finding_id = ?", finding.ID),
+		"history":       countRows(t, s, &db.FindingHistory{}, "finding_id = ?", finding.ID),
+		"reviews":       countRows(t, s, &db.FindingReview{}, "finding_id = ?", finding.ID),
+		"exposure":      countRows(t, s, &db.FindingDependent{}, "finding_id = ?", finding.ID),
+		"verifications": countRows(t, s, &db.FindingVerification{}, "finding_id = ?", finding.ID),
+		"poc":           countRows(t, s, &db.FindingPoC{}, "finding_id = ?", finding.ID),
+		"attackpaths":   countRows(t, s, &db.FindingAttackPath{}, "finding_id = ?", finding.ID),
+		"observations":  countRows(t, s, &db.FindingObservation{}, "finding_id = ?", finding.ID),
+		"attempts":      countRows(t, s, &db.RemediationAttempt{}, "finding_id = ?", finding.ID),
+		"validations":   countRows(t, s, &db.RemediationValidation{}, "finding_id = ?", finding.ID),
+		"conversation":  countRows(t, s, &db.Conversation{}, "finding_id = ?", finding.ID),
+		"messages":      countRows(t, s, &db.ChatMessage{}, "conversation_id = ?", conv.ID),
+	} {
+		if n != 0 {
+			t.Fatalf("%s rows survived finding delete: %d", name, n)
+		}
+	}
+	var labelLinks int64
+	s.DB.Raw("SELECT COUNT(*) FROM finding_labels_join WHERE finding_id = ?", finding.ID).Scan(&labelLinks)
+	if labelLinks != 0 {
+		t.Fatalf("label join rows survived finding delete: %d", labelLinks)
+	}
+	if n := countRows(t, s, &db.Repository{}, "id = ?", repo.ID); n != 1 {
+		t.Fatalf("repository count = %d, want 1", n)
+	}
+	if n := countRows(t, s, &db.Finding{}, "id = ?", other.ID); n != 1 {
+		t.Fatalf("unrelated finding count = %d, want 1", n)
+	}
+	var survivingScan db.Scan
+	if err := s.DB.First(&survivingScan, findingScopedScan.ID).Error; err != nil {
+		t.Fatalf("finding-scoped scan should survive: %v", err)
+	}
+	if survivingScan.FindingID != nil {
+		t.Fatalf("finding-scoped scan finding_id = %v, want nil", *survivingScan.FindingID)
+	}
+}
+
+func TestAPIv1DeleteFindingRejectsInFlightScans(t *testing.T) {
+	for _, status := range []db.ScanStatus{db.ScanQueued, db.ScanRunning} {
+		t.Run(string(status), func(t *testing.T) {
+			s, done := newTestServer(t)
+			defer done()
+
+			repo := db.Repository{URL: "https://github.com/acme/busy", Name: "busy"}
+			if err := s.DB.Create(&repo).Error; err != nil {
+				t.Fatal(err)
+			}
+			scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+			if err := s.DB.Create(&scan).Error; err != nil {
+				t.Fatal(err)
+			}
+			finding := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "busy finding", Severity: sevHigh}
+			if err := s.DB.Create(&finding).Error; err != nil {
+				t.Fatal(err)
+			}
+			linked := db.Scan{RepositoryID: repo.ID, FindingID: &finding.ID, Kind: "skill", Status: status, SkillName: "verify"}
+			if err := s.DB.Create(&linked).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			r := httptest.NewRequest("DELETE", "/api/v1/findings/"+strconv.FormatUint(uint64(finding.ID), 10), nil)
+			asOperator(r)
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+
+			if w.Code != http.StatusConflict {
+				t.Fatalf("status %d, want 409. body=%s", w.Code, w.Body)
+			}
+			if !strings.Contains(w.Body.String(), "queued, running, or paused scans") {
+				t.Fatalf("body %q missing in-flight scan explanation", w.Body.String())
+			}
+			if n := countRows(t, s, &db.Finding{}, "id = ?", finding.ID); n != 1 {
+				t.Fatalf("finding count = %d, want 1 after rejected delete", n)
+			}
+			var got db.Scan
+			if err := s.DB.First(&got, linked.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if got.FindingID == nil || *got.FindingID != finding.ID {
+				t.Fatalf("linked scan finding_id = %v, want %d", got.FindingID, finding.ID)
+			}
+		})
+	}
+}
+
+func countRows(t *testing.T, s *Server, model any, where string, args ...any) int64 {
+	t.Helper()
+	var n int64
+	if err := s.DB.Model(model).Where(where, args...).Count(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 func TestExportFindings_acrossRepos(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	seedFindings(t, s)
 
 	r := httptest.NewRequest("GET", "/api/v1/findings?format=jsonl", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -161,40 +613,12 @@ func TestExportFindings_acrossRepos(t *testing.T) {
 	}
 }
 
-func TestExportFindings_filters(t *testing.T) {
-	s, done := newTestServer(t)
-	defer done()
-	seedFindings(t, s)
-
-	cases := []struct {
-		name string
-		qs   string
-		want int
-	}{
-		{"severity High", "severity=High", 2},
-		{"status new", "status=new", 2},
-		{"severity Low", "severity=Low", 1},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest("GET", "/api/v1/findings?"+tc.qs, nil)
-			r.Host = testHost
-			w := httptest.NewRecorder()
-			s.Handler().ServeHTTP(w, r)
-			rows := readJSONL(t, w.Body.String())
-			if len(rows) != tc.want {
-				t.Fatalf("%s: got %d rows, want %d. body=%s", tc.name, len(rows), tc.want, w.Body)
-			}
-		})
-	}
-}
-
 func TestExportFindings_emptyDB(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 
 	r := httptest.NewRequest("GET", "/api/v1/findings", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -203,6 +627,126 @@ func TestExportFindings_emptyDB(t *testing.T) {
 	}
 	if w.Body.Len() != 0 {
 		t.Errorf("body should be empty, got %q", w.Body.String())
+	}
+}
+
+// TestFindingExportCoversEveryFindingsColumn compares the export's keys with
+// the migrated findings table so a new db.Finding column cannot be left out of
+// the operator export unnoticed.
+func TestFindingExportCoversEveryFindingsColumn(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	columns, err := s.DB.Migrator().ColumnTypes(&db.Finding{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(columns) == 0 {
+		t.Fatal("findings table has no columns")
+	}
+	exported := findingExport(db.Finding{})
+	for _, column := range columns {
+		if _, ok := exported[column.Name()]; !ok {
+			t.Errorf("findingExport is missing column %q", column.Name())
+		}
+	}
+}
+
+func TestExportFindings_includesTriageFixAndReleaseColumns(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://example.com/a", Name: "a"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "security-deep-dive"}
+	s.DB.Create(&scan)
+	releasedAt := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	claimAt := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
+	checkedAt := time.Date(2026, 9, 3, 16, 45, 0, 0, time.UTC)
+	finding := db.Finding{
+		ScanID:                  scan.ID,
+		RepositoryID:            repo.ID,
+		Title:                   "F1",
+		Severity:                sevHigh,
+		Confidence:              "high",
+		Locations:               "a.go:1\nb.go:2",
+		Snippet:                 "return buf[n]",
+		ImportedFrom:            "CodeQL",
+		CVSSv4Vector:            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+		CVSSv4Score:             9.3,
+		ReleasedAt:              &releasedAt,
+		ReleaseTag:              "v1.2.3",
+		ReleaseURL:              "https://example.com/a/releases/v1.2.3",
+		FederationClaimContacts: "security@peer.example",
+		FederationClaimAt:       &claimAt,
+		LastRevalidateVerdict:   "true_positive",
+		ProductionViability:     "VIABLE",
+		Novelty:                 db.FindingNoveltyUnfixed,
+		NoveltyCheckedCommit:    "def456",
+		NoveltyCheckedAt:        &checkedAt,
+		SuggestedFix:            "--- a/a.go\n+++ b/a.go\n",
+		SuggestedFixCommit:      "abc123",
+		BreakingChange:          "non_breaking",
+		BreakingChangeRationale: "No public API changes.",
+		ExploitedInWild:         "no",
+		ExploitedInWildEvidence: "Vendor advisory says no known exploitation.",
+		Mitigation:              "Disable the parser.",
+		MitigationSemgrep:       "rules: []",
+		DupCheck:                "Distinct from F2: different sink.",
+	}
+	if err := s.DB.Create(&finding).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	r := httptest.NewRequest("GET", "/api/v1/findings", nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	rows := readJSONL(t, w.Body.String())
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1. body=%s", len(rows), w.Body)
+	}
+	row := rows[0]
+
+	want := map[string]any{
+		"confidence":                 finding.Confidence,
+		"locations":                  finding.Locations,
+		"snippet":                    finding.Snippet,
+		"imported_from":              finding.ImportedFrom,
+		"cvss_v4_vector":             finding.CVSSv4Vector,
+		"cvss_v4_score":              finding.CVSSv4Score,
+		"release_tag":                finding.ReleaseTag,
+		"release_url":                finding.ReleaseURL,
+		"federation_claim_contacts":  finding.FederationClaimContacts,
+		"last_revalidate_verdict":    finding.LastRevalidateVerdict,
+		"production_viability":       finding.ProductionViability,
+		"novelty":                    string(finding.Novelty),
+		"novelty_checked_commit":     finding.NoveltyCheckedCommit,
+		"suggested_fix":              finding.SuggestedFix,
+		"suggested_fix_commit":       finding.SuggestedFixCommit,
+		"breaking_change":            finding.BreakingChange,
+		"breaking_change_rationale":  finding.BreakingChangeRationale,
+		"exploited_in_wild":          finding.ExploitedInWild,
+		"exploited_in_wild_evidence": finding.ExploitedInWildEvidence,
+		"mitigation":                 finding.Mitigation,
+		"mitigation_semgrep":         finding.MitigationSemgrep,
+		"dup_check":                  finding.DupCheck,
+	}
+	for key, value := range want {
+		if row[key] != value {
+			t.Errorf("%s = %#v, want %#v", key, row[key], value)
+		}
+	}
+	for key, value := range map[string]time.Time{
+		"released_at":         releasedAt,
+		"federation_claim_at": claimAt,
+		"novelty_checked_at":  checkedAt,
+	} {
+		raw, _ := row[key].(string)
+		got, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil || !got.Equal(value) {
+			t.Errorf("%s = %#v, want %s", key, row[key], value.Format(time.RFC3339))
+		}
 	}
 }
 
@@ -229,7 +773,7 @@ func TestExportRepositories(t *testing.T) {
 	s.DB.Create(&db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanRunning, SkillName: "repo-overview", Commit: "def456"})
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -241,10 +785,13 @@ func TestExportRepositories(t *testing.T) {
 		t.Fatalf("got %d rows, want 1", len(rows))
 	}
 	row := rows[0]
-	for _, k := range []string{"id", "url", "name", "full_name", "owner", "languages", "stars", "findings_count", "last_scan"} {
+	for _, k := range []string{"id", "url", "name", "full_name", "owner", "languages", "stars", "origin", "findings_count", "last_scan"} {
 		if _, ok := row[k]; !ok {
 			t.Errorf("repository export missing %q", k)
 		}
+	}
+	if row["origin"] != db.RepositoryOriginUser {
+		t.Errorf("origin = %v, want user", row["origin"])
 	}
 	if row["findings_count"] != float64(1) {
 		t.Errorf("findings_count = %v, want 1", row["findings_count"])
@@ -279,7 +826,7 @@ func TestExportRepositories_noScans(t *testing.T) {
 	s.DB.Create(&repo)
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -298,29 +845,13 @@ func TestExportRepositories_noScans(t *testing.T) {
 	}
 }
 
-func TestExportScans(t *testing.T) {
-	s, done := newTestServer(t)
-	defer done()
-	seedFindings(t, s)
-
-	r := httptest.NewRequest("GET", "/api/v1/scans", nil)
-	r.Host = testHost
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, r)
-
-	rows := readJSONL(t, w.Body.String())
-	if len(rows) != 2 {
-		t.Fatalf("got %d rows, want 2", len(rows))
-	}
-}
-
 func TestExportScans_skillFilter(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	seedFindings(t, s)
 
 	r := httptest.NewRequest("GET", "/api/v1/scans?skill=metadata-fetch", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -347,18 +878,29 @@ func TestExportRejectsBadHost(t *testing.T) {
 	}
 }
 
-func TestExportNoBearerNeeded(t *testing.T) {
+func TestExportRequiresOperatorToken(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	seedFindings(t, s)
 
-	r := httptest.NewRequest("GET", "/api/v1/findings", nil)
-	r.Host = testHost
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, r)
-
-	if w.Code != 200 {
-		t.Fatalf("status %d, want 200", w.Code)
+	for _, tc := range []struct {
+		auth string
+		want int
+	}{
+		{"", http.StatusUnauthorized},
+		{"Bearer wrong", http.StatusUnauthorized},
+		{"Bearer " + testOperatorToken, http.StatusOK},
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/findings", nil)
+		r.Host = testHost
+		if tc.auth != "" {
+			r.Header.Set("Authorization", tc.auth)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("Authorization %q: status %d, want %d", tc.auth, w.Code, tc.want)
+		}
 	}
 }
 
@@ -369,7 +911,7 @@ func TestExportScans_statusFilter(t *testing.T) {
 	s.DB.Create(&db.Scan{RepositoryID: repoA.ID, Kind: "skill", Status: db.ScanQueued, SkillName: "queued-one"})
 
 	r := httptest.NewRequest("GET", "/api/v1/scans?status=done", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -390,7 +932,7 @@ func TestExportRejectsUnknownFormat(t *testing.T) {
 
 	for _, path := range []string{"/api/v1/repositories", "/api/v1/findings", "/api/v1/scans", "/api/v1/repositories/1/findings"} {
 		r := httptest.NewRequest("GET", path+"?format=csv", nil)
-		r.Host = testHost
+		asOperator(r)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
 		if w.Code != 400 {
@@ -405,7 +947,7 @@ func TestExportRepoFindingsBundle(t *testing.T) {
 	repoA := seedFindings(t, s)
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repoA.ID), 10)+"/findings?format=bundle", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -471,7 +1013,7 @@ func TestExportRepoFindingsBundle_localCheckoutUsesHTTPSOrigin(t *testing.T) {
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+
 		strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
@@ -490,7 +1032,7 @@ func TestExportRepoFindingsBundle_localCheckoutUsesHTTPSOrigin(t *testing.T) {
 	// remote-source path will clone it when verify (or any skill) first runs.
 	importReq := httptest.NewRequest("POST", "/api/v1/import?revalidate=false",
 		strings.NewReader(w.Body.String()))
-	importReq.Host = testHost
+	asOperator(importReq)
 	importW := httptest.NewRecorder()
 	s.Handler().ServeHTTP(importW, importReq)
 	if importW.Code != http.StatusCreated {
@@ -529,7 +1071,7 @@ func TestExportRepoFindingsBundle_credentialedOriginDoesNotLeak(t *testing.T) {
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+
 		strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
@@ -592,7 +1134,7 @@ func TestExportBundleRoundTrip(t *testing.T) {
 
 	// Export as bundle.
 	exportReq := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle", nil)
-	exportReq.Host = testHost
+	asOperator(exportReq)
 	exportW := httptest.NewRecorder()
 	s.Handler().ServeHTTP(exportW, exportReq)
 	if exportW.Code != 200 {
@@ -603,7 +1145,7 @@ func TestExportBundleRoundTrip(t *testing.T) {
 	// the import path creates a new repo row because the URL will
 	// match the existing one and deduplicate via FirstOrCreate).
 	importReq := httptest.NewRequest("POST", "/api/v1/import", strings.NewReader(exportW.Body.String()))
-	importReq.Host = testHost
+	asOperator(importReq)
 	importW := httptest.NewRecorder()
 	s.Handler().ServeHTTP(importW, importReq)
 	if importW.Code != 201 {
@@ -631,13 +1173,108 @@ func TestExportBundleRoundTrip(t *testing.T) {
 	// A truly fresh import (different repo) would show created=1.
 }
 
+// TestExportBundleRoundTripPreservesModel pins the model provenance chain:
+// the bundle carries each finding's producing model, and importing the
+// bundle stores that model on the new finding rather than attributing it
+// to the receiving instance's ingest run.
+func TestExportBundleRoundTripPreservesModel(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://github.com/test/model-roundtrip", Name: "model-roundtrip"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "security-deep-dive", Commit: "aaa111", Model: "claude-fable-5-1[1m]"}
+	s.DB.Create(&scan)
+	s.DB.Create(&db.Finding{
+		ScanID: scan.ID, RepositoryID: repo.ID, Commit: "aaa111", Model: "claude-fable-5-1[1m]",
+		Title: "SQL Injection in login", Severity: sevHigh, Confidence: "high",
+		CWE: "CWE-89", Location: "auth/login.go:42",
+		Trace: "Unsanitised user input reaches the query builder.",
+	})
+
+	exportReq := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle", nil)
+	asOperator(exportReq)
+	exportW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(exportW, exportReq)
+	if exportW.Code != 200 {
+		t.Fatalf("export status %d: %s", exportW.Code, exportW.Body)
+	}
+	var bundle map[string]any
+	if err := json.Unmarshal(exportW.Body.Bytes(), &bundle); err != nil {
+		t.Fatalf("unmarshal bundle: %v", err)
+	}
+	findings, _ := bundle["findings"].([]any)
+	if len(findings) != 1 {
+		t.Fatalf("got %d bundle findings, want 1", len(findings))
+	}
+	if got := findings[0].(map[string]any)["model"]; got != "claude-fable-5-1[1m]" {
+		t.Fatalf("bundle finding model = %v, want claude-fable-5-1[1m]", got)
+	}
+
+	// Re-point the bundle at a fresh repository so the import creates a new
+	// finding instead of re-observing the exported one.
+	bundle["repository"] = "https://github.com/test/model-roundtrip-import"
+	body, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	importReq := httptest.NewRequest("POST", "/api/v1/import", strings.NewReader(string(body)))
+	asOperator(importReq)
+	importW := httptest.NewRecorder()
+	s.Handler().ServeHTTP(importW, importReq)
+	if importW.Code != 201 {
+		t.Fatalf("import status %d: %s", importW.Code, importW.Body)
+	}
+
+	var imported db.Repository
+	if err := s.DB.Where("url = ?", "https://github.com/test/model-roundtrip-import").First(&imported).Error; err != nil {
+		t.Fatalf("imported repository: %v", err)
+	}
+	var f db.Finding
+	if err := s.DB.Where("repository_id = ?", imported.ID).First(&f).Error; err != nil {
+		t.Fatalf("imported finding: %v", err)
+	}
+	if f.Model != "claude-fable-5-1[1m]" {
+		t.Errorf("imported Finding.Model = %q, want claude-fable-5-1[1m] (the exporting instance's producer, not the ingest run)", f.Model)
+	}
+}
+
+// TestBundleImportPreservesBuiltinModelIDs locks the ingest model allowlist
+// to the ids scrutineer actually ships: every built-in id of every
+// registered backend must survive a bundle import unchanged, so a future
+// catalog entry with an unanticipated character (the [1m] suffix was the
+// first) fails here instead of silently importing findings unattributed.
+func TestBundleImportPreservesBuiltinModelIDs(t *testing.T) {
+	var checked int
+	for _, backend := range []string{"claude", "codex", "opencode", "copilot"} {
+		h, err := worker.HarnessByName(backend)
+		if err != nil {
+			continue // backend not registered in this build
+		}
+		for _, m := range worker.DefaultModelsFor(h) {
+			body := `{"repository":"https://x/y","findings":[{"title":"t","severity":"high","model":` + strconv.Quote(m.ID) + `}]}`
+			results, _, err := ingest.Parse([]byte(body))
+			if err != nil {
+				t.Fatalf("%s %s: %v", backend, m.ID, err)
+			}
+			checked++
+			if got := results[0].Findings[0].Model; got != m.ID {
+				t.Errorf("%s: built-in id %q imported as %q, want preserved", backend, m.ID, got)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no built-in model ids checked; is the harness registry empty?")
+	}
+}
+
 func TestExportBundleWithSeverityFilter(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	repoA := seedFindings(t, s)
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repoA.ID), 10)+"/findings?format=bundle&severity=High", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -662,7 +1299,7 @@ func TestExportBundleRejectsGlobalEndpoint(t *testing.T) {
 
 	// format=bundle is only valid on the per-repo endpoint.
 	r := httptest.NewRequest("GET", "/api/v1/findings?format=bundle", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -699,7 +1336,7 @@ func TestExportBundleEncryptedRoundTrip(t *testing.T) {
 
 	// Export encrypted.
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle&encrypt=1", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -739,7 +1376,7 @@ func TestExportBundleEncryptedRoundTrip(t *testing.T) {
 
 	// Import the decrypted bundle (decrypt server-side this time).
 	importReq := httptest.NewRequest("POST", "/api/v1/import", bytes.NewReader(body))
-	importReq.Host = testHost
+	asOperator(importReq)
 	importW := httptest.NewRecorder()
 	s.Handler().ServeHTTP(importW, importReq)
 	if importW.Code != 201 {
@@ -754,7 +1391,7 @@ func TestExportBundleEncryptNoRecipients(t *testing.T) {
 
 	// encrypt=1 with no recipients configured => 400.
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle&encrypt=1", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -780,7 +1417,7 @@ func TestImportEncryptedNoIdentity(t *testing.T) {
 	// s.EncIdentities is nil — no identity configured.
 
 	r := httptest.NewRequest("POST", "/api/v1/import", bytes.NewReader(ct))
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -789,6 +1426,94 @@ func TestImportEncryptedNoIdentity(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "no identity configured") {
 		t.Errorf("unexpected error: %s", w.Body)
+	}
+}
+
+func TestImportEncryptedMissingIdentityPlugin(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := []byte(`{"repository":"https://example.com/x","tool":"test","findings":[{"title":"t","severity":"High"}]}`)
+	ct, err := encryptBundle(plain, []age.Recipient{id.Recipient()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const name = "scrutineer-missing-test"
+	pluginID, err := plugin.NewIdentityWithoutData(name, &plugin.ClientUI{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+
+	s, done := newTestServer(t)
+	defer done()
+	s.EncIdentities = []age.Identity{pluginID}
+
+	r := httptest.NewRequest("POST", "/api/v1/import", bytes.NewReader(ct))
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+
+	if w.Code != 422 {
+		t.Fatalf("status %d, want 422: %s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "age-plugin-"+name) ||
+		!strings.Contains(w.Body.String(), "unavailable") {
+		t.Fatalf("error does not identify the missing plugin executable: %s", w.Body)
+	}
+}
+
+func TestImportEncryptedIdentityNonMatchIsNotAPluginFailure(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := []byte(`{"repository":"https://example.com/x","tool":"test","findings":[{"title":"t","severity":"High"}]}`)
+	ct, err := encryptBundle(plain, []age.Recipient{id.Recipient()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, done := newTestServer(t)
+	defer done()
+	s.EncIdentities = []age.Identity{&rejectingImportIdentity{}}
+
+	r := httptest.NewRequest("POST", "/api/v1/import", bytes.NewReader(ct))
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status %d, want 422: %s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "identity did not match any of the recipients") {
+		t.Fatalf("error does not describe an ordinary identity non-match: %s", w.Body)
+	}
+	if strings.Contains(w.Body.String(), "plugin") && strings.Contains(w.Body.String(), "failed") {
+		t.Fatalf("ordinary identity non-match was reported as a plugin failure: %s", w.Body)
+	}
+}
+
+func TestMaybeDecryptDoesNotReorderConfiguredIdentities(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, err := encryptBundle([]byte(`{"repository":"https://example.com/x"}`), []age.Recipient{id.Recipient()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, done := newTestServer(t)
+	defer done()
+	reject := &rejectingImportIdentity{}
+	s.EncIdentities = []age.Identity{reject, id}
+	if _, err := s.maybeDecrypt(ct); err != nil {
+		t.Fatal(err)
+	}
+	if s.EncIdentities[0] != reject || s.EncIdentities[1] != id {
+		t.Fatalf("maybeDecrypt reordered the configured identities: %T, %T", s.EncIdentities[0], s.EncIdentities[1])
 	}
 }
 
@@ -812,7 +1537,7 @@ func TestImportCorruptedCiphertext(t *testing.T) {
 	s.EncIdentities = []age.Identity{id}
 
 	r := httptest.NewRequest("POST", "/api/v1/import", bytes.NewReader(corrupted))
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -830,7 +1555,7 @@ func TestImportPlaintextStillWorksWithIdentityConfigured(t *testing.T) {
 
 	plain := `{"repository":"https://github.com/test/plain","tool":"test","findings":[{"title":"plain finding","severity":"Low"}]}`
 	r := httptest.NewRequest("POST", "/api/v1/import", strings.NewReader(plain))
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -848,7 +1573,7 @@ func TestExportEncryptRejectsWithoutBundle(t *testing.T) {
 	// to the plaintext NDJSON path. A request that asked for encryption and
 	// got cleartext is the worst failure mode for this feature.
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings?encrypt=1", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -863,14 +1588,23 @@ func TestExportEncryptRejectsWithoutBundle(t *testing.T) {
 func TestExportEncryptRejectedOnGlobalEndpoints(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
-	seedFindings(t, s)
+	repo := seedFindings(t, s)
+	var finding db.Finding
+	if err := s.DB.Where("repository_id = ?", repo.ID).First(&finding).Error; err != nil {
+		t.Fatal(err)
+	}
 
 	// encrypt only applies to per-repo bundle exports. The cross-repo
-	// findings and scans endpoints must 400, never silently stream plaintext
-	// NDJSON when encryption was requested.
-	for _, path := range []string{"/api/v1/findings?encrypt=1", "/api/v1/scans?encrypt=1"} {
+	// findings and scans endpoints and the single-row reads must 400, never
+	// silently return plaintext when encryption was requested.
+	for _, path := range []string{
+		"/api/v1/findings?encrypt=1",
+		"/api/v1/scans?encrypt=1",
+		"/api/v1/repositories/" + strconv.FormatUint(uint64(repo.ID), 10) + "?encrypt=1",
+		"/api/v1/findings/" + strconv.FormatUint(uint64(finding.ID), 10) + "?encrypt=1",
+	} {
 		r := httptest.NewRequest("GET", path, nil)
-		r.Host = testHost
+		asOperator(r)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
 		if w.Code != 400 {
@@ -892,14 +1626,15 @@ func TestExportFindings_carriesDBFields(t *testing.T) {
 	s.DB.Create(&db.Finding{
 		ScanID: scan.ID, RepositoryID: repo.ID, Commit: "abc123", SubPath: "core",
 		Fingerprint: "fp-1", LastSeenScanID: scan.ID, LastSeenCommit: "abc123", SeenCount: 3,
-		FindingID: "F1", Title: "boom", Severity: sevHigh, Status: db.FindingTriaged,
+		FindingID: "F1", Title: "boom", Severity: sevHigh, SeverityCaps: "authorization held",
+		SeverityCalibrationIncomplete: true, Status: db.FindingTriaged,
 		VID:   "VID-aaaa-bbbb-cccc-dddd-eeee-ffff",
 		Trace: "t", Boundary: "b", Validation: "v", PriorArt: "p", Reach: "r", Rating: "x",
 		DisclosureDraft: "d",
 	})
 
 	r := httptest.NewRequest("GET", "/api/v1/findings", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -910,10 +1645,10 @@ func TestExportFindings_carriesDBFields(t *testing.T) {
 	want := []string{
 		"id", "scan_id", "repository_id", "commit", "sub_path",
 		"fingerprint", "last_seen_scan_id", "last_seen_commit", "seen_count", "vid",
-		"finding_id", "sinks", "title", "severity", "status", "cwe", "location", "affected",
+		"finding_id", "sinks", "title", "severity", "severity_caps", "severity_calibration_incomplete", "status", "cwe", "location", "affected",
 		"reachability", "quality_tier",
 		"cve_id", "cvss_vector", "cvss_score", "fix_version", "fix_commit",
-		"resolution", "disclosure_draft", "suggested_recipients", "assignee",
+		"resolution", "disclosure_draft", "disclosure_title", "suggested_recipients", "assignee",
 		"trace", "boundary", "validation", "prior_art", "reach", "rating",
 		"created_at", "updated_at",
 	}
@@ -921,6 +1656,12 @@ func TestExportFindings_carriesDBFields(t *testing.T) {
 		if _, ok := rows[0][k]; !ok {
 			t.Errorf("missing key %q in finding export", k)
 		}
+	}
+	if caps, ok := rows[0]["severity_caps"].([]any); !ok || len(caps) != 1 || caps[0] != "authorization held" {
+		t.Errorf("severity_caps = %#v, want one exported cap", rows[0]["severity_caps"])
+	}
+	if rows[0]["severity_calibration_incomplete"] != true {
+		t.Errorf("severity_calibration_incomplete = %#v, want true", rows[0]["severity_calibration_incomplete"])
 	}
 }
 
@@ -939,7 +1680,7 @@ func TestExportScans_carriesDBFieldsAndHidesAPIToken(t *testing.T) {
 	})
 
 	r := httptest.NewRequest("GET", "/api/v1/scans", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 
@@ -987,6 +1728,8 @@ var (
 	richCommAt  = time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
 )
 
+const richMinimizedReproducer = "```sh filename=run.sh\ncurl 'http://localhost/download?p=../../etc/passwd'\n```"
+
 // seedRichFinding creates one finding populated across every column and child
 // record the bundle can carry: the default share-safe substance, the
 // include=all enrichment/disclosure fields, and Notes/Communications/References.
@@ -1006,7 +1749,7 @@ func seedRichFinding(t *testing.T, s *Server, url string) db.Repository {
 		Sinks:     "path.join,os.Open",
 		VID:       "VID-aaaa-bbbb", Reachability: "reachable", QualityTier: "high",
 		Trace:    "User input reaches path.join.",
-		Boundary: "public handler", Validation: "confirmed locally",
+		Boundary: "public handler", Validation: "confirmed locally", Summary: "traversal reproduced on linux",
 		PriorArt: "CVE-2021-1", Reach: "public entry", Rating: "high impact",
 		SuggestedFix: "--- a/x\n+++ b/x\n", SuggestedFixCommit: "fixbase9",
 		// include=all archival fields.
@@ -1020,14 +1763,19 @@ func seedRichFinding(t *testing.T, s *Server, url string) db.Repository {
 		CVSSv4Vector:            richCVSSv4Vector,
 		Mitigation:              "Set safe_mode=true",
 		MitigationSemgrep:       "rules: []",
+		MinimizedReproducer:     richMinimizedReproducer,
 		BreakingChange:          "non_breaking",
 		BreakingChangeRationale: "no public API change",
 		DupCheck:                "distinct from F2: different sink",
 		DisclosureDraft:         "## Advisory\nPath traversal in download()",
+		DisclosureTitle:         "Path traversal in download()",
 		SuggestedRecipients:     "@alice (CODEOWNERS: crypto/*)",
 		ExploitedInWild:         "no",
 		ExploitedInWildEvidence: "no reports as of 2026-07",
 		FixCommit:               "upstreamfix123",
+		Rule:                    "path-traversal",
+		Anchor:                  "download path joined to base without rejecting parent segments",
+		Instance:                "download endpoint",
 	}
 	if err := s.DB.Create(&f).Error; err != nil {
 		t.Fatalf("seed finding: %v", err)
@@ -1060,7 +1808,7 @@ func TestExportBundle_carriesEnrichedFields(t *testing.T) {
 	repo := seedRichFinding(t, s, "https://github.com/test/enriched")
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -1092,6 +1840,7 @@ func TestExportBundle_carriesEnrichedFields(t *testing.T) {
 		{"quality_tier", f.QualityTier, "high"},
 		{"boundary", f.Boundary, "public handler"},
 		{"validation", f.Validation, "confirmed locally"},
+		{"summary", f.Summary, "traversal reproduced on linux"},
 		{"prior_art", f.PriorArt, "CVE-2021-1"},
 		{"reach", f.Reach, "public entry"},
 		{"rating", f.Rating, "high impact"},
@@ -1116,7 +1865,7 @@ func TestExportBundleRoundTrip_carriesAllFields(t *testing.T) {
 
 	// Export.
 	er := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(src.ID), 10)+"/findings?format=bundle", nil)
-	er.Host = testHost
+	asOperator(er)
 	ew := httptest.NewRecorder()
 	s.Handler().ServeHTTP(ew, er)
 	if ew.Code != 200 {
@@ -1126,7 +1875,7 @@ func TestExportBundleRoundTrip_carriesAllFields(t *testing.T) {
 	// Import into a *different* repo (?repo=) so the finding lands fresh
 	// rather than deduping against the source row.
 	ir := httptest.NewRequest("POST", "/api/v1/import?repo=https://github.com/test/dest", strings.NewReader(ew.Body.String()))
-	ir.Host = testHost
+	asOperator(ir)
 	iw := httptest.NewRecorder()
 	s.Handler().ServeHTTP(iw, ir)
 	if iw.Code != 201 {
@@ -1157,7 +1906,7 @@ func TestExportBundleRoundTrip_carriesAllFields(t *testing.T) {
 	if got.Reachability != "reachable" || got.QualityTier != "high" {
 		t.Errorf("Reachability/QualityTier = %q/%q", got.Reachability, got.QualityTier)
 	}
-	if got.Boundary != "public handler" || got.Validation != "confirmed locally" ||
+	if got.Boundary != "public handler" || got.Validation != "confirmed locally" || got.Summary != "traversal reproduced on linux" ||
 		got.PriorArt != "CVE-2021-1" || got.Reach != "public entry" || got.Rating != "high impact" {
 		t.Errorf("audit prose mismatch: %+v", got)
 	}
@@ -1202,7 +1951,7 @@ func TestImportLegacyBundle_minimalFieldsStillWork(t *testing.T) {
 		`"findings":[{"title":"old finding","description":"d","severity":"High","confidence":"high",` +
 		`"cwe":"CWE-79","location":"a.go:1","patch":"--- a\n+++ b\n"}]}`
 	r := httptest.NewRequest("POST", "/api/v1/import", strings.NewReader(legacy))
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 201 {
@@ -1233,18 +1982,11 @@ func TestExportBundle_scopeFindingsCuratesScanners(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 
-	repo := db.Repository{URL: "https://example.com/scoped", Name: "scoped"}
-	s.DB.Create(&repo)
-	dd := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
-	s.DB.Create(&dd)
-	sg := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "semgrep"}
-	s.DB.Create(&sg)
-	s.DB.Create(&db.Finding{ScanID: dd.ID, RepositoryID: repo.ID, Title: "audit finding", Severity: sevHigh})
-	s.DB.Create(&db.Finding{ScanID: sg.ID, RepositoryID: repo.ID, Title: "semgrep noise", Severity: "Low"})
+	repo := seedScopedFindings(t, s)
 
 	bundleTitles := func(qs string) []string {
 		r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle"+qs, nil)
-		r.Host = testHost
+		asOperator(r)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
 		if w.Code != 200 {
@@ -1276,14 +2018,13 @@ func TestExportBundle_scopeFindingsCuratesScanners(t *testing.T) {
 }
 
 // assertExportRejects runs each GET path and asserts a 400 whose body mentions
-// keyword. Shared by the scope and include rejection tests, which validate the
-// same "bundle-only query param used elsewhere" guard.
+// keyword. Shared by the scope and include rejection tests.
 func assertExportRejects(t *testing.T, s *Server, keyword string, cases []struct{ name, path string }) {
 	t.Helper()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest("GET", tc.path, nil)
-			r.Host = testHost
+			asOperator(r)
 			w := httptest.NewRecorder()
 			s.Handler().ServeHTTP(w, r)
 			if w.Code != 400 {
@@ -1296,20 +2037,23 @@ func assertExportRejects(t *testing.T, s *Server, keyword string, cases []struct
 	}
 }
 
-// TestExportBundle_scopeRejected pins the validation: an unknown scope value, a
-// scope without format=bundle, and scope on the cross-repo endpoints all 400
-// rather than silently returning a wider set than the caller asked for.
+// TestExportBundle_scopeRejected pins the validation: an unknown scope value on
+// either per-repository format or on /v1/findings gets a 400. So does any scope
+// on the repositories, scans and single-finding endpoints.
 func TestExportBundle_scopeRejected(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	repo := seedFindings(t, s)
 	id := strconv.FormatUint(uint64(repo.ID), 10)
 
-	assertExportRejects(t, s, "scope", []struct{ name, path string }{
-		{"unknown scope value", "/api/v1/repositories/" + id + "/findings?format=bundle&scope=bogus"},
-		{"scope without bundle", "/api/v1/repositories/" + id + "/findings?scope=findings"},
+	assertExportRejects(t, s, "unsupported scope: only findings", []struct{ name, path string }{
+		{"unknown scope value on bundle", "/api/v1/repositories/" + id + "/findings?format=bundle&scope=bogus"},
+		{"unknown scope value on jsonl", "/api/v1/repositories/" + id + "/findings?scope=bogus"},
+		{"unknown scope value on global findings", "/api/v1/findings?scope=bogus"},
+	})
+	assertExportRejects(t, s, "scope is only supported on /v1/findings and /v1/repositories/{id}/findings", []struct{ name, path string }{
 		{"scope on repositories", "/api/v1/repositories?scope=findings"},
-		{"scope on global findings", "/api/v1/findings?scope=findings"},
+		{"scope on single finding", "/api/v1/findings/1?scope=findings"},
 		{"scope on global scans", "/api/v1/scans?scope=findings"},
 	})
 }
@@ -1328,17 +2072,10 @@ func TestExportBundle_scopeFindingsCuratesEncrypted(t *testing.T) {
 	s.EncRecipients = []age.Recipient{id.Recipient()}
 	s.EncIdentities = []age.Identity{id}
 
-	repo := db.Repository{URL: "https://example.com/enc-scoped", Name: "enc-scoped"}
-	s.DB.Create(&repo)
-	dd := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
-	s.DB.Create(&dd)
-	sg := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "semgrep"}
-	s.DB.Create(&sg)
-	s.DB.Create(&db.Finding{ScanID: dd.ID, RepositoryID: repo.ID, Title: "audit finding", Severity: sevHigh})
-	s.DB.Create(&db.Finding{ScanID: sg.ID, RepositoryID: repo.ID, Title: "semgrep noise", Severity: "Low"})
+	repo := seedScopedFindings(t, s)
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(repo.ID), 10)+"/findings?format=bundle&encrypt=1&scope=findings", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -1380,7 +2117,7 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 	get := func(qs string) sharingFinding {
 		t.Helper()
 		r := httptest.NewRequest("GET", "/api/v1/repositories/"+id+"/findings?format=bundle"+qs, nil)
-		r.Host = testHost
+		asOperator(r)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
 		if w.Code != 200 {
@@ -1404,9 +2141,11 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 		t.Errorf("default sinks = %q, want path.join,os.Open", def.Sinks)
 	}
 	if def.Snippet != "" || def.Affected != "" || def.CVEID != "" || def.CVSSVector != "" ||
-		def.DisclosureDraft != "" || def.SuggestedRecipients != "" || def.ExploitedInWild != "" || def.UpstreamFixCommit != "" {
+		def.DisclosureDraft != "" || def.DisclosureTitle != "" || def.SuggestedRecipients != "" ||
+		def.ExploitedInWild != "" || def.UpstreamFixCommit != "" {
 		t.Errorf("default bundle carried archival scalars: %+v", def)
 	}
+	assertNoBundleIdentity(t, def)
 	if len(def.Notes) != 0 || len(def.Communications) != 0 || len(def.References) != 0 {
 		t.Errorf("default bundle carried child records: notes=%d comms=%d refs=%d",
 			len(def.Notes), len(def.Communications), len(def.References))
@@ -1424,10 +2163,12 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 		{"cvss_v4_vector", all.CVSSv4Vector, richCVSSv4Vector},
 		{"mitigation", all.Mitigation, "Set safe_mode=true"},
 		{"mitigation_semgrep", all.MitigationSemgrep, "rules: []"},
+		{"minimized_reproducer", all.MinimizedReproducer, richMinimizedReproducer},
 		{"breaking_change", all.BreakingChange, "non_breaking"},
 		{"breaking_change_rationale", all.BreakingChangeRationale, "no public API change"},
 		{"dup_check", all.DupCheck, "distinct from F2: different sink"},
 		{"disclosure_draft", all.DisclosureDraft, "## Advisory\nPath traversal in download()"},
+		{"disclosure_title", all.DisclosureTitle, "Path traversal in download()"},
 		{"suggested_recipients", all.SuggestedRecipients, "@alice (CODEOWNERS: crypto/*)"},
 		{"exploited_in_wild", all.ExploitedInWild, "no"},
 		{"exploited_in_wild_evidence", all.ExploitedInWildEvidence, "no reports as of 2026-07"},
@@ -1435,6 +2176,9 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 		// still carries the SuggestedFix base.
 		{"upstream_fix_commit", all.UpstreamFixCommit, "upstreamfix123"},
 		{"fix_commit (suggested-fix base)", all.FixCommit, "fixbase9"},
+		{"rule", all.Rule, "path-traversal"},
+		{"anchor", all.Anchor, "download path joined to base without rejecting parent segments"},
+		{"instance", all.Instance, "download endpoint"},
 	} {
 		if c.got != c.want {
 			t.Errorf("include=all %s = %q, want %q", c.name, c.got, c.want)
@@ -1454,6 +2198,13 @@ func TestExportBundle_includeAllCarriesArchival(t *testing.T) {
 	}
 }
 
+func assertNoBundleIdentity(t *testing.T, f sharingFinding) {
+	t.Helper()
+	if f.Rule != "" || f.Anchor != "" || f.Instance != "" {
+		t.Errorf("default bundle carried the identity: %q / %q / %q", f.Rule, f.Anchor, f.Instance)
+	}
+}
+
 // TestExportBundleRoundTrip_includeAll exports the archival superset, imports it
 // into a fresh repo, and asserts every carried column and child record lands —
 // with the CVSS scores recomputed from the vectors rather than trusted.
@@ -1463,7 +2214,7 @@ func TestExportBundleRoundTrip_includeAll(t *testing.T) {
 	src := seedRichFinding(t, s, "https://github.com/test/src2")
 
 	er := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(src.ID), 10)+"/findings?format=bundle&include=all", nil)
-	er.Host = testHost
+	asOperator(er)
 	ew := httptest.NewRecorder()
 	s.Handler().ServeHTTP(ew, er)
 	if ew.Code != 200 {
@@ -1472,7 +2223,7 @@ func TestExportBundleRoundTrip_includeAll(t *testing.T) {
 
 	// Import into a *different* repo so the finding lands fresh, not deduped.
 	ir := httptest.NewRequest("POST", "/api/v1/import?repo=https://github.com/test/dest2&revalidate=false", strings.NewReader(ew.Body.String()))
-	ir.Host = testHost
+	asOperator(ir)
 	iw := httptest.NewRecorder()
 	s.Handler().ServeHTTP(iw, ir)
 	if iw.Code != 201 {
@@ -1499,16 +2250,21 @@ func TestExportBundleRoundTrip_includeAll(t *testing.T) {
 		{"cvss_v4_vector", got.CVSSv4Vector, richCVSSv4Vector},
 		{"mitigation", got.Mitigation, "Set safe_mode=true"},
 		{"mitigation_semgrep", got.MitigationSemgrep, "rules: []"},
+		{"minimized_reproducer", got.MinimizedReproducer, richMinimizedReproducer},
 		{"breaking_change", got.BreakingChange, "non_breaking"},
 		{"breaking_change_rationale", got.BreakingChangeRationale, "no public API change"},
 		{"dup_check", got.DupCheck, "distinct from F2: different sink"},
 		{"disclosure_draft", got.DisclosureDraft, "## Advisory\nPath traversal in download()"},
+		{"disclosure_title", got.DisclosureTitle, "Path traversal in download()"},
 		{"suggested_recipients", got.SuggestedRecipients, "@alice (CODEOWNERS: crypto/*)"},
 		{"exploited_in_wild", got.ExploitedInWild, "no"},
 		{"exploited_in_wild_evidence", got.ExploitedInWildEvidence, "no reports as of 2026-07"},
 		// The real upstream fix commit lands in FixCommit (the new upstream key);
 		// the SuggestedFix base stays folded into Trace.
 		{"fix_commit (real upstream)", got.FixCommit, "upstreamfix123"},
+		{"rule", got.Rule, "path-traversal"},
+		{"anchor", got.Anchor, "download path joined to base without rejecting parent segments"},
+		{"instance", got.Instance, "download endpoint"},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s = %q, want %q", c.name, c.got, c.want)
@@ -1566,7 +2322,7 @@ func TestImportBundle_includeAllIdempotent(t *testing.T) {
 	src := seedRichFinding(t, s, "https://github.com/test/src3")
 
 	er := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(src.ID), 10)+"/findings?format=bundle&include=all", nil)
-	er.Host = testHost
+	asOperator(er)
 	ew := httptest.NewRecorder()
 	s.Handler().ServeHTTP(ew, er)
 	if ew.Code != 200 {
@@ -1577,7 +2333,7 @@ func TestImportBundle_includeAllIdempotent(t *testing.T) {
 	imp := func() {
 		t.Helper()
 		r := httptest.NewRequest("POST", "/api/v1/import?repo=https://github.com/test/dest3&revalidate=false", strings.NewReader(body))
-		r.Host = testHost
+		asOperator(r)
 		w := httptest.NewRecorder()
 		s.Handler().ServeHTTP(w, r)
 		if w.Code != 201 {
@@ -1648,7 +2404,7 @@ func TestExportBundleEncryptedRoundTrip_includeAll(t *testing.T) {
 	src := seedRichFinding(t, s, "https://github.com/test/enc-archival")
 
 	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(src.ID), 10)+"/findings?format=bundle&include=all&encrypt=1", nil)
-	r.Host = testHost
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != 200 {
@@ -1665,7 +2421,7 @@ func TestExportBundleEncryptedRoundTrip_includeAll(t *testing.T) {
 
 	// Import (server decrypts in place) into a fresh repo.
 	ir := httptest.NewRequest("POST", "/api/v1/import?repo=https://github.com/test/enc-dest&revalidate=false", bytes.NewReader(body))
-	ir.Host = testHost
+	asOperator(ir)
 	iw := httptest.NewRecorder()
 	s.Handler().ServeHTTP(iw, ir)
 	if iw.Code != 201 {
@@ -1687,5 +2443,197 @@ func TestExportBundleEncryptedRoundTrip_includeAll(t *testing.T) {
 	s.DB.Model(&db.FindingNote{}).Where("finding_id = ?", got.ID).Count(&notes)
 	if notes != 2 {
 		t.Errorf("notes after encrypted round-trip = %d, want 2", notes)
+	}
+}
+
+func getOperatorJSON(t *testing.T, s *Server, path string) (int, map[string]any) {
+	t.Helper()
+	r := httptest.NewRequest("GET", path, nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	var body map[string]any
+	if w.Code == http.StatusOK {
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s: invalid JSON %q: %v", path, w.Body.String(), err)
+		}
+	}
+	return w.Code, body
+}
+
+// TestExportRepositoryMatchesListRow pins the single-repository read to the
+// shape of the matching repositories JSONL line, with and without scans.
+func TestExportRepositoryMatchesListRow(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	scanned := db.Repository{URL: "https://github.com/example/scanned", Name: "scanned", FullName: "example/scanned", Owner: "example", Languages: "Go", Stars: 7, Metadata: "large metadata blob"}
+	s.DB.Create(&scanned)
+	deep := db.Scan{RepositoryID: scanned.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName, Commit: "abc123"}
+	s.DB.Create(&deep)
+	s.DB.Create(&db.Finding{ScanID: deep.ID, RepositoryID: scanned.ID, Title: "SSRF", Severity: sevHigh, Status: db.FindingNew})
+	unscanned := db.Repository{URL: "https://github.com/example/unscanned", Name: "unscanned"}
+	s.DB.Create(&unscanned)
+
+	r := httptest.NewRequest("GET", "/api/v1/repositories", nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	rows := readJSONL(t, w.Body.String())
+	if len(rows) != 2 {
+		t.Fatalf("got %d list rows, want 2", len(rows))
+	}
+	for _, row := range rows {
+		id := strconv.FormatFloat(row["id"].(float64), 'f', 0, 64)
+		code, single := getOperatorJSON(t, s, "/api/v1/repositories/"+id)
+		if code != http.StatusOK {
+			t.Fatalf("repository %s: status %d", id, code)
+		}
+		if !reflect.DeepEqual(single, row) {
+			t.Errorf("repository %s:\nsingle = %#v\nlist   = %#v", id, single, row)
+		}
+	}
+}
+
+// TestExportFindingMatchesListRow pins the single-finding read to the shape of
+// the matching findings JSONL line.
+func TestExportFindingMatchesListRow(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	seedFindings(t, s)
+
+	r := httptest.NewRequest("GET", "/api/v1/findings", nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	rows := readJSONL(t, w.Body.String())
+	if len(rows) != 3 {
+		t.Fatalf("got %d list rows, want 3", len(rows))
+	}
+	for _, row := range rows {
+		id := strconv.FormatFloat(row["id"].(float64), 'f', 0, 64)
+		code, single := getOperatorJSON(t, s, "/api/v1/findings/"+id)
+		if code != http.StatusOK {
+			t.Fatalf("finding %s: status %d", id, code)
+		}
+		if !reflect.DeepEqual(single, row) {
+			t.Errorf("finding %s:\nsingle = %#v\nlist   = %#v", id, single, row)
+		}
+	}
+}
+
+func TestExportSingleRowRejectsBadAndUnknownIDs(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	for _, kind := range []string{"repositories", "findings"} {
+		for _, tc := range []struct {
+			id   string
+			want int
+		}{
+			{"abc", http.StatusBadRequest},
+			{"0", http.StatusBadRequest},
+			{"-1", http.StatusBadRequest},
+			{"9999", http.StatusNotFound},
+		} {
+			if code, _ := getOperatorJSON(t, s, "/api/v1/"+kind+"/"+tc.id); code != tc.want {
+				t.Errorf("GET /api/v1/%s/%s: status %d, want %d", kind, tc.id, code, tc.want)
+			}
+		}
+	}
+}
+
+func TestExportSingleRowRejectsScanBearer(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo := seedFindings(t, s)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanRunning, SkillName: deepDiveSkillName, APIToken: "scan-bearer-token"}
+	s.DB.Create(&scan)
+	var finding db.Finding
+	if err := s.DB.Where("repository_id = ?", repo.ID).First(&finding).Error; err != nil {
+		t.Fatal(err)
+	}
+	// The same bearer is valid on the scan API, so the 401s below come from
+	// the operator boundary rather than from a dead token.
+	r := httptest.NewRequest("GET", "/api/repositories/"+strconv.FormatUint(uint64(repo.ID), 10), nil)
+	r.Host = testHost
+	r.Header.Set("Authorization", "Bearer "+scan.APIToken)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("scan API with the scan bearer: status %d, want 200. body=%s", w.Code, w.Body)
+	}
+
+	for _, path := range []string{
+		"/api/v1/repositories/" + strconv.FormatUint(uint64(repo.ID), 10),
+		"/api/v1/findings/" + strconv.FormatUint(uint64(finding.ID), 10),
+	} {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Host = testHost
+		r.Header.Set("Authorization", "Bearer "+scan.APIToken)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("%s with a scan bearer: status %d, want %d", path, w.Code, http.StatusUnauthorized)
+		}
+	}
+}
+
+func TestExportBundle_defaultOmitsMinimizedReproducer(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	src := seedRichFinding(t, s, "https://github.com/test/src4")
+	r := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(src.ID), 10)+"/findings?format=bundle", nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("export status %d: %s", w.Code, w.Body)
+	}
+	if strings.Contains(w.Body.String(), "minimized_reproducer") {
+		t.Error("default bundle carried minimized_reproducer, an include=all field")
+	}
+}
+
+func TestImportBundle_dropsInvalidMinimizedReproducer(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	src := seedRichFinding(t, s, "https://github.com/test/src3")
+
+	er := httptest.NewRequest("GET", "/api/v1/repositories/"+strconv.FormatUint(uint64(src.ID), 10)+"/findings?format=bundle&include=all", nil)
+	asOperator(er)
+	ew := httptest.NewRecorder()
+	s.Handler().ServeHTTP(ew, er)
+	if ew.Code != 200 {
+		t.Fatalf("export status %d: %s", ew.Code, ew.Body)
+	}
+	// An unclosed named fence fails poc.Validate.
+	valid, _ := json.Marshal(richMinimizedReproducer)
+	invalid, _ := json.Marshal("```sh filename=run.sh\n./crash")
+	bundle := strings.Replace(ew.Body.String(), string(valid), string(invalid), 1)
+	if bundle == ew.Body.String() {
+		t.Fatal("bundle did not carry the minimized reproducer")
+	}
+
+	ir := httptest.NewRequest("POST", "/api/v1/import?repo=https://github.com/test/dest3&revalidate=false", strings.NewReader(bundle))
+	asOperator(ir)
+	iw := httptest.NewRecorder()
+	s.Handler().ServeHTTP(iw, ir)
+	if iw.Code != 201 {
+		t.Fatalf("import status %d: %s", iw.Code, iw.Body)
+	}
+	var dest db.Repository
+	if err := s.DB.Where("url = ?", "https://github.com/test/dest3").First(&dest).Error; err != nil {
+		t.Fatalf("dest repo not created: %v", err)
+	}
+	var got db.Finding
+	if err := s.DB.Where("repository_id = ?", dest.ID).First(&got).Error; err != nil {
+		t.Fatalf("imported finding not found: %v", err)
+	}
+	if got.MinimizedReproducer != "" {
+		t.Errorf("invalid minimized_reproducer imported: %q", got.MinimizedReproducer)
+	}
+	if got.Mitigation != "Set safe_mode=true" {
+		t.Errorf("mitigation = %q, want the rest of the finding imported", got.Mitigation)
 	}
 }

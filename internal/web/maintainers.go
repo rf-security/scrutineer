@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -8,6 +9,27 @@ import (
 
 	"scrutineer/internal/db"
 )
+
+const maintainerRepositoryCountSQL = `(
+	SELECT COUNT(*)
+	FROM repository_maintainers rm_count
+	WHERE rm_count.maintainer_id = maintainers.id
+)`
+
+var maintainerFindingCountSQL = `(
+	SELECT COUNT(f.id)
+	FROM repository_maintainers rm_count
+	JOIN findings f ON f.repository_id = rm_count.repository_id
+	LEFT JOIN scans s ON s.id = f.scan_id
+	WHERE rm_count.maintainer_id = maintainers.id
+	  AND ` + aliasedFindingsScanFilter + `
+)`
+
+type maintainerListRow struct {
+	db.Maintainer
+	RepositoryCount int `gorm:"column:repository_count"`
+	FindingCount    int `gorm:"column:finding_count"`
+}
 
 func (s *Server) maintainersList(w http.ResponseWriter, r *http.Request) {
 	q := s.DB.Model(&db.Maintainer{})
@@ -18,13 +40,19 @@ func (s *Server) maintainersList(w http.ResponseWriter, r *http.Request) {
 	search := strings.TrimSpace(r.URL.Query().Get("q"))
 	if search != "" {
 		like := "%" + search + "%"
-		q = q.Where("login LIKE ? OR name LIKE ? OR email LIKE ? OR company LIKE ? OR notes LIKE ?",
+		q = q.Where("LOWER(login) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) OR LOWER(company) LIKE LOWER(?) OR LOWER(notes) LIKE LOWER(?)",
 			like, like, like, like, like)
 	}
 
 	const nameSort = "name"
 	sortCol, dir := splitSort(r.URL.Query().Get("sort"))
 	switch sortCol {
+	case "findings":
+		q = q.Order(orderByExpr(maintainerFindingCountSQL, dir, true)).
+			Order("CASE WHEN name = '' THEN 1 ELSE 0 END, name, login")
+	case "repos":
+		q = q.Order(orderByExpr(maintainerRepositoryCountSQL, dir, true)).
+			Order("CASE WHEN name = '' THEN 1 ELSE 0 END, name, login")
 	case "login":
 		q = q.Order(orderByExpr("login", dir, false))
 	case statusKey:
@@ -49,49 +77,17 @@ func (s *Server) maintainersList(w http.ResponseWriter, r *http.Request) {
 	q.Count(&total)
 	page := paginate(r, total)
 
-	var rows []db.Maintainer
-	q.Preload("Repositories").
-		Limit(perPage).Offset((page.N - 1) * perPage).Find(&rows)
-
-	// Batch-count findings across each maintainer's linked repositories
-	// in a single grouped query rather than one query per maintainer.
-	findingCounts := map[uint]int{}
-	if len(rows) > 0 {
-		ids := make([]uint, 0, len(rows))
-		for _, m := range rows {
-			ids = append(ids, m.ID)
-		}
-		type row struct {
-			MaintainerID uint
-			N            int
-		}
-		var counts []row
-		// LEFT JOIN scans so the COUNT only includes the findings the Findings
-		// tab shows — the LLM audits (security-deep-dive, vuln-scan) plus
-		// operator imports, via aliasedFindingsScanFilter. Scanner output
-		// (zizmor, semgrep) is per-repo lint noise and shouldn't drive
-		// maintainer routing.
-		s.DB.Raw(`
-			SELECT rm.maintainer_id, COUNT(f.id) AS n
-			FROM repository_maintainers rm
-			LEFT JOIN findings f ON f.repository_id = rm.repository_id
-			LEFT JOIN scans s ON s.id = f.scan_id
-			WHERE rm.maintainer_id IN ?
-			  AND `+aliasedFindingsScanFilter+`
-			GROUP BY rm.maintainer_id
-		`, ids, deepDiveSkillName, vulnScanSkillName, advisoryDeepDiveSkillName).Scan(&counts)
-		for _, c := range counts {
-			findingCounts[c.MaintainerID] = c.N
-		}
-	}
+	var rows []maintainerListRow
+	q.Select("maintainers.*, " + maintainerRepositoryCountSQL + " AS repository_count, " +
+		maintainerFindingCountSQL + " AS finding_count").
+		Limit(perPage).Offset((page.N - 1) * perPage).Scan(&rows)
 
 	s.render(w, r, "maintainers.html", map[string]any{
-		"Maintainers":   rows,
-		"Page":          page,
-		"Status":        status,
-		"Q":             search,
-		"Sort":          sort,
-		"FindingCounts": findingCounts,
+		"Maintainers": rows,
+		"Page":        page,
+		"Status":      status,
+		"Q":           search,
+		"Sort":        sort,
 	})
 }
 
@@ -108,6 +104,26 @@ func (s *Server) maintainerDoNotContact(w http.ResponseWriter, r *http.Request) 
 	if err := s.DB.Model(&db.Maintainer{}).Where("id = ?", m.ID).
 		Update("do_not_contact", value).Error; err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.redirect(w, r, fmt.Sprintf("/maintainers/%d", m.ID))
+}
+
+func (s *Server) maintainerUpdate(w http.ResponseWriter, r *http.Request) {
+	m, ok := loadByID[db.Maintainer](s, w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := db.UpdateMaintainerDetails(s.DB.WithContext(r.Context()), m.ID, r.PostForm); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, db.ErrInvalidMaintainerStatus) {
+			status = http.StatusUnprocessableEntity
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	s.redirect(w, r, fmt.Sprintf("/maintainers/%d", m.ID))
@@ -139,7 +155,12 @@ func (s *Server) maintainerShow(w http.ResponseWriter, r *http.Request) {
 			Order("id desc").Find(&findings)
 	}
 	reposByID := loadRepoMap(s.DB, findings, findingRepoID)
+	name := m.Name
+	if name == "" {
+		name = m.Login
+	}
 	s.render(w, r, "maintainer_show.html", map[string]any{
 		"M": m, "Findings": findings, "Repos": reposByID,
+		pageTitleKey: name,
 	})
 }

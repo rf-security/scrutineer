@@ -6,7 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"scrutineer/internal/coverage"
 	"scrutineer/internal/db"
+	"scrutineer/internal/feedbackpromotion"
+	"scrutineer/internal/reflection"
 )
 
 const materialThreatModelFileThreshold = 10
@@ -45,7 +48,20 @@ func (s *Server) autoUpdateThreatModel(scan *db.Scan) {
 		s.Log.Warn("threat-model update: invalid report", "scan", scan.ID, "err", err)
 		return
 	}
-	if err := s.DB.Model(&db.Repository{}).Where("id = ?", scan.RepositoryID).Update("threat_model", model).Error; err != nil {
+	if err := db.UpdateThreatModel(s.DB, scan.RepositoryID, func(previous string) (string, error) {
+		kept, err := reflection.Preserve(previous, model)
+		if err != nil {
+			return "", err
+		}
+		// Carry over only promotions whose decision is still eligible, so a
+		// reopened or superseded one leaves the stored contract here.
+		eligible, err := db.EligibleFeedbackReviewIDs(s.DB, scan.RepositoryID)
+		if err != nil {
+			return "", err
+		}
+		active := feedbackpromotion.Filter(previous, func(id uint) bool { return eligible[id] })
+		return feedbackpromotion.Preserve(active, kept)
+	}); err != nil {
 		s.markThreatModelUpdate(scan, "skipped_update_error", false, err.Error())
 		s.Log.Warn("threat-model update: save repository model", "scan", scan.ID, "repo", scan.RepositoryID, "err", err)
 		return
@@ -99,23 +115,29 @@ func materialThreatModelPath(paths ...string) (string, bool) {
 	return "", false
 }
 
+// markThreatModelUpdate records why the repository threat model was or was
+// not refreshed from this scan. It is a completeness statement about the
+// scan, so it lands inside the coverage record rather than beside it; a scan
+// staged by the worker already has a record here, and this merges into it
+// without disturbing the worker's own verdict.
 func (s *Server) markThreatModelUpdate(scan *db.Scan, state string, material bool, reason string) {
-	var coverage map[string]any
-	if err := json.Unmarshal([]byte(scan.Coverage), &coverage); err != nil || coverage == nil {
-		coverage = map[string]any{}
+	rec, _ := coverage.Parse(scan.Coverage)
+	rec.ThreatModel = &coverage.ThreatModelState{Update: state, Material: material, Reason: reason}
+	// Marshal defaults Completeness on its own copy, so a scan with no prior
+	// coverage would store "unknown" in the blob and leave the column empty.
+	// Default here instead, and both come from this one value.
+	if rec.Completeness == "" {
+		rec.Completeness = coverage.CompletenessUnknown
 	}
-	coverage["threat_model_update"] = state
-	coverage["threat_model_material"] = material
-	if reason != "" {
-		coverage["threat_model_update_reason"] = reason
-	}
-	b, err := json.Marshal(coverage)
+	raw, err := coverage.Marshal(rec)
 	if err != nil {
 		s.Log.Warn("threat-model update: marshal coverage", "scan", scan.ID, "err", err)
 		return
 	}
-	scan.Coverage = string(b)
-	if err := s.DB.Model(&db.Scan{}).Where("id = ?", scan.ID).Update("coverage", scan.Coverage).Error; err != nil {
+	scan.Coverage = raw
+	scan.Completeness = rec.Completeness
+	if err := s.DB.Model(&db.Scan{}).Where("id = ?", scan.ID).
+		Updates(map[string]any{"coverage": scan.Coverage, "completeness": scan.Completeness}).Error; err != nil {
 		s.Log.Warn("threat-model update: save coverage", "scan", scan.ID, "err", err)
 	}
 }

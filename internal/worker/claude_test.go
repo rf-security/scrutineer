@@ -11,6 +11,27 @@ import (
 	"scrutineer/internal/db"
 )
 
+// These test-only shims keep the pre-extraction argv assertions below working
+// as integration tests over SkillJob.toJob() + the module's Args()/Prompt().
+// They exist so a harness-module bump that changes argv shape or prompt bytes
+// fails an existing test rather than silently changing what operators see.
+//
+//nolint:unparam // maxTurns is always 0 in these tests; kept for signature parity
+func buildClaudeArgs(sj SkillJob, effort string, maxTurns int) []string {
+	return ClaudeHarness{}.Args(sj.toJob(effort, maxTurns, ""))
+}
+
+func buildSkillPrompt(name, outputFile string) string {
+	return ClaudeHarness{}.Prompt(SkillJob{Name: name, OutputFile: outputFile}.toJob("", 0, ""))
+}
+
+func buildResumePrompt(name, outputFile string) string {
+	sj := SkillJob{Name: name, OutputFile: outputFile, ResumeSessionID: "x"}
+	return ClaudeHarness{}.Prompt(sj.toJob("", 0, ""))
+}
+
+func claudeAccountErrorText(s string) string { return ClaudeHarness{}.AccountErrorText(s) }
+
 func TestBuildLoggedPrompt_includesActivationAndRenderedSkill(t *testing.T) {
 	skill := &db.Skill{
 		Name:        "metadata",
@@ -18,7 +39,7 @@ func TestBuildLoggedPrompt_includesActivationAndRenderedSkill(t *testing.T) {
 		Body:        "## Workspace\n\n- `./src` — the cloned repo.",
 		OutputFile:  "report.json",
 	}
-	got := buildLoggedPrompt(skill)
+	got := buildLoggedPrompt(skill, "claude")
 	for _, want := range []string{
 		buildSkillPrompt("metadata", "report.json"),
 		"--- SKILL.md ---",
@@ -30,6 +51,31 @@ func TestBuildLoggedPrompt_includesActivationAndRenderedSkill(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("logged prompt missing %q\nfull prompt:\n%s", want, got)
 		}
+	}
+}
+
+func TestBuildLoggedPrompt_usesBackendActivationPrompt(t *testing.T) {
+	skill := &db.Skill{
+		Name:        "metadata",
+		Description: "Identify the repository.",
+		OutputFile:  "report.json",
+	}
+	for _, tc := range []struct {
+		backend string
+		prefix  string
+	}{
+		{"codex", "Follow the instructions in ./skills/metadata/SKILL.md"},
+		{"opencode", "Follow the instructions in ./.opencode/skill/metadata/SKILL.md"},
+	} {
+		t.Run(tc.backend, func(t *testing.T) {
+			got := buildLoggedPrompt(skill, tc.backend)
+			if !strings.HasPrefix(got, tc.prefix) {
+				t.Errorf("logged prompt = %q, want prefix %q", got, tc.prefix)
+			}
+			if strings.HasPrefix(got, `Use the "metadata" skill`) {
+				t.Errorf("logged prompt uses claude activation wording: %q", got)
+			}
+		})
 	}
 }
 
@@ -51,7 +97,7 @@ func TestLocalClaude_RunSkill_rejectsProfileRequiringSkill(t *testing.T) {
 }
 
 func TestBuildClaudeArgs_NoAllowedTools(t *testing.T) {
-	sj := SkillJob{Name: "metadata", Model: "claude-opus-4-7", OutputFile: "report.json"}
+	sj := SkillJob{Name: "metadata", Model: "claude-opus-4-8", OutputFile: "report.json"}
 	args := buildClaudeArgs(sj, "", 0)
 
 	if got := flagValue(args, "--permission-mode"); got != "bypassPermissions" {
@@ -71,7 +117,7 @@ func TestBuildClaudeArgs_NoAllowedTools(t *testing.T) {
 func TestBuildClaudeArgs_AllowedTools(t *testing.T) {
 	sj := SkillJob{
 		Name:         "metadata",
-		Model:        "claude-sonnet-4-6",
+		Model:        "claude-sonnet-5",
 		OutputFile:   "report.json",
 		AllowedTools: "Read,Write,WebFetch",
 		MaxTurns:     50,
@@ -84,7 +130,7 @@ func TestBuildClaudeArgs_AllowedTools(t *testing.T) {
 	if got := flagValue(args, "--allowedTools"); got != "Read,Write,WebFetch,Skill" {
 		t.Errorf("allowedTools = %q, want Read,Write,WebFetch,Skill", got)
 	}
-	if got := flagValue(args, "--model"); got != "claude-sonnet-4-6" {
+	if got := flagValue(args, "--model"); got != "claude-sonnet-5" {
 		t.Errorf("model = %q", got)
 	}
 	if got := flagValue(args, "--effort"); got != "high" {
@@ -155,6 +201,9 @@ func TestBuildClaudeArgs_Resume(t *testing.T) {
 	// The deliverable still has to be restated so a resumed agent writes it.
 	if !strings.Contains(last, "report.json") {
 		t.Errorf("resume prompt %q should restate the output file", last)
+	}
+	if !strings.Contains(last, "validate-report") {
+		t.Errorf("resume prompt %q should restate schema validation", last)
 	}
 }
 
@@ -258,9 +307,7 @@ func TestLocalClaude_ResumeFallsBackToFresh(t *testing.T) {
 		"echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"num_turns\":1}'\n" +
 		"printf '{\"done\":true}' > report.json\n" +
 		"exit 0\n"
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeBin(t, bin, "claude", script)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	work := t.TempDir()
@@ -311,9 +358,7 @@ func TestLocalClaude_ResumePromptWithFreshPromptRestarts(t *testing.T) {
 		"echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fresh-sess\"}'\n" +
 		"echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"num_turns\":1}'\n" +
 		"exit 0\n"
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeBin(t, bin, "claude", script)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	work := t.TempDir()
@@ -359,9 +404,7 @@ func TestLocalClaude_ResumePromptDoesNotFallbackToFresh(t *testing.T) {
 		"echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fresh-sess\"}'\n" +
 		"echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"num_turns\":1}'\n" +
 		"exit 0\n"
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeBin(t, bin, "claude", script)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	work := t.TempDir()
@@ -379,7 +422,7 @@ func TestLocalClaude_ResumePromptDoesNotFallbackToFresh(t *testing.T) {
 	}
 	var sawNoFreshLog bool
 	res, err := LocalClaude{}.RunSkill(context.Background(), sj, func(e Event) {
-		if e.Kind == KindText && strings.Contains(e.Text, resumePromptNoFreshFallbackText) {
+		if e.Kind == KindText && strings.Contains(e.Text, "not restarting a resume prompt fresh") {
 			sawNoFreshLog = true
 		}
 	})
@@ -425,4 +468,78 @@ func flagValue(args []string, flag string) string {
 		}
 	}
 	return ""
+}
+
+func TestLocalClaude_RunSkill_rejectsScanEgressPolicy(t *testing.T) {
+	sj := SkillJob{Name: "plain", WorkRoot: t.TempDir(), SrcReady: true, EgressPolicy: "net"}
+	_, err := LocalClaude{}.RunSkill(context.Background(), sj, func(Event) { t.Error("local runner did work before refusing") })
+	if err == nil || !strings.Contains(err.Error(), `"net"`) || !strings.Contains(err.Error(), "local runner") {
+		t.Fatalf("err = %v, want a refusal naming the policy and the local runner", err)
+	}
+}
+
+// The local runner clears a previous invocation's output before it starts. A
+// resume that restored the partial report must keep it, or the resumed agent
+// finds it gone again, while a run without one still starts clean.
+func TestLocalClaude_KeepsRestoredReportOnResume(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1\"}'\n" +
+		"echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"num_turns\":1}'\n" +
+		"exit 0\n"
+	writeFakeBin(t, bin, "claude", script)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	const restored = `{"findings":[{"title":"partial"}]}`
+	for _, tc := range []struct {
+		name     string
+		restored string
+		want     string
+	}{
+		{"restored report kept", restored, restored},
+		{"stale output cleared", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(work, "src"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(work, "report.json"), []byte(restored), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sj := SkillJob{
+				Name: "deep", Model: "m", WorkRoot: work, SrcReady: true, OutputFile: "report.json",
+				ResumeSessionID: "sess-1", restoredReport: tc.restored,
+			}
+			res, err := LocalClaude{}.RunSkill(context.Background(), sj, func(Event) {})
+			if err != nil {
+				t.Fatalf("RunSkill: %v", err)
+			}
+			if res.Report != tc.want {
+				t.Errorf("Report = %q, want %q", res.Report, tc.want)
+			}
+		})
+	}
+}
+
+// TestAccountErrorSource_ignoresToolInput keeps agent-authored tool input,
+// such as a subagent prompt quoting a limit message, from pausing the account.
+func TestAccountErrorSource_ignoresToolInput(t *testing.T) {
+	const limit = "Claude usage limit reached. Your limit will reset later."
+	if got := claudeAccountErrorText(accountErrorSource(Event{Kind: KindTool, Tool: "Agent", Text: limit})); got != "" {
+		t.Errorf("tool input classified as an account error: %q", got)
+	}
+	if got := claudeAccountErrorText(accountErrorSource(Event{Kind: KindError, Text: limit})); got == "" {
+		t.Error("an error event with a limit message was not classified")
+	}
+
+	var state containerRunErrorState
+	state.observe(Event{Kind: KindTool, Tool: "Agent", Text: limit}, ClaudeHarness{}, "")
+	if state.accountText != "" {
+		t.Errorf("container observe classified tool input: %q", state.accountText)
+	}
+	state.observe(Event{Kind: KindError, Text: limit}, ClaudeHarness{}, "")
+	if state.accountText == "" {
+		t.Error("container observe missed an error event with a limit message")
+	}
 }

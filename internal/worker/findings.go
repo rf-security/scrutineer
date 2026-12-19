@@ -5,14 +5,122 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/findingnorm"
 )
 
 // ErrInvalidFinding marks a streamed finding the caller sent wrong: malformed
-// JSON or missing a required field. Handlers map it to a 4xx rather than 500.
+// JSON, a missing required field or placeholder evidence. Handlers map it to a
+// 4xx rather than 500.
 var ErrInvalidFinding = errors.New("invalid finding")
+
+// stubEvidenceMinRunes is the shortest trace, boundary or validation that counts as evidence.
+const stubEvidenceMinRunes = 20
+
+// isStubEvidence reports whether a finding's trace, boundary and validation
+// are all missing or too short to be evidence.
+func isStubEvidence(trace, boundary, validation string) bool {
+	for _, field := range []string{trace, boundary, validation} {
+		if utf8.RuneCountInString(strings.TrimSpace(field)) >= stubEvidenceMinRunes {
+			return false
+		}
+	}
+	return true
+}
+
+// schemaRequiresEvidence reports whether a skill schema's finding items require trace, boundary and validation together.
+func schemaRequiresEvidence(schemaJSON string) bool {
+	var root any
+	if json.Unmarshal([]byte(schemaJSON), &root) != nil {
+		return false
+	}
+	item, _ := schemaAt(root, "properties", "findings", "items").(map[string]any)
+	required, _ := item["required"].([]any)
+	return requiresAll(required, "trace", "boundary", "validation")
+}
+
+// maxSchemaRefHops bounds $ref chains so a cyclic schema cannot loop forever.
+const maxSchemaRefHops = 16
+
+// schemaAt walks keys from the schema root, following local $refs at each step.
+func schemaAt(root any, keys ...string) any {
+	node := derefSchema(root, root)
+	for _, key := range keys {
+		m, ok := node.(map[string]any)
+		if !ok {
+			return nil
+		}
+		node = derefSchema(root, m[key])
+	}
+	return node
+}
+
+func derefSchema(root, node any) any {
+	for range maxSchemaRefHops {
+		m, _ := node.(map[string]any)
+		ref, ok := m["$ref"].(string)
+		if !ok {
+			return node
+		}
+		ptr, local := strings.CutPrefix(ref, "#")
+		if !local {
+			return nil
+		}
+		node = jsonPointer(root, ptr)
+	}
+	return nil
+}
+
+func jsonPointer(root any, ptr string) any {
+	if ptr == "" {
+		return root
+	}
+	node := root
+	unescape := strings.NewReplacer("~1", "/", "~0", "~")
+	for _, tok := range strings.Split(strings.TrimPrefix(ptr, "/"), "/") {
+		tok = unescape.Replace(tok)
+		switch n := node.(type) {
+		case map[string]any:
+			node = n[tok]
+		case []any:
+			i, err := strconv.Atoi(tok)
+			if err != nil || i < 0 || i >= len(n) {
+				return nil
+			}
+			node = n[i]
+		default:
+			return nil
+		}
+	}
+	return node
+}
+
+func requiresAll(required []any, names ...string) bool {
+	for _, name := range names {
+		if !slices.Contains(required, any(name)) {
+			return false
+		}
+	}
+	return true
+}
+
+func dropStubFindings(findings []db.Finding, emit func(Event)) []db.Finding {
+	kept := findings[:0]
+	for _, f := range findings {
+		if !isStubEvidence(f.Trace, f.Boundary, f.Validation) {
+			kept = append(kept, f)
+		}
+	}
+	if dropped := len(findings) - len(kept); dropped > 0 {
+		emit(Event{Kind: KindText, Text: fmt.Sprintf("dropped %d finding(s) whose trace, boundary and validation are missing or placeholders", dropped)})
+	}
+	return kept
+}
 
 // PersistStreamedFinding records one finding emitted mid-scan into the
 // concurrent-finding log so sibling scans in the same ScanGroup can read it
@@ -21,6 +129,7 @@ var ErrInvalidFinding = errors.New("invalid finding")
 // reconciles against the streamed row instead of duplicating it. raw is a
 // single finding object in the report.json finding shape; the scan's identity
 // (id, repo, commit, sub-path) is stamped from scan, never trusted from raw.
+// A PoCCaptureError returns the saved finding alongside the capture warning.
 func (w *Worker) PersistStreamedFinding(scan *db.Scan, raw []byte) (*db.Finding, error) {
 	var sf scanFinding
 	if err := json.Unmarshal(raw, &sf); err != nil {
@@ -29,14 +138,24 @@ func (w *Worker) PersistStreamedFinding(scan *db.Scan, raw []byte) (*db.Finding,
 	if strings.TrimSpace(sf.Title) == "" || strings.TrimSpace(sf.Severity) == "" || strings.TrimSpace(sf.Location) == "" {
 		return nil, fmt.Errorf("%w: title, severity and location are required", ErrInvalidFinding)
 	}
-	f := sf.toFinding(scan.ID, scan.RepositoryID, scan.Commit, scan.SubPath)
+	if isStubEvidence(sf.Trace, sf.Boundary, sf.Validation) {
+		return nil, fmt.Errorf("%w: trace, boundary and validation are missing or placeholders; stream a finding only once its evidence is written", ErrInvalidFinding)
+	}
+	f := sf.toFinding(scan.ID, scan.RepositoryID, scan.Commit, scan.SubPath, scan.Model)
 	f.Fingerprint = db.FingerprintFinding(scan.SkillName, f.SubPath, f.CWE, f.Location, f.Title)
+	// A candidate's report is the only record of what it found.
+	if scan.IsCandidate() {
+		return &f, nil
+	}
 
 	srcDir := filepath.Join(w.scanWorkRoot(scan), "src")
 	f.VID = w.computeVID(srcDir, f.Locations)
 	f.Snippet = readSnippet(srcDir, f.Location)
 
 	if _, err := w.persistFinding(scan, &f); err != nil {
+		if _, ok := errors.AsType[*PoCCaptureError](err); ok {
+			return &f, err
+		}
 		return nil, err
 	}
 	return &f, nil
@@ -66,7 +185,14 @@ type scanFinding struct {
 	ReachChecked int      `json:"reach_checked"`
 	ReachExposed int      `json:"reach_exposed"`
 
+	// Identity of the bug independent of file layout (#1335).
+	Rule     string `json:"rule"`
+	Anchor   string `json:"anchor"`
+	Instance string `json:"instance"`
+
 	References []scanReference `json:"references"`
+
+	Summary string `json:"summary"`
 
 	// Per-step markdown (security-deep-dive schema)
 	Trace         string `json:"trace"`
@@ -81,8 +207,7 @@ type scanFinding struct {
 	// distinct from the siblings already filed under the same scan_group.
 	DupCheck string `json:"dup_check"`
 
-	// Legacy fields (old schema)
-	Summary string `json:"summary"`
+	// Legacy field (old schema)
 	Details string `json:"details"`
 }
 
@@ -102,10 +227,10 @@ func parseReport(raw []byte) (scanReport, error) {
 	return r, nil
 }
 
-func (r scanReport) toFindings(scanID, repoID uint, commit, subPath string) []db.Finding {
+func (r scanReport) toFindings(scanID, repoID uint, commit, subPath, model string) []db.Finding {
 	out := make([]db.Finding, 0, len(r.Findings))
 	for _, f := range r.Findings {
-		out = append(out, f.toFinding(scanID, repoID, commit, subPath))
+		out = append(out, f.toFinding(scanID, repoID, commit, subPath, model))
 	}
 	return out
 }
@@ -140,12 +265,13 @@ func validDiscoveredVia(via string) bool {
 	}
 }
 
-func (f scanFinding) toFinding(scanID, repoID uint, commit, subPath string) db.Finding {
+func (f scanFinding) toFinding(scanID, repoID uint, commit, subPath, model string) db.Finding {
 	return db.Finding{
 		ScanID:       scanID,
 		RepositoryID: repoID,
 		Commit:       commit,
 		SubPath:      subPath,
+		Model:        model,
 		FindingID:    f.ID,
 		Sinks:        strings.Join(f.Sinks, ", "),
 		Title:        f.Title,
@@ -157,6 +283,10 @@ func (f scanFinding) toFinding(scanID, repoID uint, commit, subPath string) db.F
 		Affected:     f.Affected,
 		Reachability: f.Reachability,
 		QualityTier:  f.QualityTier,
+		Rule:         findingnorm.Rule(f.Rule),
+		Anchor:       findingnorm.Anchor(f.Anchor),
+		Instance:     findingnorm.Instance(f.Instance),
+		Summary:      f.Summary,
 		Trace:        f.Trace,
 		Boundary:     f.Boundary,
 		Validation:   f.Validation,
@@ -168,13 +298,19 @@ func (f scanFinding) toFinding(scanID, repoID uint, commit, subPath string) db.F
 	}
 }
 
+// toReferences maps a report's references onto rows, keeping the first mention
+// of each URL. A skill listing one URL twice under different tags means one
+// reference, and (finding_id, url) is unique, so passing both through would
+// fail the insert that creates the finding.
 func toReferences(refs []scanReference) []db.FindingReference {
 	out := make([]db.FindingReference, 0, len(refs))
+	seen := make(map[string]bool, len(refs))
 	for _, r := range refs {
 		url := strings.TrimSpace(r.URL)
-		if url == "" {
+		if url == "" || seen[url] {
 			continue
 		}
+		seen[url] = true
 		out = append(out, db.FindingReference{
 			URL:     url,
 			Summary: strings.TrimSpace(r.Summary),

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.yaml.in/yaml/v4"
+
 	"scrutineer/internal/db"
 )
 
@@ -35,7 +37,7 @@ func seedFindingForAPI(t *testing.T, s *Server) (db.Finding, string, string) {
 func apiReq(t *testing.T, s *Server, method, path, token, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Authorization", "Bearer "+token)
 	if body != "" {
 		r.Header.Set("Content-Type", "application/json")
@@ -45,11 +47,48 @@ func apiReq(t *testing.T, s *Server, method, path, token, body string) *httptest
 	return w
 }
 
+// seedEarlierFindingForAPI creates a finding from a completed scan and a
+// separate running scan on the same repository. The running scan starts
+// repository-scoped; individual tests may bind it to the finding explicitly.
+func seedEarlierFindingForAPI(t *testing.T, s *Server) (db.Finding, db.Scan) {
+	t.Helper()
+	repo, running := seedRunningScan(t, s)
+	prior := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone}
+	if err := s.DB.Create(&prior).Error; err != nil {
+		t.Fatal(err)
+	}
+	f := db.Finding{ScanID: prior.ID, RepositoryID: repo.ID, Title: "earlier finding",
+		Severity: "High", Status: db.FindingNew}
+	if err := s.DB.Create(&f).Error; err != nil {
+		t.Fatal(err)
+	}
+	return f, running
+}
+
+func scopeAPITokenToFinding(t *testing.T, s *Server, token string, findingID uint) {
+	t.Helper()
+	if err := s.DB.Model(&db.Scan{}).Where("api_token = ?", token).
+		Update("finding_id", findingID).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedSiblingFindingForAPI(t *testing.T, s *Server, f db.Finding) db.Finding {
+	t.Helper()
+	sibling := db.Finding{ScanID: f.ScanID, RepositoryID: f.RepositoryID,
+		Title: "sibling finding", Severity: "High", Status: db.FindingNew}
+	if err := s.DB.Create(&sibling).Error; err != nil {
+		t.Fatal(err)
+	}
+	return sibling
+}
+
 func TestAPIPatchFinding(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	f, tok, otherTok := seedFindingForAPI(t, s)
 	path := fmt.Sprintf("/api/findings/%d", f.ID)
+	scopeAPITokenToFinding(t, s, tok, f.ID)
 
 	w := apiReq(t, s, "PATCH", path, tok,
 		`{"fields":{"severity":"Critical","cve_id":"CVE-2026-12345"},"by":"disclose"}`)
@@ -98,11 +137,217 @@ func TestAPIPatchFinding(t *testing.T) {
 	}
 }
 
+func TestApiPatchFinding_refusesForeignFindingStatus(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, scan := seedEarlierFindingForAPI(t, s)
+
+	w := apiReq(t, s, http.MethodPatch, fmt.Sprintf("/api/findings/%d", f.ID),
+		scan.APIToken, `{"fields":{"status":"reported"}}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body=%s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "scoped finding") {
+		t.Errorf("body does not name the finding-scope constraint: %s", w.Body)
+	}
+	var got db.Finding
+	if err := s.DB.First(&got, f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != db.FindingNew {
+		t.Fatalf("finding status = %q, want unchanged %q", got.Status, db.FindingNew)
+	}
+}
+
+func TestApiPatchFinding_refusesForeignFindingSeverity(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, scan := seedEarlierFindingForAPI(t, s)
+	sibling := seedSiblingFindingForAPI(t, s, f)
+	scopeAPITokenToFinding(t, s, scan.APIToken, sibling.ID)
+
+	w := apiReq(t, s, http.MethodPatch, fmt.Sprintf("/api/findings/%d", f.ID),
+		scan.APIToken, `{"fields":{"severity":"Low"}}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body=%s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), "scoped finding") {
+		t.Errorf("body does not name the finding-scope constraint: %s", w.Body)
+	}
+	var got db.Finding
+	if err := s.DB.First(&got, f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Severity != "High" {
+		t.Fatalf("finding severity = %q, want unchanged High", got.Severity)
+	}
+	var historyCount int64
+	if err := s.DB.Model(&db.FindingHistory{}).Where("finding_id = ?", f.ID).
+		Count(&historyCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if historyCount != 0 {
+		t.Fatalf("history rows = %d, want 0", historyCount)
+	}
+}
+
+func TestApiPatchFinding_allowsOwnFindingScopedStatus(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, scan := seedEarlierFindingForAPI(t, s)
+	if err := s.DB.Model(&scan).Update("finding_id", f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	w := apiReq(t, s, http.MethodPatch, fmt.Sprintf("/api/findings/%d", f.ID),
+		scan.APIToken, `{"fields":{"status":"reported"},"by":"report-upstream"}`)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204; body=%s", w.Code, w.Body)
+	}
+	var got db.Finding
+	if err := s.DB.First(&got, f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != db.FindingReported {
+		t.Fatalf("finding status = %q, want %q", got.Status, db.FindingReported)
+	}
+}
+
+func TestApiPatchFinding_refusesGateOwnedFields(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, tok, _ := seedFindingForAPI(t, s)
+	scopeAPITokenToFinding(t, s, tok, f.ID)
+	path := fmt.Sprintf("/api/findings/%d", f.ID)
+
+	spec := apiReq(t, s, "GET", "/api/openapi.yaml", tok, "")
+	if spec.Code != http.StatusOK {
+		t.Fatalf("fetch API contract: status = %d; body=%s", spec.Code, spec.Body)
+	}
+	var doc openAPIDoc
+	if err := yaml.Unmarshal(spec.Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	schema := openAPIRequestSchema(t, doc, "/findings/{id}", "patch")
+	properties := openAPIMap(t, schema["properties"], "finding PATCH properties")
+	fields := openAPIMap(t, properties["fields"], "finding PATCH fields")
+	allowedFields, ok := fields["description"].(string)
+	if !ok || allowedFields == "" {
+		t.Fatal("finding PATCH has no documented allowed fields")
+	}
+	for _, field := range []string{"suggested_fix", "suggested_fix_commit"} {
+		if strings.Contains(allowedFields, field) {
+			t.Errorf("API contract advertises forbidden field %s as writable", field)
+		}
+		body := fmt.Sprintf(`{"fields":{%q:"--- a/x\n+++ b/x\n"}}`, field)
+		w := apiReq(t, s, "PATCH", path, tok, body)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s via scan token: status = %d, want 403; body=%s", field, w.Code, w.Body)
+		}
+	}
+	var got db.Finding
+	if err := s.DB.First(&got, f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.SuggestedFix != "" || got.SuggestedFixCommit != "" {
+		t.Fatalf("gate-owned fields written despite 403: fix=%q commit=%q", got.SuggestedFix, got.SuggestedFixCommit)
+	}
+}
+
+func TestApiPatchFinding_refusesMinimizedReproducer(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, tok, _ := seedFindingForAPI(t, s)
+	scopeAPITokenToFinding(t, s, tok, f.ID)
+
+	body := `{"fields":{"minimized_reproducer":"` + "```sh filename=run.sh\\n./crash\\n```" + `"}}`
+	w := apiReq(t, s, http.MethodPatch, fmt.Sprintf("/api/findings/%d", f.ID), tok, body)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403; body=%s", w.Code, w.Body)
+	}
+	var got db.Finding
+	if err := s.DB.First(&got, f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.MinimizedReproducer != "" {
+		t.Fatalf("minimized_reproducer written despite 403: %q", got.MinimizedReproducer)
+	}
+
+	var doc openAPIDoc
+	if err := yaml.Unmarshal(apiReq(t, s, "GET", "/api/openapi.yaml", tok, "").Body.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	fields := openAPIMap(t, openAPIMap(t, openAPIRequestSchema(t, doc, "/findings/{id}", "patch")["properties"], "properties")["fields"], "fields")
+	if allowed, _ := fields["description"].(string); strings.Contains(allowed, "minimized_reproducer") {
+		t.Error("API contract advertises minimized_reproducer as writable")
+	}
+}
+
+func TestApiPatchFinding_refusesSuppressiveStatus(t *testing.T) {
+	for _, status := range []db.FindingLifecycle{db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity} {
+		for _, scope := range []string{"matching", "missing", "wrong"} {
+			t.Run(string(status)+"/"+scope, func(t *testing.T) {
+				s, done := newTestServer(t)
+				defer done()
+				f, scan := seedEarlierFindingForAPI(t, s)
+				switch scope {
+				case "matching":
+					scopeAPITokenToFinding(t, s, scan.APIToken, f.ID)
+				case "wrong":
+					sibling := seedSiblingFindingForAPI(t, s, f)
+					scopeAPITokenToFinding(t, s, scan.APIToken, sibling.ID)
+				}
+
+				body := fmt.Sprintf(`{"fields":{"status":%q}}`, status)
+				w := apiReq(t, s, http.MethodPatch, fmt.Sprintf("/api/findings/%d", f.ID),
+					scan.APIToken, body)
+				if w.Code != http.StatusForbidden {
+					t.Fatalf("status = %d, want 403; body=%s", w.Code, w.Body)
+				}
+				if !strings.Contains(w.Body.String(), "rejected") ||
+					!strings.Contains(w.Body.String(), "duplicate") ||
+					!strings.Contains(w.Body.String(), "not_security") {
+					t.Errorf("body does not name the suppressive-status constraint: %s", w.Body)
+				}
+				var got db.Finding
+				if err := s.DB.First(&got, f.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if got.Status != db.FindingNew {
+					t.Fatalf("finding status = %q, want unchanged %q", got.Status, db.FindingNew)
+				}
+			})
+		}
+	}
+}
+
+func TestApiPatchFinding_allowsRepoScopedReferences(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, scan := seedEarlierFindingForAPI(t, s)
+
+	w := apiReq(t, s, http.MethodPost,
+		fmt.Sprintf("/api/findings/%d/references", f.ID), scan.APIToken,
+		`{"url":"https://example.com/staging/1","tags":"staging-issue"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body=%s", w.Code, w.Body)
+	}
+	var count int64
+	if err := s.DB.Model(&db.FindingReference{}).Where("finding_id = ?", f.ID).
+		Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("reference rows = %d, want 1", count)
+	}
+}
+
 func TestAPIPatchFindingAtomicRollback(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	f, tok, _ := seedFindingForAPI(t, s)
 	path := fmt.Sprintf("/api/findings/%d", f.ID)
+	scopeAPITokenToFinding(t, s, tok, f.ID)
 
 	w := apiReq(t, s, "PATCH", path, tok,
 		`{"fields":{"cve_id":"CVE-2026-12345","ghsa_id":"not-a-ghsa"},"by":"disclose"}`)
@@ -127,6 +372,7 @@ func TestAPIPatchFindingCVSSSyncsInsideTransaction(t *testing.T) {
 	defer done()
 	f, tok, _ := seedFindingForAPI(t, s)
 	path := fmt.Sprintf("/api/findings/%d", f.ID)
+	scopeAPITokenToFinding(t, s, tok, f.ID)
 	const vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 
 	w := apiReq(t, s, "PATCH", path, tok,
@@ -263,6 +509,88 @@ func TestAPISetFindingLabels(t *testing.T) {
 	}
 }
 
+// A body that omits labels, or sends null, must not be read as "replace with
+// the empty set": that let a malformed request silently wipe analyst-set
+// labels and still answer 204 (#710). A present array still clears.
+func TestAPISetFindingLabels_rejectsMissingLabelsArray(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, tok, _ := seedFindingForAPI(t, s)
+	path := fmt.Sprintf("/api/findings/%d/labels", f.ID)
+
+	if w := apiReq(t, s, "PUT", path, tok, `{"labels":["wontfix","needs-info"]}`); w.Code != http.StatusNoContent {
+		t.Fatalf("seed labels: status = %d, want 204; body=%s", w.Code, w.Body)
+	}
+
+	for _, body := range []string{`{}`, `{"labels":null}`, `{"other":"field"}`} {
+		w := apiReq(t, s, "PUT", path, tok, body)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("PUT %s: status = %d, want 400", body, w.Code)
+		}
+		var got db.Finding
+		s.DB.Preload("Labels").First(&got, f.ID)
+		if len(got.Labels) != 2 {
+			t.Errorf("PUT %s cleared labels: have %d, want the 2 already set", body, len(got.Labels))
+		}
+	}
+
+	// The explicit clear-all still works, so the fix does not cost the caller
+	// the one way it had to empty the set.
+	if w := apiReq(t, s, "PUT", path, tok, `{"labels":[]}`); w.Code != http.StatusNoContent {
+		t.Fatalf("explicit clear: status = %d, want 204; body=%s", w.Code, w.Body)
+	}
+	var got db.Finding
+	s.DB.Preload("Labels").First(&got, f.ID)
+	if len(got.Labels) != 0 {
+		t.Errorf("labels after explicit clear = %+v, want 0", got.Labels)
+	}
+}
+
+// Blank and whitespace-only names are trimmed and skipped by
+// db.SetFindingLabels, so an array of nothing but blanks reaches the
+// association layer as the empty set and clears the finding. That is existing
+// behaviour and #710 deliberately leaves it alone; it is pinned here so the
+// handler comment and the OpenAPI description cannot drift away from what the
+// code actually does.
+func TestAPISetFindingLabels_blankNamesAreIgnored(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, tok, _ := seedFindingForAPI(t, s)
+	path := fmt.Sprintf("/api/findings/%d/labels", f.ID)
+
+	seed := func(t *testing.T) {
+		t.Helper()
+		if w := apiReq(t, s, "PUT", path, tok, `{"labels":["wontfix","needs-info"]}`); w.Code != http.StatusNoContent {
+			t.Fatalf("seed labels: status = %d, want 204; body=%s", w.Code, w.Body)
+		}
+	}
+
+	for _, body := range []string{`{"labels":[""]}`, `{"labels":[" "]}`, `{"labels":["  ","\t"]}`} {
+		seed(t)
+		w := apiReq(t, s, "PUT", path, tok, body)
+		if w.Code != http.StatusNoContent {
+			t.Errorf("PUT %s: status = %d, want 204", body, w.Code)
+		}
+		var got db.Finding
+		s.DB.Preload("Labels").First(&got, f.ID)
+		if len(got.Labels) != 0 {
+			t.Errorf("PUT %s: labels = %+v, want the blank names ignored and the set cleared", body, got.Labels)
+		}
+	}
+
+	// A blank name alongside a real one is dropped without taking the real
+	// one with it, so this is a trim-and-skip rule and not "any blank clears".
+	seed(t)
+	if w := apiReq(t, s, "PUT", path, tok, `{"labels":[" ","triage"]}`); w.Code != http.StatusNoContent {
+		t.Fatalf("mixed blank and real: status = %d, want 204; body=%s", w.Code, w.Body)
+	}
+	var got db.Finding
+	s.DB.Preload("Labels").First(&got, f.ID)
+	if len(got.Labels) != 1 || got.Labels[0].Name != "triage" {
+		t.Errorf("labels = %+v, want only triage", got.Labels)
+	}
+}
+
 func TestAPIListFindingHistory(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
@@ -289,7 +617,7 @@ func TestSourceFromRequest(t *testing.T) {
 
 	mk := func(tok string) *http.Request {
 		r := httptest.NewRequest("GET", "/api/findings/1", nil)
-		r.Host = testHost
+		asOperator(r)
 		r.Header.Set("Authorization", "Bearer "+tok)
 		return r
 	}
@@ -317,4 +645,44 @@ func sourceForToken(t *testing.T, s *Server, r *http.Request) db.FindingSource {
 	}))
 	h.ServeHTTP(httptest.NewRecorder(), r)
 	return got
+}
+
+func TestAPIRecordFindingSubmission(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f, tok, otherTok := seedFindingForAPI(t, s)
+	path := fmt.Sprintf("/api/findings/%d/submissions", f.ID)
+	body := `{"channel":"pvr","endpoint":"https://api.github.com/repos/acme/widget/security-advisories/reports",` +
+		`"external_id":"GHSA-abcd-efgh-ijkl","url":"https://github.com/acme/widget/security/advisories/GHSA-abcd-efgh-ijkl",` +
+		`"summary":"PVR report GHSA-abcd-efgh-ijkl on acme/widget","actor":"report-upstream",` +
+		`"body":"Filed PVR report GHSA-abcd-efgh-ijkl on acme/widget.","request":{"summary":"Command injection","description":"full text"},"response":{"ghsa_id":"GHSA-abcd-efgh-ijkl"}}`
+
+	if w := apiReq(t, s, "POST", path, tok, body); w.Code != http.StatusForbidden {
+		t.Fatalf("unscoped scan: status = %d, want 403", w.Code)
+	}
+	scopeAPITokenToFinding(t, s, tok, f.ID)
+	if w := apiReq(t, s, "POST", path, otherTok, body); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-repo: status = %d, want 403", w.Code)
+	}
+	if w := apiReq(t, s, "POST", path, tok, strings.Replace(body, `"pvr"`, `"vince"`, 1)); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("vince channel: status = %d, want 422", w.Code)
+	}
+	w := apiReq(t, s, "POST", path, tok, body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d: %s", w.Code, w.Body)
+	}
+	submissions, err := db.FindingDisclosureSubmissions(s.DB, f.ID, db.DisclosureChannelPVR)
+	if err != nil || len(submissions) != 1 || submissions[0].ExternalID != "GHSA-abcd-efgh-ijkl" ||
+		!strings.Contains(submissions[0].Request, "full text") || !strings.Contains(submissions[0].Response, "GHSA-abcd-efgh-ijkl") {
+		t.Fatalf("submissions = %+v, err = %v", submissions, err)
+	}
+	var got db.Finding
+	s.DB.First(&got, f.ID)
+	var refs, comms, events int64
+	s.DB.Model(&db.FindingReference{}).Where("finding_id = ? AND tags = ?", f.ID, "ghsa-upstream").Count(&refs)
+	s.DB.Model(&db.FindingCommunication{}).Where("finding_id = ? AND channel = ?", f.ID, "ghsa").Count(&comms)
+	s.DB.Model(&db.AuditEvent{}).Where("kind = ?", db.AuditEventDisclosurePVRSubmitted).Count(&events)
+	if got.Status != db.FindingReported || refs != 1 || comms != 1 || events != 1 {
+		t.Fatalf("status=%s refs=%d comms=%d events=%d", got.Status, refs, comms, events)
+	}
 }

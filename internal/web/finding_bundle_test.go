@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -65,7 +66,7 @@ func setUpBundleFinding(t *testing.T, s *Server, withPatch bool) *db.Finding {
 	return &f
 }
 
-func seedBundleDependent(t *testing.T, s *Server, repoID uint) {
+func seedBundleDependent(t *testing.T, s *Server, repoID uint) db.Dependent {
 	t.Helper()
 	dep := db.Dependent{
 		RepositoryID:   repoID,
@@ -76,6 +77,7 @@ func seedBundleDependent(t *testing.T, s *Server, repoID uint) {
 		DependentRepos: 10,
 	}
 	s.DB.Create(&dep)
+	return dep
 }
 
 func TestFindingBundle_containsManifestAndExports(t *testing.T) {
@@ -86,7 +88,7 @@ func TestFindingBundle_containsManifestAndExports(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodGet,
 		"/findings/"+strconv.Itoa(int(f.ID))+"/bundle.tar.gz", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
@@ -132,7 +134,7 @@ func TestFindingBundle_containsManifestAndExports(t *testing.T) {
 	// they hit the same builder, so the bytes should match exactly.
 	osvReq := httptest.NewRequest(http.MethodGet,
 		"/findings/"+strconv.Itoa(int(f.ID))+"/osv.json", nil)
-	osvReq.Host = "127.0.0.1:8080"
+	asOperator(osvReq)
 	osvRec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(osvRec, osvReq)
 	if !bytes.Equal(files["osv.json"], osvRec.Body.Bytes()) {
@@ -147,7 +149,7 @@ func TestFindingBundle_omitsCSAFWhenNoDependents(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodGet,
 		"/findings/"+strconv.Itoa(int(f.ID))+"/bundle.tar.gz", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
@@ -174,7 +176,7 @@ func TestFindingBundle_skipsPatchWhenAbsent(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodGet,
 		"/findings/"+strconv.Itoa(int(f.ID))+"/bundle.tar.gz", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
@@ -200,7 +202,7 @@ func TestFindingBundle_rejectsDuplicate(t *testing.T) {
 
 	r := httptest.NewRequest(http.MethodGet,
 		"/findings/"+strconv.Itoa(int(f.ID))+"/bundle.tar.gz", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusGone {
@@ -212,7 +214,7 @@ func TestFindingBundle_notFoundReturns404(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
 	r := httptest.NewRequest(http.MethodGet, "/findings/99999/bundle.tar.gz", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusNotFound {
@@ -234,4 +236,22 @@ func keys[V any](m map[string]V) []string {
 var _ = func(s *Server, w http.ResponseWriter, r *http.Request) {
 	s.findingBundleDownload(w, r)
 	_ = strings.TrimSpace("")
+}
+
+func TestFindingBundle_failsOnDependentLookupError(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f := setUpBundleFinding(t, s, false)
+	dep := seedBundleDependent(t, s, f.RepositoryID)
+	s.DB.Create(&db.FindingDependent{FindingID: f.ID, DependentID: dep.ID, Status: db.ExposureKnownAffected})
+	failQueries(t, s, dependentRowsQuery, errors.New("database unavailable"))
+
+	r := httptest.NewRequest(http.MethodGet,
+		"/findings/"+strconv.Itoa(int(f.ID))+"/bundle.tar.gz", nil)
+	asOperator(r)
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "load dependents:") {
+		t.Fatalf("status = %d, want 500 with a dependents error; body=%q", w.Code, w.Body)
+	}
 }

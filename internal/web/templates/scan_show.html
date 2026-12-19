@@ -3,19 +3,21 @@
 {{template "crumbs" (crumbs
   "Repositories" "/"
   .Repository.Name (printf "/repositories/%d" .Repository.ID)
-  (printf "scan #%d" .ID) "")}}
+  (printf "Scan #%d" .ID) "")}}
 
 <div class="flex items-start justify-between gap-4 mb-6">
   <h2 class="text-2xl font-semibold flex items-center gap-3">
     {{if .SkillName}}{{if .SkillID}}<a href="/skills/{{.SkillID}}">{{.SkillName}}</a>{{else}}{{.SkillName}}{{end}}{{else}}{{.Kind}}{{end}} / scan #{{.ID}}
     {{template "status-badge" (status .Status)}}
     {{if .MaxTurnsHit}}<span class="badge-outline"><i data-lucide="timer-off"></i> max turns</span>{{end}}
+    {{if .CostCapped}}<span class="badge-outline"><i data-lucide="circle-dollar-sign"></i> cost cap</span>{{end}}
     {{if .RefusalAuditWarning}}<span class="badge-outline"><i data-lucide="triangle-alert"></i> analysis incomplete</span>{{end}}
+    {{if .IsCandidate}}<span class="badge-outline">Candidate</span>{{end}}
   </h2>
   {{if and (eq .Kind "skill") .SkillID}}
     <div class="flex items-center gap-2">
-      {{if .HasExportableReport}}
-      <a href="/scans/{{.ID}}/report.md" class="btn-outline" download>
+      {{if $.CanExportReport}}
+      <a href="/scans/{{.ID}}/report.md" class="btn-outline" download="{{scanReportFilename .}}">
         <i data-lucide="download"></i> Export as markdown
       </a>
       {{end}}
@@ -27,68 +29,126 @@
       {{else if eq (status .Status) "paused"}}
       <form method="post" action="/scans/{{.ID}}/resume"
             hx-post="/scans/{{.ID}}/resume" hx-swap="none">
-        <button type="submit" class="btn-outline"><i data-lucide="play"></i> Resume</button>
+        <button type="submit" class="btn-outline" data-model-job data-tooltip="Starts a model scan and uses tokens."><i data-lucide="play"></i> Resume {{template "model_job_marker"}}</button>
       </form>
       {{else}}
       <form method="post" action="/scans/{{.ID}}/retry"
             hx-post="/scans/{{.ID}}/retry" hx-swap="none">
-        <button type="submit" class="btn-outline"><i data-lucide="refresh-cw"></i> Retry</button>
+        <button type="submit" class="btn-outline" data-model-job data-tooltip="Starts a model scan and uses tokens."><i data-lucide="refresh-cw"></i> Retry {{template "model_job_marker"}}</button>
       </form>
       {{end}}
     </div>
-  {{else if .HasExportableReport}}
-    <a href="/scans/{{.ID}}/report.md" class="btn-outline" download>
+  {{else if $.CanExportReport}}
+    <a href="/scans/{{.ID}}/report.md" class="btn-outline" download="{{scanReportFilename .}}">
       <i data-lucide="download"></i> Export as markdown
     </a>
   {{end}}
 </div>
 
+{{with .VerificationFeedback}}
+<section class="border-b py-4 mb-4">
+  <h3 class="text-sm font-medium mb-2">Verification feedback</h3>
+  <pre class="text-sm whitespace-pre-wrap break-words font-sans">{{.}}</pre>
+</section>
+{{end}}
+
+{{if eq .SkillName "investigate"}}
+{{with .ImportPayload}}
+<details class="border-b py-4 mb-4">
+  <summary class="cursor-pointer text-sm font-medium">Submitted report</summary>
+  <pre class="text-sm whitespace-pre-wrap break-words font-sans mt-2">{{printf "%s" .}}</pre>
+</details>
+{{end}}
+{{end}}
+
 <dl class="grid grid-cols-2 sm:grid-cols-5 gap-4 mb-6 text-sm">
   <div>
-    <dt class="text-muted-foreground">Model</dt>
+    <dt class="text-muted-foreground font-semibold">Subpath</dt>
+    <dd><code>{{if .SubPath}}{{.SubPath}}{{else}}root{{end}}</code></dd>
+  </div>
+  <div>
+    <dt class="text-muted-foreground font-semibold">Runner profile</dt>
+    <dd>{{if .Profile}}{{.Profile}}{{else if eq (status .Status) "queued"}}Automatic{{else}}Not recorded{{end}}</dd>
+  </div>
+  {{if .EgressPolicy}}<div>
+    <dt class="text-muted-foreground font-semibold">Egress policy</dt>
+    <dd><code>{{.EgressPolicy}}</code></dd>
+  </div>{{end}}
+  {{with focus .}}{{if .Name}}
+  <div class="sm:col-span-3">
+    <dt class="text-muted-foreground font-semibold">Focus area</dt>
+    <dd>{{template "focus-tag" .}}</dd>
+    {{if .Paths}}<dd><code class="break-words">{{.Paths}}</code></dd>{{end}}
+    {{if .Surface}}<dd>{{.Surface}}</dd>{{end}}
+  </div>
+  {{end}}{{end}}
+  <div>
+    <dt class="text-muted-foreground font-semibold">Model</dt>
     <dd>{{if .Model}}{{.Model}}{{else}}-{{end}}</dd>
   </div>
   {{if .Ref}}<div>
-    <dt class="text-muted-foreground">Ref</dt>
+    <dt class="text-muted-foreground font-semibold">Ref</dt>
     <dd>{{.Ref}}</dd>
   </div>{{end}}
   {{if eq .RescanMode "diff"}}<div>
-    <dt class="text-muted-foreground">Mode</dt>
+    <dt class="text-muted-foreground font-semibold">Mode</dt>
     <dd>diff rescan</dd>
   </div>{{end}}
   {{if .DiffBaseCommit}}<div>
-    <dt class="text-muted-foreground">Diff base</dt>
+    <dt class="text-muted-foreground font-semibold">Diff base</dt>
     <dd><code>{{short .DiffBaseCommit}}</code></dd>
   </div>{{end}}
   <div>
-    <dt class="text-muted-foreground">Commit</dt>
+    <dt class="text-muted-foreground font-semibold">Commit</dt>
     <dd><code>{{if .Commit}}{{short .Commit}}{{else}}-{{end}}</code></dd>
   </div>
   <div>
-    <dt class="text-muted-foreground">Started</dt>
+    <dt class="text-muted-foreground font-semibold">Started</dt>
     <dd>{{if .StartedAt}}{{since .StartedAt}}{{else}}-{{end}}</dd>
   </div>
   <div>
-    <dt class="text-muted-foreground">Duration</dt>
+    <dt class="text-muted-foreground font-semibold">Duration</dt>
     <dd>{{if .FinishedAt}}{{dur .Duration}}{{else}}-{{end}}</dd>
   </div>
   <div>
-    <dt class="text-muted-foreground">Turns</dt>
+    <dt class="text-muted-foreground font-semibold">Turns</dt>
     <dd>{{if .Turns}}{{.Turns}}{{else}}-{{end}}</dd>
   </div>
   <div>
-    <dt class="text-muted-foreground">Cost</dt>
-    <dd>{{if gt .CostUSD 0.0}}{{usd .CostUSD}}{{else}}-{{end}}</dd>
+    <dt class="text-muted-foreground font-semibold">Cost</dt>
+    <dd>{{template "scan-cost" .}}</dd>
   </div>
+  {{if gt .MaxCostUSD 0.0}}
+  <div>
+    <dt class="text-muted-foreground font-semibold">Cost cap</dt>
+    <dd>{{usd .MaxCostUSD}}</dd>
+  </div>
+  {{end}}
+  {{if gt $.GroupCostCap 0.0}}
+  <div>
+    <dt class="text-muted-foreground">Group cost cap</dt>
+    <dd>{{usd $.GroupCostCap}} ({{usd $.GroupSpend}} spent)</dd>
+  </div>
+  {{end}}
   {{if .SkillName}}
   <div>
-    <dt class="text-muted-foreground">Skill</dt>
+    <dt class="text-muted-foreground font-semibold">Skill</dt>
     <dd>{{if .SkillID}}<a href="/skills/{{.SkillID}}">{{.SkillName}}</a>{{else}}{{.SkillName}}{{end}}</dd>
+  </div>
+  {{end}}
+  {{if .IsCandidate}}
+  <div>
+    <dt class="text-muted-foreground font-semibold">Experiment</dt>
+    <dd><code>{{.CandidateExperiment}}</code></dd>
+  </div>
+  <div>
+    <dt class="text-muted-foreground font-semibold">Baseline scan</dt>
+    <dd><a href="/scans/{{.CandidateOfScanID}}">#{{.CandidateOfScanID}}</a></dd>
   </div>
   {{end}}
   {{if .SkillsRepoSHA}}
   <div>
-    <dt class="text-muted-foreground">Skills repo</dt>
+    <dt class="text-muted-foreground font-semibold">Skills repo</dt>
     <dd><code>{{short .SkillsRepoSHA}}</code></dd>
   </div>
   {{end}}
@@ -163,11 +223,65 @@
   </div>
 {{end}}
 
+{{if .CostCapped}}
+  <div class="alert mb-6">
+    <i data-lucide="circle-dollar-sign"></i>
+    {{if or (le .MaxCostUSD 0.0) (lt .CostUSD .MaxCostUSD)}}
+    <section>This scan stopped early with partial output because its group reached the group cost cap of {{usd $.GroupCostCap}}. A retry stays within the same group cap.</section>
+    {{else}}
+    <section>This scan reached its cost cap of {{usd .MaxCostUSD}} and stopped early with partial output. Retry resumes the saved session with a fresh budget.</section>
+    {{end}}
+  </div>
+{{end}}
+
 {{if .RefusalAuditWarning}}
   <div class="alert mb-6">
     <i data-lucide="triangle-alert"></i>
     <section>The deep-dive reported refused or skipped analysis. Review the refusal audit before treating coverage as complete.</section>
   </div>
+{{end}}
+
+{{with $.DisclosureReviewID}}
+  <div class="alert mb-6">
+    <i data-lucide="circle-check"></i>
+    <section>
+      <strong>Disclosure draft generated</strong>
+      <p>The saved draft is ready for analyst review and editing.</p>
+      <a href="/findings/{{.}}#disclosure" class="btn-sm mt-1">Review disclosure</a>
+    </section>
+  </div>
+{{end}}
+
+{{with $.Comparison}}
+<section class="card p-4 mb-6" id="comparison">
+  <h3 class="text-base font-semibold mb-3">Comparison with the baseline</h3>
+  {{if .Mismatches}}
+  <div class="alert mb-3">
+    <i data-lucide="triangle-alert"></i>
+    <section>Not comparable, so left out of the experiment totals: {{range $i, $m := .Mismatches}}{{if $i}}, {{end}}{{$m}}{{end}}.</section>
+  </div>
+  {{end}}
+  {{with .Unavailable}}<p class="text-sm text-muted-foreground mb-3">Unavailable inputs: {{range $i, $u := .}}{{if $i}}, {{end}}{{$u}}{{end}}.</p>{{end}}
+  <table class="table w-full mb-4">
+    <thead><tr><th></th><th>Baseline</th><th>Candidate (attempts: {{len .Attempts}})</th></tr></thead>
+    <tbody>
+      <tr><td>Cost</td><td>{{(index .Cost 0).Format "$%.2f"}}</td><td>{{(index .Cost 1).Format "$%.2f"}}</td></tr>
+      <tr><td>Tokens</td><td>{{(index .Tokens 0).Format "%.0f"}}</td><td>{{(index .Tokens 1).Format "%.0f"}}</td></tr>
+      <tr><td>Turns</td><td>{{(index .Turns 0).Format "%.0f"}}</td><td>{{(index .Turns 1).Format "%.0f"}}</td></tr>
+      <tr><td>Duration</td><td>{{(index .Seconds 0).Format "%.0fs"}}</td><td>{{(index .Seconds 1).Format "%.0fs"}}</td></tr>
+      <tr><td>Failed attempts</td><td></td><td>{{.FailedAttempts}}</td></tr>
+      <tr><td>Analyst actions</td><td>{{(index .Effort 0).Format "%.0f"}}</td><td>{{(index .Effort 1).Format "%.0f"}}</td></tr>
+      <tr><td>Analyst time</td><td>unavailable: not recorded</td><td>unavailable: not recorded</td></tr>
+    </tbody>
+  </table>
+  {{if .FindingsWhy}}
+  <p class="text-sm">Findings unavailable: {{.FindingsWhy}}.</p>
+  {{else}}
+  {{template "comparison-rows" (dict "Title" "Found by both" "Rows" .Both "ScanID" $.Scan.ID)}}
+  {{template "comparison-rows" (dict "Title" "Only the baseline" "Rows" .BaselineOnly "ScanID" $.Scan.ID)}}
+  {{template "comparison-rows" (dict "Title" "Only the candidate" "Rows" .CandidateOnly "ScanID" $.Scan.ID)}}
+  {{end}}
+</section>
 {{end}}
 
 {{$live := and (not .Status.Terminal) (ne (status .Status) "paused")}}
@@ -182,6 +296,16 @@
   </nav>
 
   <div role="tabpanel" id="p1" aria-labelledby="t1" {{if ne $default 1}}hidden{{end}}>
+    {{with $.Investigation}}
+      <p class="whitespace-pre-wrap mb-4">{{.Notes}}</p>
+      {{range .Assessments}}
+      <section class="border-b py-4 mb-4">
+        <h3 class="font-medium">{{.Claim}}</h3>
+        <p class="text-sm my-2">Outcome: {{.Outcome}}</p>
+        <p class="whitespace-pre-wrap text-sm">{{.Evidence}}</p>
+      </section>
+      {{end}}
+    {{end}}
     {{if .Findings}}
       <table class="table table-fixed w-full mb-4">
         <thead><tr>
@@ -192,15 +316,15 @@
         {{range .Findings}}
           <tr id="finding-{{.ID}}">
             <td>{{template "severity-badge" .Severity}}</td>
-            <td class="min-w-0 whitespace-normal">
+            <td class="min-w-0">
               <a href="/findings/{{.ID}}" class="font-medium">{{.Title}}</a>
-              <div class="text-xs text-muted-foreground line-clamp-2">{{.Summary}}</div>
+              {{template "finding-summary" (dict "Text" .Excerpt "Class" "text-xs text-muted-foreground line-clamp-2")}}
             </td>
             <td>{{template "finding-status" (fstatus .Status)}}</td>
             <td class="text-muted-foreground">
-              {{if .CWE}}<span data-tooltip="{{cwename .CWE}}">{{with cwecatid .CWE}}<span class="text-muted-foreground">{{.}} ›</span> {{end}}{{.CWE}}</span>{{end}}
+              {{template "cwe-cell" .CWE}}
             </td>
-            <td class="whitespace-normal">{{template "loc-link" (dict "RepoID" $.Scan.Repository.ID "Commit" $.Scan.Commit "Location" .Location "Extra" .ExtraLocationCount)}}</td>
+            <td>{{template "loc-link" (dict "RepoID" $.Scan.Repository.ID "Commit" $.Scan.Commit "Location" .Location "Extra" .ExtraLocationCount)}}</td>
           </tr>
         {{end}}
         </tbody>
@@ -243,3 +367,38 @@
 </div>
 {{end}}
 {{template "foot" .}}
+
+{{define "comparison-rows"}}
+<h4 class="text-sm font-medium mt-4 mb-2">{{.Title}} ({{len .Rows}})</h4>
+{{if .Rows}}
+<table class="table w-full">
+  <thead><tr><th>Title</th><th class="w-28">Baseline</th><th class="w-28">Candidate</th><th class="w-36">Verdict</th><th></th></tr></thead>
+  <tbody>
+  {{range .Rows}}
+    <tr>
+      <td class="whitespace-normal">{{with .Candidate}}{{.Title}}{{else}}{{.Baseline.Title}}{{end}}{{with .CanonicalID}} <a href="/findings/{{.}}">finding #{{.}}</a>{{end}}</td>
+      <td>{{with .Baseline}}{{template "severity-badge" .Severity}}{{end}}</td>
+      <td>{{with .Candidate}}{{template "severity-badge" .Severity}}{{end}}{{if .SeverityDiffers}} <span class="text-xs text-muted-foreground">severity differs</span>{{end}}</td>
+      <td class="whitespace-normal">{{.Verdict}}{{with .Assessment}}{{with .Note}}<div class="text-xs text-muted-foreground">{{.}}</div>{{end}}{{with .By}}<div class="text-xs text-muted-foreground">by {{.}}</div>{{end}}{{end}}</td>
+      <td>
+        {{if and (not .Baseline) (not .CanonicalID)}}{{$a := .Assessment}}
+        <form method="post" action="/experiments/assessments" hx-post="/experiments/assessments" hx-swap="none" class="flex items-center gap-2">
+          <input type="hidden" name="scan_id" value="{{$.ScanID}}">
+          <input type="hidden" name="fingerprint" value="{{.Fingerprint}}">
+          <select class="input" name="verdict" aria-label="Verdict" required>
+            <option value="true_positive">true_positive</option>
+            <option value="false_positive"{{if and $a (eq $a.Verdict "false_positive")}} selected{{end}}>false_positive</option>
+            <option value="uncertain"{{if and $a (eq $a.Verdict "uncertain")}} selected{{end}}>uncertain</option>
+          </select>
+          <input class="input" type="text" name="note" value="{{with $a}}{{.Note}}{{end}}" placeholder="note (optional)" aria-label="Note">
+          <input class="input" type="text" name="by" placeholder="by (optional)" aria-label="By">
+          <button type="submit" class="btn-sm-outline">Assess</button>
+        </form>
+        {{end}}
+      </td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{end}}
+{{end}}

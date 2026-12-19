@@ -1,11 +1,13 @@
 /data/
 /data-*/
 /scrutineer
+*.test
 *.db
 *.db-shm
 *.db-wal
 .env
 .DS_Store
+__pycache__/
 .idea/
 .vscode/
 .claude/

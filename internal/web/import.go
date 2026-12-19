@@ -6,18 +6,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"filippo.io/age"
 	"filippo.io/age/armor"
+	"filippo.io/age/plugin"
 	"gorm.io/gorm"
 
 	"scrutineer/internal/db"
 	"scrutineer/internal/ingest"
+	"scrutineer/internal/poc"
 )
 
 // importMaxBody caps the upload size. SARIF from large monorepo scans
@@ -70,14 +74,10 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	repoOverride := r.URL.Query().Get("repo")
-	out := make([]map[string]any, 0, len(results))
-	for _, res := range results {
-		summary, err := s.importResult(res, repoOverride, revalidate)
-		if err != nil {
-			writeAPIError(w, http.StatusUnprocessableEntity, err.Error())
-			return
-		}
-		out = append(out, summary)
+	out, err := s.importResults(results, format, repoOverride, revalidate)
+	if err != nil {
+		writeAPIError(w, http.StatusUnprocessableEntity, err.Error())
+		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"format":  string(format),
@@ -154,6 +154,16 @@ func (s *Server) importFallback(w http.ResponseWriter, r *http.Request, body []b
 // ensureImportRepo resolves a repository URL from an import request to a
 // Repository row, creating it on first sight.
 func (s *Server) ensureImportRepo(repoURL string) (db.Repository, error) {
+	var repo db.Repository
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		repo, err = ensureImportRepoWith(tx, repoURL)
+		return err
+	})
+	return repo, err
+}
+
+func ensureImportRepoWith(database *gorm.DB, repoURL string) (db.Repository, error) {
 	input, err := ParseRepoInput(repoURL)
 	if err != nil {
 		return db.Repository{}, fmt.Errorf("repository %q: %w", repoURL, err)
@@ -175,27 +185,113 @@ func (s *Server) ensureImportRepo(repoURL string) (db.Repository, error) {
 		Name:    input.Name,
 		Owner:   input.Owner,
 		HTMLURL: DefaultHTMLURL(input.CloneURL),
+		Origin:  db.RepositoryOriginUser,
 	}
 	if input.Owner != "" {
 		repo.FullName = input.Owner + "/" + input.Name
 	}
-	if err := s.DB.Where(db.Repository{URL: input.CloneURL}).FirstOrCreate(&repo).Error; err != nil {
+	if _, _, err := insertRepositoryWithAudit(database, &repo); err != nil {
 		return db.Repository{}, err
 	}
 	return repo, nil
 }
 
-func (s *Server) importResult(res ingest.Result, repoOverride string, revalidate bool) (map[string]any, error) {
+type importedResult struct {
+	repo     db.Repository
+	scan     db.Scan
+	tool     string
+	created  []db.Finding
+	observed int
+	caps     importCapStats
+}
+
+func (s *Server) importResults(results []ingest.Result, format ingest.Format, repoOverride string, revalidate bool) ([]map[string]any, error) {
+	imported := make([]importedResult, 0, len(results))
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		for _, res := range results {
+			bounded, caps := res, uncappedImportStats(res)
+			if capsApplyTo(format) {
+				bounded, caps = capScannerResult(res)
+			}
+			outcome, err := s.importResultWith(tx, bounded, repoOverride)
+			if err != nil {
+				return err
+			}
+			outcome.caps = caps
+			imported = append(imported, outcome)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.finishImport(imported, revalidate), nil
+}
+
+// finishImport runs after the import transaction commits.
+func (s *Server) finishImport(imported []importedResult, revalidate bool) []map[string]any {
+	out := make([]map[string]any, 0, len(imported))
+	for _, result := range imported {
+		s.enqueueImportedRepoMetadata(context.Background(), result.repo)
+		// Imported findings carry an external tool's unvalidated severity
+		// claim, so revalidate runs over every newly-imported finding
+		// regardless of severity (not just High/Critical, as it does for
+		// security-deep-dive output). ?revalidate=false skips this — and the
+		// verify it chains into — for callers importing already-audited
+		// findings such as a trusted sharing bundle. Enqueued after commit so
+		// a rolled-back import never queues work against phantom findings.
+		if revalidate {
+			for i := range result.created {
+				// Imports have no parent scan and hence no resolved profile to carry;
+				// revalidate detects fresh, and its resolved profile then carries into
+				// the chained verify (autoChainVerifyAfterRevalidate). See #548.
+				s.enqueueRevalidateForFinding(context.Background(), &result.created[i], "")
+			}
+		}
+		s.Log.Info("import",
+			"repo", result.repo.URL, "tool", result.tool, "scan", result.scan.ID,
+			"created", len(result.created), "observed", result.observed)
+		if result.caps.truncated() {
+			s.Log.Warn("import: scanner result truncated by import caps",
+				"repo", result.repo.URL, "tool", result.tool, "scan", result.scan.ID,
+				"received", result.caps.Received, "accepted", result.caps.Accepted,
+				"dropped_per_rule", result.caps.DroppedPerRule,
+				"dropped_total_cap", result.caps.DroppedTotal,
+				"per_rule_cap", importPerRuleCap, "result_cap", importResultCap)
+		}
+
+		ids := make([]uint, len(result.created))
+		for i, finding := range result.created {
+			ids[i] = finding.ID
+		}
+		out = append(out, map[string]any{
+			"repository_id":     result.repo.ID,
+			"repository":        result.repo.URL,
+			"scan_id":           result.scan.ID,
+			"tool":              result.tool,
+			"created":           len(result.created),
+			"observed":          result.observed,
+			"received":          result.caps.Received,
+			"accepted":          result.caps.Accepted,
+			"dropped_per_rule":  result.caps.DroppedPerRule,
+			"dropped_total_cap": result.caps.DroppedTotal,
+			"finding_ids":       ids,
+		})
+	}
+	return out
+}
+
+func (s *Server) importResultWith(tx *gorm.DB, res ingest.Result, repoOverride string) (importedResult, error) {
 	repoURL := res.RepoURL
 	if repoOverride != "" {
 		repoURL = repoOverride
 	}
 	if repoURL == "" {
-		return nil, fmt.Errorf("repository unknown: report has no provenance and no ?repo= supplied")
+		return importedResult{}, fmt.Errorf("repository unknown: report has no provenance and no ?repo= supplied")
 	}
-	repo, err := s.ensureImportRepo(repoURL)
+	repo, err := ensureImportRepoWith(tx, repoURL)
 	if err != nil {
-		return nil, err
+		return importedResult{}, err
 	}
 
 	now := time.Now()
@@ -211,50 +307,19 @@ func (s *Server) importResult(res ingest.Result, repoOverride string, revalidate
 	}
 	scan.StatusPriority = db.StatusPriorityFor(scan.Status)
 
-	var created []db.Finding
-	var observed int
-	err = s.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&scan).Error; err != nil {
-			return err
-		}
-		created, observed, err = s.importFindings(tx, &scan, res)
-		return err
-	})
+	if err := tx.Create(&scan).Error; err != nil {
+		return importedResult{}, err
+	}
+	created, observed, err := s.importFindings(tx, &scan, res)
 	if err != nil {
-		return nil, err
+		return importedResult{}, err
 	}
-	s.enqueueImportedRepoMetadata(context.Background(), repo)
-	// Imported findings carry an external tool's unvalidated severity
-	// claim, so revalidate runs over every newly-imported finding
-	// regardless of severity (not just High/Critical, as it does for
-	// security-deep-dive output). ?revalidate=false skips this — and the
-	// verify it chains into — for callers importing already-audited
-	// findings such as a trusted sharing bundle. Enqueued after commit so
-	// a rolled-back import never queues work against phantom findings.
-	if revalidate {
-		for i := range created {
-			// Imports have no parent scan and hence no resolved profile to carry;
-			// revalidate detects fresh, and its resolved profile then carries into
-			// the chained verify (autoChainVerifyAfterRevalidate). See #548.
-			s.enqueueRevalidateForFinding(context.Background(), &created[i], "")
-		}
-	}
-	s.Log.Info("import",
-		"repo", repo.URL, "tool", res.Tool, "scan", scan.ID,
-		"created", len(created), "observed", observed)
-
-	ids := make([]uint, len(created))
-	for i, f := range created {
-		ids[i] = f.ID
-	}
-	return map[string]any{
-		"repository_id": repo.ID,
-		"repository":    repo.URL,
-		"scan_id":       scan.ID,
-		"tool":          res.Tool,
-		"created":       len(created),
-		"observed":      observed,
-		"finding_ids":   ids,
+	return importedResult{
+		repo:     repo,
+		scan:     scan,
+		tool:     res.Tool,
+		created:  created,
+		observed: observed,
 	}, nil
 }
 
@@ -314,12 +379,22 @@ func (s *Server) importFindings(tx *gorm.DB, scan *db.Scan, res ingest.Result) (
 		rels importFindingRelations
 	}
 	var observedIDs []uint
+	observedByCommit := map[string][]uint{}
 	var observedRels []observedRel
 	var history []db.FindingHistory
 	var createdRels []importFindingRelations
+	var observations []db.FindingObservation
 	for i, f := range incoming {
 		if prev, ok := existing[f.Fingerprint]; ok {
+			// Every OSS-CRS candidate lands in the run's one import scan, and a
+			// finding an earlier candidate recorded keeps that candidate's
+			// observation, as it keeps its revision.
+			if prev.LastSeenScanID != scan.ID {
+				f.ID = prev.ID
+				observations = append(observations, importObservation(scan, &f))
+			}
 			observedIDs = append(observedIDs, prev.ID)
+			observedByCommit[f.LastSeenCommit] = append(observedByCommit[f.LastSeenCommit], prev.ID)
 			history = append(history, db.FindingHistory{
 				FindingID: prev.ID,
 				Field:     "observed",
@@ -344,17 +419,11 @@ func (s *Server) importFindings(tx *gorm.DB, scan *db.Scan, res ingest.Result) (
 			if err := attachFindingRelations(tx, created[i].ID, createdRels[i], false); err != nil {
 				return nil, 0, err
 			}
+			observations = append(observations, importObservation(scan, &created[i]))
 		}
 	}
 	if len(observedIDs) > 0 {
-		err := tx.Model(&db.Finding{}).Where("id IN ?", observedIDs).Updates(map[string]any{
-			"last_seen_scan_id":   scan.ID,
-			"last_seen_commit":    scan.Commit,
-			"seen_count":          gorm.Expr("seen_count + 1"),
-			"missed_count":        0,
-			"last_missed_scan_id": 0,
-		}).Error
-		if err != nil {
+		if err := updateObservedFindings(tx, scan, observedByCommit); err != nil {
 			return nil, 0, fmt.Errorf("update observed findings: %w", err)
 		}
 		if err := tx.CreateInBatches(&history, importBatchSize).Error; err != nil {
@@ -369,7 +438,43 @@ func (s *Server) importFindings(tx *gorm.DB, scan *db.Scan, res ingest.Result) (
 			}
 		}
 	}
+	if err := db.RecordFindingObservation(tx, observations...); err != nil {
+		return nil, 0, fmt.Errorf("record finding observations: %w", err)
+	}
 	return created, len(observedIDs), nil
+}
+
+// importObservation records what the import reported for f at the revision and
+// model f carries, which a bundle or an OSS-CRS candidate can set apart from
+// the import scan's.
+func importObservation(scan *db.Scan, f *db.Finding) db.FindingObservation {
+	obs := db.ObservationFromFinding(scan, f)
+	obs.Commit = f.Commit
+	obs.Model = f.Model
+	return obs
+}
+
+// updateObservedFindings bumps findings an import saw again, keyed by the
+// revision each was seen at, which can differ from the scan's when a candidate
+// carries its own.
+func updateObservedFindings(tx *gorm.DB, scan *db.Scan, byCommit map[string][]uint) error {
+	for _, commit := range slices.Sorted(maps.Keys(byCommit)) {
+		ids := byCommit[commit]
+		for start := 0; start < len(ids); start += importBatchSize {
+			end := min(start+importBatchSize, len(ids))
+			err := tx.Model(&db.Finding{}).Where("id IN ?", ids[start:end]).Updates(map[string]any{
+				"last_seen_scan_id":   scan.ID,
+				"last_seen_commit":    commit,
+				"seen_count":          gorm.Expr("seen_count + 1"),
+				"missed_count":        0,
+				"last_missed_scan_id": 0,
+			}).Error
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // attachFindingRelations writes a finding's carried child records. With dedup
@@ -381,8 +486,8 @@ func attachFindingRelations(tx *gorm.DB, findingID uint, rels importFindingRelat
 		return nil
 	}
 	notes, comms, refs := rels.Notes, rels.Communications, rels.References
+	var have importFindingRelations
 	if dedup {
-		var have importFindingRelations
 		if err := tx.Where("finding_id = ?", findingID).Find(&have.Notes).Error; err != nil {
 			return fmt.Errorf("load existing notes: %w", err)
 		}
@@ -394,8 +499,12 @@ func attachFindingRelations(tx *gorm.DB, findingID uint, rels importFindingRelat
 		}
 		notes = dedupBy(notes, have.Notes, noteKey)
 		comms = dedupBy(comms, have.Communications, commKey)
-		refs = dedupBy(refs, have.References, refKey)
 	}
+	// References dedup on every path, not just the re-import one: (finding_id,
+	// url) is unique in the schema, so two carried references sharing a URL are
+	// one row even on a finding this instance has never seen. have.References is
+	// empty without dedup, which leaves the in-batch collapse.
+	refs = dedupBy(refs, have.References, refKey)
 	for i := range notes {
 		notes[i].ID, notes[i].FindingID = 0, findingID
 	}
@@ -442,7 +551,7 @@ func dedupBy[T any](incoming, existing []T, key func(T) string) []T {
 	return out
 }
 
-// noteKey/commKey/refKey identify a child record by its content for idempotent
+// noteKey/commKey identify a child record by its content for idempotent
 // re-import. Timestamps are part of the key: scrutineer's own bundle preserves
 // them across the round-trip, so the same note keys identically on re-import.
 func noteKey(n db.FindingNote) string {
@@ -453,8 +562,21 @@ func commKey(c db.FindingCommunication) string {
 	return strings.Join([]string{c.Channel, c.Direction, c.Actor, c.Body, c.At.UTC().Format(time.RFC3339Nano)}, "\x00")
 }
 
+// refKey is the URL alone, unlike its siblings. A reference is identified by
+// where it points: (finding_id, url) is unique in the schema, so a re-import
+// carrying the same URL under different tags is the same row, and keying on the
+// metadata too would let it through to an insert the database then rejects.
+//
+// The first spelling of a URL wins, so a bundle cannot rewrite a reference's
+// metadata by re-importing it. That is deliberately the opposite of
+// db.AddFindingReference, where the last non-empty write wins. A bundle is a
+// snapshot of another instance at one moment rather than an enrichment source,
+// and import treats every child record the same way: notes and communications
+// dedupe on their content too, without updating what is already stored. Routing
+// references alone through the helper would make them the one child record an
+// import can rewrite, which is a sharper inconsistency than the one it fixes.
 func refKey(r db.FindingReference) string {
-	return strings.Join([]string{r.URL, r.Tags, r.Summary}, "\x00")
+	return r.URL
 }
 
 // buildImportFindings maps ingest.Finding rows onto db.Finding and
@@ -470,9 +592,16 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 		// all the other formats supply.
 		commit := firstNonEmpty(in.Commit, scan.Commit)
 		f := db.Finding{
-			ScanID:         scan.ID,
-			RepositoryID:   scan.RepositoryID,
-			Commit:         commit,
+			ScanID:       scan.ID,
+			RepositoryID: scan.RepositoryID,
+			Commit:       commit,
+			// A scrutineer bundle carries the exporting instance's producing
+			// model; every other format leaves it empty, and this synchronous
+			// import scan records no model of its own, so those findings stay
+			// unattributed. (The queued LLM ingest fallback never reaches
+			// here: its report goes through the worker's skill parser, which
+			// stamps that scan's resolved model.)
+			Model:          firstNonEmpty(in.Model, scan.Model),
 			SubPath:        in.SubPath,
 			Title:          in.Title,
 			Severity:       in.Severity,
@@ -487,6 +616,7 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 			Trace:          appendFixDescription(in.Description, in.SuggestedFix, in.FixCommit),
 			Boundary:       in.Boundary,
 			Validation:     in.Validation,
+			Summary:        in.Summary,
 			PriorArt:       in.PriorArt,
 			Reach:          in.Reach,
 			Rating:         in.Rating,
@@ -504,16 +634,24 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 		f.GHSAID = in.GHSAID
 		f.Mitigation = in.Mitigation
 		f.MitigationSemgrep = in.MitigationSemgrep
+		// A reproducer that breaks the PoC fence rules is dropped, like an invalid CVSS vector.
+		if poc.Validate(in.MinimizedReproducer) == nil {
+			f.MinimizedReproducer = in.MinimizedReproducer
+		}
 		f.BreakingChange = in.BreakingChange
 		f.BreakingChangeRationale = in.BreakingChangeRationale
 		f.DupCheck = in.DupCheck
 		f.DisclosureDraft = in.DisclosureDraft
+		f.DisclosureTitle = in.DisclosureTitle
 		f.SuggestedRecipients = in.SuggestedRecipients
 		f.ExploitedInWild = in.ExploitedInWild
 		f.ExploitedInWildEvidence = in.ExploitedInWildEvidence
 		// The real upstream fix commit lands in FixCommit; the bundle's legacy
 		// fix_commit (the SuggestedFix base) was already folded into Trace above.
 		f.FixCommit = in.UpstreamFixCommit
+		f.Rule = in.Rule
+		f.Anchor = in.Anchor
+		f.Instance = in.Instance
 		// CVSS scores are derived, never carried: recompute from the vector so a
 		// hand-edited or stale bundle score cannot stick. An empty/invalid
 		// vector yields a zero score, matching syncCVSSScore.
@@ -524,7 +662,7 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 		// Include the sub-path so two findings at the same CWE/location/title
 		// in different monorepo sub-projects do not collide on one fingerprint.
 		// Other formats leave SubPath empty, so their fingerprint is unchanged.
-		f.Fingerprint = db.FingerprintFinding(res.Tool, f.SubPath, f.CWE, f.Location, f.Title)
+		f.Fingerprint = importFingerprint(res.Tool, in)
 		if seen[f.Fingerprint] {
 			continue
 		}
@@ -534,6 +672,10 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 		fingerprints = append(fingerprints, f.Fingerprint)
 	}
 	return incoming, relations, fingerprints
+}
+
+func importFingerprint(tool string, in ingest.Finding) string {
+	return db.FingerprintFinding(tool, in.SubPath, in.CWE, in.Location, in.Title)
 }
 
 // importFindingRelations holds the child records an import carries for one
@@ -569,10 +711,18 @@ func importRelationsFrom(in ingest.Finding) importFindingRelations {
 		})
 	}
 	for _, ref := range in.References {
+		// Trimmed to match db.AddFindingReference, so a carried reference keys
+		// against a stored one the same way every other writer's would. A
+		// reference with no URL points nowhere and is dropped rather than
+		// stored: it would collide with the next one under the unique index.
+		url := strings.TrimSpace(ref.URL)
+		if url == "" {
+			continue
+		}
 		rel.References = append(rel.References, db.FindingReference{
-			URL:       ref.URL,
-			Tags:      ref.Tags,
-			Summary:   ref.Summary,
+			URL:       url,
+			Tags:      strings.TrimSpace(ref.Tags),
+			Summary:   strings.TrimSpace(ref.Summary),
 			CreatedAt: ref.CreatedAt,
 		})
 	}
@@ -584,17 +734,20 @@ func importRelationsFrom(in ingest.Finding) importFindingRelations {
 // duplicate rows share a fingerprint the lowest-id row wins, matching the
 // previous per-row `Order("id").First` behaviour.
 func existingByFingerprint(tx *gorm.DB, repoID uint, fingerprints []string) (map[string]db.Finding, error) {
-	var rows []db.Finding
-	err := tx.Select("id", "fingerprint").
-		Where("repository_id = ? AND fingerprint IN ?", repoID, fingerprints).
-		Order("id").Find(&rows).Error
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]db.Finding, len(rows))
-	for _, r := range rows {
-		if _, ok := out[r.Fingerprint]; !ok {
-			out[r.Fingerprint] = r
+	out := make(map[string]db.Finding)
+	for start := 0; start < len(fingerprints); start += importBatchSize {
+		end := min(start+importBatchSize, len(fingerprints))
+		var rows []db.Finding
+		err := tx.Select("id", "fingerprint", "commit", "last_seen_scan_id").
+			Where("repository_id = ? AND fingerprint IN ?", repoID, fingerprints[start:end]).
+			Order("id").Find(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			if _, ok := out[r.Fingerprint]; !ok {
+				out[r.Fingerprint] = r
+			}
 		}
 	}
 	return out, nil
@@ -625,10 +778,16 @@ func (s *Server) maybeDecrypt(body []byte) ([]byte, error) {
 		return body, nil // not encrypted — pass straight through
 	}
 	if len(s.EncIdentities) == 0 {
-		return nil, errors.New("encrypted import received but no identity configured (-identity-file)")
+		return nil, errors.New("encrypted import received but no identity configured (-identity-file or -identity-plugin)")
 	}
-	r, err := age.Decrypt(src, s.EncIdentities...)
+	r, err := age.Decrypt(src, slices.Clone(s.EncIdentities)...)
 	if err != nil {
+		var notFound *plugin.NotFoundError
+		if errors.As(err, &notFound) {
+			return nil, fmt.Errorf(
+				"decrypt: configured identity plugin %q is unavailable; expected age-plugin-%s in PATH",
+				notFound.Name, notFound.Name)
+		}
 		return nil, fmt.Errorf("decrypt: %w", err)
 	}
 	return io.ReadAll(r)

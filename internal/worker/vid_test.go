@@ -1,15 +1,18 @@
 package worker
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/db/dbtest"
 )
 
 func writeSrcFile(t *testing.T, srcDir, rel string) {
@@ -23,18 +26,15 @@ func writeSrcFile(t *testing.T, srcDir, rel string) {
 	}
 }
 
-// stubVid writes an executable that prints out and exits with code,
-// recording its argv (one per line) to args.txt next to it.
+// stubVid writes an executable that prints out and exits with code, recording
+// its argv and working directory next to it. It also requires the first sink's
+// file to exist in that directory, like the real CLI does.
 func stubVid(t *testing.T, out string, code int) string {
 	t.Helper()
 	dir := t.TempDir()
-	script := filepath.Join(dir, "vid")
-	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\necho %q\nexit %d\n",
-		filepath.Join(dir, "args.txt"), out, code)
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return script
+	body := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\npwd > %q\ntest -f \"${2%%:*}\" || exit 97\necho %q\nexit %d\n",
+		filepath.ToSlash(filepath.Join(dir, "args.txt")), filepath.ToSlash(filepath.Join(dir, "cwd.txt")), out, code)
+	return writeFakeBin(t, dir, "vid", body)
 }
 
 func TestVidSinks(t *testing.T) {
@@ -74,6 +74,100 @@ func TestVidSinks(t *testing.T) {
 	}
 }
 
+func TestStageVIDFile_enforcesByteBudget(t *testing.T) {
+	srcDir, stageDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "big"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "small"), make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "oversize"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.OpenRoot(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = src.Close() }()
+	stage, err := os.OpenRoot(stageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stage.Close() }()
+
+	// A single file over the remaining budget stops the copy mid-stream.
+	remaining := int64(99)
+	if err := stageVIDFile(src, stage, "oversize", &remaining); !errors.Is(err, errVIDStageBudget) {
+		t.Fatalf("stageVIDFile over budget: err=%v, want errVIDStageBudget", err)
+	}
+	fi, err := os.Stat(filepath.Join(stageDir, "oversize"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() > 100 {
+		t.Fatalf("staged %d bytes, LimitReader did not cap the copy", fi.Size())
+	}
+
+	// Exactly at budget succeeds and the budget is drawn down across files.
+	remaining = int64(110)
+	if err := stageVIDFile(src, stage, "big", &remaining); err != nil {
+		t.Fatalf("stageVIDFile at budget: %v", err)
+	}
+	if remaining != 10 {
+		t.Fatalf("remaining = %d after 100-byte copy from 110, want 10", remaining)
+	}
+	if err := stageVIDFile(src, stage, "small", &remaining); err != nil {
+		t.Fatalf("second file within aggregate budget: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("remaining = %d after exhausting budget, want 0", remaining)
+	}
+}
+
+func TestComputeVIDSharedStageBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sizes []int64
+	}{
+		{name: "sparse file", sizes: []int64{vidStageMaxBytes + 1}},
+		{name: "aggregate files", sizes: []int64{vidStageMaxBytes/2 + 1, vidStageMaxBytes/2 + 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := t.TempDir()
+			var locations []string
+			for i, size := range tc.sizes {
+				name := fmt.Sprintf("%d.c", i)
+				writeSrcFile(t, source, name)
+				if err := os.Truncate(filepath.Join(source, name), size); err != nil {
+					t.Fatal(err)
+				}
+				locations = append(locations, name+":1")
+			}
+			w := &Worker{Log: slog.New(slog.NewTextHandler(io.Discard, nil)), VIDCommand: stubVid(t, "VID-test", 0)}
+			if got := w.computeVID(source, strings.Join(locations, "\n")); got != "" {
+				t.Fatalf("over-budget VID = %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(filepath.Dir(w.VIDCommand), "cwd.txt")); !os.IsNotExist(err) {
+				t.Fatalf("over-budget VID invoked command: %v", err)
+			}
+		})
+	}
+}
+
+func TestVidSinks_refusesSymlinkedRoot(t *testing.T) {
+	realRoot := t.TempDir()
+	writeSrcFile(t, realRoot, "host-secret.rb")
+	srcDir := filepath.Join(t.TempDir(), "src")
+	if err := os.Symlink(realRoot, srcDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := vidSinks(srcDir, "host-secret.rb:1"); got != nil {
+		t.Errorf("vidSinks through symlinked root = %v, want nil", got)
+	}
+}
+
 func TestComputeVID(t *testing.T) {
 	srcDir := t.TempDir()
 	writeSrcFile(t, srcDir, "a.rb")
@@ -89,6 +183,13 @@ func TestComputeVID(t *testing.T) {
 	}
 	if string(args) != "--\na.rb:12\n" {
 		t.Errorf("vid argv = %q, want %q", args, "--\na.rb:12\n")
+	}
+	cwd, err := os.ReadFile(filepath.Join(filepath.Dir(w.VIDCommand), "cwd.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Clean(strings.TrimSpace(string(cwd))) == filepath.Clean(srcDir) {
+		t.Error("vid ran directly in the runner-controlled source directory")
 	}
 
 	w.VIDCommand = stubVid(t, "VID-aaaa-bbbb-cccc-dddd-eeee-ffff", 1)
@@ -134,10 +235,7 @@ func TestComputeVID_dashPrefixedSink(t *testing.T) {
 }
 
 func TestParseFindingsOutput_setsAndRefreshesVID(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{

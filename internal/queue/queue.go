@@ -18,7 +18,35 @@ import (
 )
 
 //go:embed schema_sqlite.sql
-var schema string
+var schemaSQLite string
+
+//go:embed schema_postgres.sql
+var schemaPostgres string
+
+// Dialect selects which backend the queue table lives in. It mirrors the
+// database dialect chosen for the main GORM handle so goqite emits SQL in
+// the matching flavour (placeholders, upsert syntax) and we run the right
+// schema.
+type Dialect int
+
+const (
+	SQLite Dialect = iota
+	Postgres
+)
+
+func (d Dialect) schema() string {
+	if d == Postgres {
+		return schemaPostgres
+	}
+	return schemaSQLite
+}
+
+func (d Dialect) goqiteFlavor() goqite.SQLFlavor {
+	if d == Postgres {
+		return goqite.SQLFlavorPostgreSQL
+	}
+	return goqite.SQLFlavorSQLite
+}
 
 // Payload is what travels on the queue. The job handler looks up the Scan
 // row by ID; everything else (repo URL, kind) hangs off that record so the
@@ -41,6 +69,9 @@ type Queue struct {
 	// blocks on mu while Reconfigure holds it for the duration of a runner
 	// swap (which includes the cancelled scan's teardown).
 	concurrency atomic.Int64
+	// maxConcurrency is zero when unbounded. A positive value is enforced by
+	// every Reconfigure call, including settings-driven runner restarts.
+	maxConcurrency atomic.Int64
 
 	mu        sync.Mutex
 	runner    *jobs.Runner
@@ -55,29 +86,80 @@ const (
 	DefaultWorkerConcurrency = 4
 )
 
-// New builds a queue wired to goqite. concurrency controls how many jobs
-// the runner processes in parallel; pass 0 to use DefaultWorkerConcurrency.
-// The runner itself is built lazily in Start (and rebuilt by Reconfigure).
-func New(sqldb *sql.DB, log *slog.Logger, concurrency int) (*Queue, error) {
+// New builds a queue wired to goqite on the given dialect. concurrency
+// controls how many jobs the runner processes in parallel; pass 0 to use
+// DefaultWorkerConcurrency. The runner itself is built lazily in Start (and
+// rebuilt by Reconfigure). Both embedded schemas are idempotent, so running
+// them on every startup is safe.
+func New(sqldb *sql.DB, log *slog.Logger, concurrency int, dialect Dialect) (*Queue, error) {
 	if concurrency <= 0 {
 		concurrency = DefaultWorkerConcurrency
 	}
-	if _, err := sqldb.Exec(schema); err != nil {
+	if err := installSchema(sqldb, dialect); err != nil {
 		return nil, fmt.Errorf("goqite schema: %w", err)
 	}
 	q := goqite.New(goqite.NewOpts{
-		DB:      sqldb,
-		Name:    "scans",
-		Timeout: visibilityTimeout,
+		DB:        sqldb,
+		Name:      "scans",
+		Timeout:   visibilityTimeout,
+		SQLFlavor: dialect.goqiteFlavor(),
 	})
 	queue := &Queue{q: q, log: log, handlers: map[string]jobs.Func{}}
 	queue.concurrency.Store(int64(concurrency))
 	return queue, nil
 }
 
+// goqiteSchemaLockKey is a fixed 64-bit key ("goqite" in ASCII hex) for the
+// Postgres advisory lock that serialises first-run schema DDL.
+const goqiteSchemaLockKey int64 = 0x676f71697465
+
+// installSchema applies the dialect's idempotent schema. On Postgres it holds a
+// transaction advisory lock across the DDL: `IF NOT EXISTS` and `OR REPLACE`
+// still collide on catalog unique constraints when processes start
+// concurrently against a fresh database. SQLite is single-writer, so it just
+// runs the statements.
+func installSchema(sqldb *sql.DB, dialect Dialect) error {
+	if dialect != Postgres {
+		_, err := sqldb.Exec(dialect.schema())
+		return err
+	}
+	tx, err := sqldb.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("SELECT pg_advisory_xact_lock($1)", goqiteSchemaLockKey); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(dialect.schema()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // Concurrency reports the parallelism limit the runner is currently using.
 func (q *Queue) Concurrency() int {
 	return int(q.concurrency.Load())
+}
+
+// EffectiveConcurrency reports the runner limit that would be applied for a
+// requested value after process-level caps. It does not rebuild the runner.
+func (q *Queue) EffectiveConcurrency(requested int) int {
+	if requested <= 0 {
+		requested = DefaultWorkerConcurrency
+	}
+	if maximum := int(q.maxConcurrency.Load()); maximum > 0 {
+		requested = min(requested, maximum)
+	}
+	return requested
+}
+
+// SetMaxConcurrency applies a process-lifetime admission cap. It is used when
+// a shared backend credential requires serialization; keeping the cap in the
+// queue means every live runner rebuild observes it.
+func (q *Queue) SetMaxConcurrency(maximum int) {
+	q.maxConcurrency.Store(int64(max(0, maximum)))
+	q.Reconfigure(q.Concurrency())
 }
 
 func (q *Queue) Register(name string, fn jobs.Func) {
@@ -96,7 +178,10 @@ func (q *Queue) Start(ctx context.Context) {
 	q.mu.Unlock()
 
 	<-ctx.Done()
+	// Reconfigure must finish adding its replacement before shutdown waits.
+	q.mu.Lock()
 	q.wg.Wait()
+	q.mu.Unlock()
 }
 
 // startRunnerLocked builds a fresh goqite runner at the current concurrency,
@@ -127,9 +212,7 @@ func (q *Queue) startRunnerLocked() {
 // Calling before Start just records the value, applied when Start builds the
 // first runner.
 func (q *Queue) Reconfigure(concurrency int) {
-	if concurrency <= 0 {
-		concurrency = DefaultWorkerConcurrency
-	}
+	concurrency = q.EffectiveConcurrency(concurrency)
 	q.concurrency.Store(int64(concurrency))
 	q.mu.Lock()
 	defer q.mu.Unlock()

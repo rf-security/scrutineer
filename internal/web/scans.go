@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"scrutineer/internal/coverage"
 	"scrutineer/internal/db"
 	"scrutineer/internal/worker"
 
@@ -18,15 +19,35 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+const scanListColumns = `scans.id, scans.repository_id, scans.skill_id, scans.skill_name,
+	scans.kind, scans.ref, scans.status, scans.max_turns_hit, scans.cost_capped,
+	scans.completeness, scans.sub_path, scans.focus_area, scans.scan_group,
+	scans.findings_count, scans.model, scans.cost_usd, scans.input_tokens, scans.output_tokens,
+	scans.cache_read_tokens, scans.cache_write_tokens, scans.started_at, scans.finished_at,
+	scans.candidate_of_scan_id, scans.candidate_experiment`
+
 func (s *Server) jobs(w http.ResponseWriter, r *http.Request) {
-	q := s.DB.Model(&db.Scan{})
-	skillName := r.URL.Query().Get("skill")
-	if skillName != "" {
-		q = q.Where("skill_name = ?", skillName)
+	completeness, err := parseScanCompletenessFilter(r.URL.Query().Get("completeness"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
+	skillFilter := parseScanSkillFilter(r.URL.Query().Get("skill"))
+	r = requestWithScanSkillFilter(r, skillFilter.value())
+	q := skillFilter.apply(s.DB.Model(&db.Scan{}))
+	q = applyScanCompletenessFilter(q, completeness)
 	status := r.URL.Query().Get(statusKey)
 	if status != "" {
 		q = q.Where("status = ?", status)
+	}
+	group := r.URL.Query().Get("group")
+	if group != "" {
+		q = q.Where("scan_group = ?", group)
+	}
+	// Bulk retry skips candidates, so a list of failed candidates alone has nothing for it to retry.
+	var failedProduction int64
+	if status == string(db.ScanFailed) {
+		db.ProductionScans(q.Session(&gorm.Session{})).Count(&failedProduction)
 	}
 
 	sortCol, dir := splitSort(r.URL.Query().Get("sort"))
@@ -38,7 +59,11 @@ func (s *Server) jobs(w http.ResponseWriter, r *http.Request) {
 	case statusKey:
 		q = q.Order(orderByExpr("status", dir, false)).Order("scans.id desc")
 	case sortRepository:
-		q = q.Joins("Repository").Order(orderByExpr("`Repository`.name", dir, false)).Order("scans.id desc")
+		// Backtick quoting is invalid on Postgres; let GORM quote the column.
+		const repositoryNameColumn = "name"
+		q = q.Joins("Repository", s.DB.Select("id", "name")).
+			Order(clause.OrderByColumn{Column: clause.Column{Table: "Repository", Name: repositoryNameColumn}, Desc: wantDesc(dir, false)}).
+			Order("scans.id desc")
 	case "findings":
 		// findings_count is a denormalised column on the scan row.
 		q = q.Order(orderByExpr("findings_count", dir, true)).Order("scans.id desc")
@@ -53,27 +78,124 @@ func (s *Server) jobs(w http.ResponseWriter, r *http.Request) {
 	page := paginate(r, total)
 
 	var scans []db.Scan
-	q.Preload("Repository").
+	q.Select(scanListColumns).Preload("Repository", func(tx *gorm.DB) *gorm.DB {
+		return tx.Select("id", "name")
+	}).
 		Limit(perPage).Offset((page.N - 1) * perPage).Find(&scans)
 
 	skillNames := s.scanSkillNames()
 	stats := s.scanListStats()
 
-	anySubPath := false
+	anySubPath, anyFocusArea, anyCompleteness := false, false, completeness != ""
 	for _, sc := range scans {
-		if sc.SubPath != "" {
-			anySubPath = true
-			break
-		}
+		anySubPath = anySubPath || sc.SubPath != ""
+		anyFocusArea = anyFocusArea || sc.FocusArea != ""
+		anyCompleteness = anyCompleteness || sc.Completeness == coverage.CompletenessComplete || sc.Completeness == coverage.CompletenessPartial
 	}
-	s.render(w, r, "jobs.html", map[string]any{
-		"Scans": scans, "Page": page,
-		"Skill": skillName, "Status": status, "Sort": sort, "Skills": skillNames,
-		"AnySubPath": anySubPath, "QueuedCount": stats.QueuedCount, "PausedCount": stats.PausedCount,
+	data := map[string]any{
+		"Scans": scans, "Page": page, "FailedProductionCount": failedProduction,
+		"Skill": skillFilter.value(), "SkillLabel": skillFilter.label(),
+		"Status": status, "Sort": sort, "Skills": skillNames,
+		"Completeness": completeness,
+		"Group":        group,
+		"AnySubPath":   anySubPath, "AnyFocusArea": anyFocusArea, "AnyCompleteness": anyCompleteness,
+		"QueuedCount": stats.QueuedCount, "PausedCount": stats.PausedCount,
 		"AccountPausedCount": stats.AccountPausedCount,
 		"NextAccountResume":  stats.NextAccountResume,
 		"ModelDowngraded":    s.Worker.ShouldDowngradeModel(),
-	})
+		"OveragePaused":      s.Worker.ShouldPauseOnOverage(),
+	}
+	// The page's own SSE listener re-requests this URL when a scan changes, so
+	// an htmx request gets the table alone and keeps the operator's scroll,
+	// filters and sort instead of reloading the whole page.
+	if isHX(r) {
+		s.render(w, r, "job_list.html", data)
+		return
+	}
+	s.render(w, r, "jobs.html", data)
+}
+
+func parseScanCompletenessFilter(raw string) (string, error) {
+	switch raw {
+	case "", coverage.CompletenessComplete, coverage.CompletenessPartial, coverage.CompletenessUnknown:
+		return raw, nil
+	default:
+		return "", errors.New("invalid completeness filter: expected complete, partial or unknown")
+	}
+}
+
+func applyScanCompletenessFilter(q *gorm.DB, value string) *gorm.DB {
+	switch value {
+	case "":
+		return q
+	case coverage.CompletenessUnknown:
+		// Older scans have no indexed verdict; they make no completeness claim.
+		return q.Where("(scans.completeness IN ? OR scans.completeness IS NULL)", []string{value, ""})
+	default:
+		return q.Where("scans.completeness = ?", value)
+	}
+}
+
+type scanSkillFilter struct {
+	names []string
+}
+
+func parseScanSkillFilter(raw string) scanSkillFilter {
+	seen := make(map[string]struct{})
+	names := make([]string, 0)
+	for _, name := range strings.Split(raw, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return scanSkillFilter{names: names}
+}
+
+func (f scanSkillFilter) apply(q *gorm.DB) *gorm.DB {
+	switch len(f.names) {
+	case 0:
+		return q
+	case 1:
+		return q.Where("skill_name = ?", f.names[0])
+	default:
+		return q.Where("skill_name IN ?", f.names)
+	}
+}
+
+func (f scanSkillFilter) value() string {
+	return strings.Join(f.names, ",")
+}
+
+func (f scanSkillFilter) label() string {
+	if len(f.names) == 1 {
+		return f.names[0]
+	}
+	if len(f.names) > 1 {
+		return fmt.Sprintf("%d skills", len(f.names))
+	}
+	return ""
+}
+
+// requestWithScanSkillFilter gives pagination and sortable headers the same
+// canonical filter used by the SQL query. Clone before rewriting RawQuery so
+// middleware and callers retaining the original request do not observe a
+// handler-local normalization.
+func requestWithScanSkillFilter(r *http.Request, value string) *http.Request {
+	r = r.Clone(r.Context())
+	query := r.URL.Query()
+	if value == "" {
+		query.Del("skill")
+	} else {
+		query.Set("skill", value)
+	}
+	r.URL.RawQuery = query.Encode()
+	return r
 }
 
 type scanListStats struct {
@@ -85,7 +207,11 @@ type scanListStats struct {
 
 func (s *Server) scanListStats() scanListStats {
 	var stats scanListStats
+	// All three counts are over queued+paused rows only, so bound the
+	// aggregate to those two statuses and let the status index skip the
+	// terminal history (#694).
 	s.DB.Model(&db.Scan{}).
+		Where("status IN (?, ?)", db.ScanQueued, db.ScanPaused).
 		Select(
 			"COUNT(CASE WHEN status = ? THEN 1 END) AS queued_count, "+
 				"COUNT(CASE WHEN status = ? THEN 1 END) AS paused_count, "+
@@ -133,10 +259,56 @@ func (s *Server) scanShow(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.render(w, r, "scan_show.html", map[string]any{
-		"Scan": scan,
-		"Diff": parseScanDiffView(scan),
-	})
+	skill := loadScanReportSkill(s.DB, &scan)
+	label := scan.SkillName
+	if label == "" {
+		label = scan.Kind
+	}
+	groupCap, groupSpend := s.scanGroupBudget(scan.ScanGroup)
+	data := map[string]any{
+		pageTitleKey:         fmt.Sprintf("Scan #%d · %s · %s", scan.ID, label, scan.Repository.Name),
+		"Scan":               scan,
+		"GroupCostCap":       groupCap,
+		"GroupSpend":         groupSpend,
+		"Investigation":      scanInvestigationReport(scan),
+		"Diff":               parseScanDiffView(scan),
+		"DisclosureReviewID": s.disclosureReviewFindingID(scan),
+		"CanExportReport":    hasExportableScanReport(s.DB, &scan, skill),
+	}
+	if scan.IsCandidate() {
+		c, err := buildCandidateComparison(s.DB, scan)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		data["Comparison"] = c
+	}
+	s.render(w, r, "scan_show.html", data)
+}
+
+// scanGroupBudget returns the group's shared cap and what its scans have
+// spent so far. Both are 0 when the group has no budget.
+func (s *Server) scanGroupBudget(group string) (limit, spent float64) {
+	limit, err := db.ScanGroupBudgetFor(s.DB, group)
+	if err != nil || limit <= 0 {
+		return 0, 0
+	}
+	spent, err = db.ScanGroupSpend(s.DB, group, 0)
+	if err != nil {
+		return limit, 0
+	}
+	return limit, spent
+}
+
+func (s *Server) disclosureReviewFindingID(scan db.Scan) uint {
+	if scan.Status != db.ScanDone || !discloseScanGeneratedDraft(scan) {
+		return 0
+	}
+	var finding db.Finding
+	if err := s.DB.Select("id", "disclosure_draft").First(&finding, *scan.FindingID).Error; err != nil || strings.TrimSpace(finding.DisclosureDraft) == "" {
+		return 0
+	}
+	return finding.ID
 }
 
 // scanDiffView is the parsed diff-rescan metadata for the scan page,
@@ -147,9 +319,13 @@ type scanDiffView struct {
 	RequestedMode  string
 	ActualMode     string
 	FallbackReason string
-	ChangedFiles   int
-	PatchBytes     int64
-	Files          []scanDiffFile
+	// Completeness and CompletenessReason come from the same coverage
+	// record and say how much of the intended scope the scan reached.
+	Completeness       string
+	CompletenessReason string
+	ChangedFiles       int
+	PatchBytes         int64
+	Files              []scanDiffFile
 }
 
 type scanDiffFile struct {
@@ -195,17 +371,12 @@ func parseScanDiffView(scan db.Scan) *scanDiffView {
 		return nil
 	}
 	var v scanDiffView
-	if scan.Coverage != "" {
-		var cov struct {
-			RequestedMode  string `json:"requested_mode"`
-			ActualMode     string `json:"actual_mode"`
-			FallbackReason string `json:"fallback_reason"`
-		}
-		if json.Unmarshal([]byte(scan.Coverage), &cov) == nil {
-			v.RequestedMode = cov.RequestedMode
-			v.ActualMode = cov.ActualMode
-			v.FallbackReason = cov.FallbackReason
-		}
+	if rec, ok := coverage.Parse(scan.Coverage); ok {
+		v.RequestedMode = rec.RequestedMode
+		v.ActualMode = rec.ActualMode
+		v.FallbackReason = rec.FallbackReason
+		v.Completeness = rec.Completeness
+		v.CompletenessReason = rec.Reason
 	}
 	if scan.DiffStats != "" {
 		var stats struct {
@@ -233,24 +404,43 @@ func (s *Server) scanRetry(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID, resumeOf := s.resumeOpts(scan)
 	newID, err := s.enqueueSkillWith(r.Context(), scan.RepositoryID, *scan.SkillID, ScanOpts{
-		Model:             scan.Model,
-		Effort:            scan.Effort,
-		FindingID:         scan.FindingID,
-		SubPath:           scan.SubPath,
-		Ref:               scan.Ref,
-		Profile:           scan.Profile,
-		RescanMode:        scan.RescanMode,
-		DiffBaseScanID:    scan.DiffBaseScanID,
-		ScanGroup:         scan.ScanGroup,
-		FocusArea:         scan.FocusArea,
-		SessionID:         sessionID,
-		ResumedFromScanID: resumeOf,
+		AuditRetry:           true,
+		Model:                scan.Model,
+		Effort:               scan.Effort,
+		FindingID:            scan.FindingID,
+		RemediationAttemptID: scan.RemediationAttemptID,
+		SubPath:              scan.SubPath,
+		ScopeMode:            scan.ScopeMode,
+		Ref:                  scan.Ref,
+		Profile:              scan.Profile,
+		EgressPolicy:         scan.EgressPolicy,
+		MaxCostUSD:           scan.MaxCostUSD,
+		RescanMode:           scan.RescanMode,
+		DiffBaseScanID:       scan.DiffBaseScanID,
+		ScanGroup:            scan.ScanGroup,
+		FocusArea:            scan.FocusArea,
+		TriageScanID:         scan.TriageScanID,
+		FallbackFromScanID:   scan.FallbackFromScanID,
+		ExplorationMode:      scan.ExplorationMode,
+		ExplorationPath:      scan.ExplorationPath,
+		SessionID:            sessionID,
+		ResumedFromScanID:    resumeOf,
+		ParentScanID:         &scan.ID,
+		VerificationFeedback: scan.VerificationFeedback,
 		// An ingest scan's input is the uploaded payload, not ./src;
 		// without it the retry stages no import/report and the model
 		// runs against a missing file.
 		ImportPayload: scan.ImportPayload,
 	})
 	if err != nil {
+		if errors.Is(err, db.ErrFindingNonViable) {
+			http.Error(w, err.Error(), http.StatusPreconditionFailed)
+			return
+		}
+		if errors.Is(err, ErrUnknownEgressPolicy) || errors.Is(err, ErrInvalidMaxCost) || errors.Is(err, ErrCandidateRefused) {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -272,8 +462,7 @@ func (s *Server) scanRetry(w http.ResponseWriter, r *http.Request) {
 // since claude was the only backend before the column existed and the local
 // runner is claude-only.
 func (s *Server) resumeOpts(scan db.Scan) (sessionID string, resumeOf *uint) {
-	resumableStatus := scan.Status == db.ScanFailed || (scan.Status == db.ScanDone && scan.MaxTurnsHit)
-	if !resumableStatus || scan.SessionID == "" {
+	if !scan.Resumable() {
 		return "", nil
 	}
 	scanBackend := scan.Backend
@@ -294,12 +483,20 @@ func (s *Server) resumeOpts(scan db.Scan) (sessionID string, resumeOf *uint) {
 }
 
 func (s *Server) scansRetryFailed(w http.ResponseWriter, r *http.Request) {
-	skillName := r.URL.Query().Get("skill")
+	completeness, err := parseScanCompletenessFilter(r.URL.Query().Get("completeness"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	skillFilter := parseScanSkillFilter(r.URL.Query().Get("skill"))
 	repoID, _ := strconv.Atoi(r.URL.Query().Get("repository"))
-	q := s.DB.Model(&db.Scan{}).
-		Where("status = ? AND kind = ? AND skill_id IS NOT NULL", db.ScanFailed, worker.JobSkill)
-	if skillName != "" {
-		q = q.Where("skill_name = ?", skillName)
+	// Candidate scans are retried one at a time from their own page.
+	q := db.ProductionScans(skillFilter.apply(s.DB.Model(&db.Scan{}).
+		Where("status = ? AND kind = ? AND skill_id IS NOT NULL", db.ScanFailed, worker.JobSkill)))
+	q = applyScanCompletenessFilter(q, completeness)
+	group := r.URL.Query().Get("group")
+	if group != "" {
+		q = q.Where("scan_group = ?", group)
 	}
 	if repoID > 0 {
 		q = q.Where("repository_id = ?", repoID)
@@ -308,14 +505,15 @@ func (s *Server) scansRetryFailed(w http.ResponseWriter, r *http.Request) {
 	var totalFailed int64
 	q.Count(&totalFailed)
 
-	// Skip any failed scan that has a later scan with the same
-	// (repository, skill, sub_path, ref, finding_id) tuple already in
-	// queued/running/done, or superseded by a newer failed/paused attempt,
-	// so repeated failures retry only the newest row per tuple. Cancelled is
-	// deliberately absent: a user-cancelled newer run shouldn't block
-	// retrying an older genuine failure.
+	// Skip a failed scan when a newer queued/running/done/failed/paused scan
+	// supersedes the same (repository, skill, sub_path, ref, finding_id) tuple.
+	// An unscoped focus area supersedes and is superseded by any area, while two
+	// scoped runs only supersede each other when their areas match. Cancelled is
+	// deliberately absent: a user-cancelled newer run must not block retrying an
+	// older genuine failure. A candidate never supersedes, since it is not a
+	// production run even when it shares the tuple.
 	var scans []db.Scan
-	err := q.Select("id, repository_id, skill_id, model, effort, finding_id, sub_path, ref, profile, rescan_mode, diff_base_scan_id, scan_group, backend, status, session_id, resumed_from_scan_id, import_payload").
+	err = q.Select("id, repository_id, skill_id, model, effort, finding_id, remediation_attempt_id, sub_path, scope_mode, ref, profile, egress_policy, max_cost_usd, rescan_mode, diff_base_scan_id, scan_group, focus_area, triage_scan_id, fallback_from_scan_id, exploration_mode, exploration_path, backend, status, session_id, resumed_from_scan_id, import_payload, verification_feedback").
 		Where(`NOT EXISTS (
 			SELECT 1 FROM scans n
 			WHERE n.id > scans.id
@@ -324,7 +522,13 @@ func (s *Server) scansRetryFailed(w http.ResponseWriter, r *http.Request) {
 			  AND COALESCE(n.sub_path, '') = COALESCE(scans.sub_path, '')
 			  AND COALESCE(n.ref, '') = COALESCE(scans.ref, '')
 			  AND COALESCE(n.finding_id, 0) = COALESCE(scans.finding_id, 0)
+			  AND (
+				COALESCE(n.focus_area, '') = COALESCE(scans.focus_area, '')
+				OR COALESCE(n.focus_area, '') = ''
+				OR COALESCE(scans.focus_area, '') = ''
+			  )
 			  AND n.status IN ?
+			  AND n.candidate_of_scan_id IS NULL
 		)`, []db.ScanStatus{db.ScanQueued, db.ScanRunning, db.ScanDone, db.ScanFailed, db.ScanPaused}).
 		Find(&scans).Error
 	if err != nil {
@@ -335,21 +539,36 @@ func (s *Server) scansRetryFailed(w http.ResponseWriter, r *http.Request) {
 	var retried, errored int
 	for _, sc := range scans {
 		sessionID, resumeOf := s.resumeOpts(sc)
+		parent := sc.ID
 		if _, err := s.enqueueSkillWith(r.Context(), sc.RepositoryID, *sc.SkillID, ScanOpts{
-			Model:             sc.Model,
-			Effort:            sc.Effort,
-			FindingID:         sc.FindingID,
-			SubPath:           sc.SubPath,
-			Ref:               sc.Ref,
-			Profile:           sc.Profile,
-			RescanMode:        sc.RescanMode,
-			DiffBaseScanID:    sc.DiffBaseScanID,
-			ScanGroup:         sc.ScanGroup,
-			FocusArea:         sc.FocusArea,
-			SessionID:         sessionID,
-			ResumedFromScanID: resumeOf,
-			ImportPayload:     sc.ImportPayload,
+			AuditRetry:           true,
+			Model:                sc.Model,
+			Effort:               sc.Effort,
+			FindingID:            sc.FindingID,
+			RemediationAttemptID: sc.RemediationAttemptID,
+			SubPath:              sc.SubPath,
+			ScopeMode:            sc.ScopeMode,
+			Ref:                  sc.Ref,
+			Profile:              sc.Profile,
+			EgressPolicy:         sc.EgressPolicy,
+			MaxCostUSD:           sc.MaxCostUSD,
+			RescanMode:           sc.RescanMode,
+			DiffBaseScanID:       sc.DiffBaseScanID,
+			ScanGroup:            sc.ScanGroup,
+			FocusArea:            sc.FocusArea,
+			TriageScanID:         sc.TriageScanID,
+			FallbackFromScanID:   sc.FallbackFromScanID,
+			ExplorationMode:      sc.ExplorationMode,
+			ExplorationPath:      sc.ExplorationPath,
+			SessionID:            sessionID,
+			ResumedFromScanID:    resumeOf,
+			ParentScanID:         &parent,
+			VerificationFeedback: sc.VerificationFeedback,
+			ImportPayload:        sc.ImportPayload,
 		}); err != nil {
+			if errors.Is(err, db.ErrFindingNonViable) {
+				continue
+			}
 			errored++
 			continue
 		}
@@ -364,68 +583,109 @@ func (s *Server) scansRetryFailed(w http.ResponseWriter, r *http.Request) {
 	target := "/scans?status=failed"
 	if repoID > 0 {
 		target = fmt.Sprintf("/repositories/%d#rt3", repoID)
-	} else if skillName != "" {
-		target += "&skill=" + url.QueryEscape(skillName)
+	} else if skillFilter.value() != "" {
+		target += "&skill=" + url.QueryEscape(skillFilter.value())
+	}
+	if repoID <= 0 && completeness != "" {
+		target += "&completeness=" + url.QueryEscape(completeness)
+	}
+	if repoID <= 0 && group != "" {
+		target += "&group=" + url.QueryEscape(group)
 	}
 	s.redirect(w, r, target)
 }
 
 func (s *Server) scansPauseQueued(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
-	res := s.DB.Model(&db.Scan{}).Where("status = ?", db.ScanQueued).Updates(scanStatusUpdates(
+	changed, err := updateScansWithAudit(s.DB.Where("status = ?", db.ScanQueued), scanStatusUpdates(
 		db.ScanPaused,
 		"paused by user",
 		&now,
 		nil,
-	))
-	if res.Error != nil {
-		http.Error(w, res.Error.Error(), http.StatusInternalServerError)
+	), db.AuditEventScanPaused, db.ScanQueued, db.ScanPaused, db.SourceAnalyst)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	setFlash(w, Flash{Category: successKey, Title: fmt.Sprintf("%d queued scans paused", res.RowsAffected)})
+	repos := make(map[uint]bool)
+	for _, scan := range changed {
+		if !repos[scan.RepositoryID] {
+			s.publishScanList(scan.RepositoryID)
+			repos[scan.RepositoryID] = true
+		}
+	}
+	setFlash(w, Flash{Category: successKey, Title: fmt.Sprintf("%d queued scans paused", len(changed))})
 	s.redirect(w, r, "/scans?status=paused")
 }
 
 func scanStatusUpdates(status db.ScanStatus, msg string, finishedAt *time.Time, pausedUntil *time.Time) map[string]any {
-	return map[string]any{
+	updates := map[string]any{
 		statusKey:         status,
 		"status_priority": db.StatusPriorityFor(status),
 		errorKey:          msg,
 		"finished_at":     finishedAt,
 		"paused_until":    pausedUntil,
 	}
+	if status.Terminal() {
+		updates["api_token"] = ""
+	}
+	return updates
 }
 
 func (s *Server) bulkResumePaused(base *gorm.DB) ([]db.Scan, error) {
-	var scans []db.Scan
-	res := base.Model(&scans).Clauses(clause.Returning{
-		Columns: []clause.Column{
-			{Name: "id"},
-			{Name: "kind"},
-			{Name: "finding_id"},
-			{Name: "error"},
-			{Name: "paused_until"},
-		},
-	}).Where("status = ?", db.ScanPaused).Updates(scanStatusUpdates(
-		db.ScanQueued,
-		"",
-		nil,
-		nil,
-	))
-	if res.Error != nil {
-		return nil, res.Error
+	var resumed []db.Scan
+	err := base.Transaction(func(tx *gorm.DB) error {
+		var paused []db.Scan
+		// Opted-out repositories are excluded from both the read and the claim:
+		// recording an opt-out cancels the paused scans it finds, but a scan the
+		// worker pauses while that sweep runs would otherwise stay resumable.
+		if err := tx.Select("id", "repository_id", "kind", "finding_id", "error", "paused_until").
+			Where("status = ?", db.ScanPaused).
+			Where("repository_id NOT IN (?)", s.optedOutRepoIDs()).
+			Find(&paused).Error; err != nil {
+			return err
+		}
+		if len(paused) == 0 {
+			return nil
+		}
+
+		byID := make(map[uint]db.Scan, len(paused))
+		for _, scan := range paused {
+			byID[scan.ID] = scan
+		}
+		var claimed []db.Scan
+		res := tx.Model(&claimed).Clauses(clause.Returning{
+			Columns: []clause.Column{{Name: "id"}},
+		}).Where("status = ?", db.ScanPaused).
+			Where("repository_id NOT IN (?)", s.optedOutRepoIDs()).
+			Updates(scanStatusUpdates(db.ScanQueued, "", nil, nil))
+		if res.Error != nil {
+			return res.Error
+		}
+		resumed = make([]db.Scan, 0, len(claimed))
+		for _, scan := range claimed {
+			resumed = append(resumed, byID[scan.ID])
+			if err := logScanControl(tx.Session(&gorm.Session{NewDB: true}), db.AuditEventScanResumeRequested, byID[scan.ID], scanLineage{}, db.ScanPaused, db.ScanQueued, db.SourceAnalyst); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return scans, nil
+	return resumed, nil
 }
 
 func (s *Server) restorePausedAfterResumeEnqueueFailure(scan db.Scan, err error) error {
 	now := time.Now()
-	return s.DB.Model(&db.Scan{}).Where("id = ? AND status = ?", scan.ID, db.ScanQueued).Updates(scanStatusUpdates(
+	_, restoreErr := updateScansWithAudit(s.DB.Where("id = ? AND status = ?", scan.ID, db.ScanQueued), scanStatusUpdates(
 		db.ScanPaused,
 		"resume failed: "+err.Error(),
 		&now,
 		scan.PausedUntil,
-	)).Error
+	), db.AuditEventScanResumeEnqueueFailed, db.ScanQueued, db.ScanPaused, db.SourceSystem)
+	return restoreErr
 }
 
 func (s *Server) enqueueResumedScan(ctx context.Context, scan db.Scan) error {
@@ -436,6 +696,7 @@ func (s *Server) enqueueResumedScan(ctx context.Context, scan db.Scan) error {
 	if err := s.Queue.Enqueue(ctx, scan.Kind, scan.ID, priority); err != nil {
 		return errors.Join(err, s.restorePausedAfterResumeEnqueueFailure(scan, err))
 	}
+	s.publishScanRow(&scan)
 	return nil
 }
 
@@ -482,6 +743,10 @@ func (s *Server) scanResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.resumeScan(r.Context(), &scan); err != nil {
+		if errors.Is(err, ErrRepoFederationOptOut) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -489,20 +754,24 @@ func (s *Server) scanResume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) resumeScan(ctx context.Context, scan *db.Scan) error {
-	priority := worker.PrioScan
-	if scan.FindingID != nil {
-		priority = worker.PrioFinding
-	}
-	if err := s.Queue.Enqueue(ctx, scan.Kind, scan.ID, priority); err != nil {
+	// Resuming re-queues an existing row instead of going through
+	// enqueueSkillWith, so the opt-out gate has to be repeated here.
+	optedOut, err := s.repoFederationOptedOut(scan.RepositoryID)
+	if err != nil {
 		return err
 	}
-	return s.DB.Model(&db.Scan{}).Where("id = ? AND status = ?", scan.ID, db.ScanPaused).Updates(map[string]any{
-		statusKey:         db.ScanQueued,
-		"status_priority": db.StatusPriorityFor(db.ScanQueued),
-		errorKey:          "",
-		"finished_at":     nil,
-		"paused_until":    nil,
-	}).Error
+	if optedOut {
+		return ErrRepoFederationOptOut
+	}
+	changed, err := updateScansWithAudit(s.DB.Where("id = ? AND status = ?", scan.ID, db.ScanPaused),
+		scanStatusUpdates(db.ScanQueued, "", nil, nil), db.AuditEventScanResumeRequested, db.ScanPaused, db.ScanQueued, db.SourceAnalyst)
+	if err != nil {
+		return err
+	}
+	if len(changed) != 1 {
+		return fmt.Errorf("scan %d is no longer paused", scan.ID)
+	}
+	return s.enqueueResumedScan(ctx, *scan)
 }
 
 func retryFailedToast(retried, skipped, errored int) Flash {
@@ -539,11 +808,16 @@ func (s *Server) scanCancel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "scan is paused", http.StatusBadRequest)
 		return
 	}
-	if s.cancelScan(&scan) {
+	changed, err := s.cancelScanWithAudit(&scan, worker.CancelledByUser)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if changed {
 		// A queued scan isn't in flight, so the worker never publishes a
 		// scan-status event for it; push one ourselves so the repo Scans tab
 		// and the scan page reflect the cancellation live.
-		s.Broker.Publish(Event{Name: "scan-status", ScanID: scan.ID, RepoID: scan.RepositoryID})
+		s.publishScanRow(&scan)
 	}
 	// Deliberately no redirect: cancelling from a list (repo Scans tab, jobs)
 	// should leave the operator on that list so they can cancel the next one,
@@ -581,27 +855,52 @@ func sameOriginReferer(r *http.Request) string {
 	return ref
 }
 
-// cancelScan aborts one non-terminal scan. A running scan is signalled through
-// the worker, which flips its row and publishes scan-status as it unwinds; a
-// queued scan isn't in flight, so we flip the row here (the queue handler drops
-// a cancelled row on pickup) and return true so the caller can publish a
-// scan-status event itself. Returns false when there was nothing to do.
-func (s *Server) cancelScan(scan *db.Scan) (flippedQueued bool) {
-	if s.Worker.Cancel(scan.ID) {
-		return false
+// settleCancelledScanGroups fires the worker's cohort-settled hook for scans
+// this package flipped straight to a terminal state. A queued scan is not in
+// flight, so cancelling it never reaches Worker.finalizeScan and the hook that
+// tells a batch it has drained would never fire: a cohort whose last
+// outstanding sibling is cancelled this way leaves every earlier sibling
+// already suppressed on its account and nothing left to trigger the work.
+//
+// Only rows this call actually flipped are settled — the status is re-read
+// rather than assumed, so a scan the worker claimed between the caller's read
+// and its write is left to the worker. One member per scan_group is enough:
+// the handler answers for the whole cohort, not for the sibling that happened
+// to arrive last.
+func (s *Server) settleCancelledScanGroups(ids ...uint) {
+	if len(ids) == 0 || s.Worker == nil {
+		return
 	}
-	now := time.Now()
-	// Gate on the live status so a scan the worker picks up between the caller's
-	// read and this write doesn't get a "cancelled" row while it keeps running.
-	res := s.DB.Model(&db.Scan{}).
-		Where("id = ? AND status IN ?", scan.ID, []db.ScanStatus{db.ScanQueued, db.ScanRunning}).
-		Updates(map[string]any{
-			statusKey:         db.ScanCancelled,
-			"status_priority": db.StatusPriorityFor(db.ScanCancelled),
-			errorKey:          "cancelled by user",
-			"finished_at":     &now,
-		})
-	return res.RowsAffected > 0
+	var settled []db.Scan
+	if err := s.DB.
+		Where("id IN ? AND status = ? AND scan_group <> ''", ids, db.ScanCancelled).
+		Find(&settled).Error; err != nil {
+		s.Log.Warn("settle cancelled scan groups", "err", err)
+		return
+	}
+	seen := make(map[string]bool, len(settled))
+	for i := range settled {
+		if seen[settled[i].ScanGroup] {
+			continue
+		}
+		seen[settled[i].ScanGroup] = true
+		s.Worker.SettleScanGroup(&settled[i])
+	}
+}
+
+// groupedScanIDs returns the ids of the scans matching a condition that were
+// launched as part of a batch. Ungrouped scans are dropped here rather than
+// downstream so a bulk cancel of ordinary scans costs no extra work.
+func (s *Server) groupedScanIDs(query string, args ...any) []uint {
+	var ids []uint
+	if err := s.DB.Model(&db.Scan{}).
+		Where(query, args...).
+		Where("scan_group <> ''").
+		Pluck("id", &ids).Error; err != nil {
+		s.Log.Warn("collect grouped scan ids", "err", err)
+		return nil
+	}
+	return ids
 }
 
 // scansCancelAll cancels every queued or running scan on a repository — the
@@ -614,27 +913,38 @@ func (s *Server) scansCancelAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	queued := s.DB.Model(&db.Scan{}).
-		Where("repository_id = ? AND status = ?", repoID, db.ScanQueued).
-		Updates(scanStatusUpdates(db.ScanCancelled, "cancelled by user", &now, nil))
-	if queued.Error != nil {
-		http.Error(w, queued.Error.Error(), http.StatusInternalServerError)
+	queued, err := updateScansWithAudit(s.DB.Where("repository_id = ? AND status = ?", repoID, db.ScanQueued),
+		scanStatusUpdates(db.ScanCancelled, worker.CancelledByUser, &now, nil), db.AuditEventScanCancelled, db.ScanQueued, db.ScanCancelled, db.SourceAnalyst)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	grouped := make([]uint, 0, len(queued))
+	for _, scan := range queued {
+		grouped = append(grouped, scan.ID)
+	}
+	s.settleCancelledScanGroups(grouped...)
 	var scans []db.Scan
 	if err := s.DB.Where("repository_id = ? AND status IN ?",
 		repoID, []db.ScanStatus{db.ScanRunning}).Find(&scans).Error; err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	cancelled := int(queued.RowsAffected)
+	cancelled := len(queued)
 	for i := range scans {
-		s.cancelScan(&scans[i])
+		if _, err := s.cancelScanWithAudit(&scans[i], worker.CancelledByUser); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		cancelled++
+	}
+	if cancelled > 0 {
+		s.publishScanList(uint(repoID))
 	}
 	setFlash(w, Flash{Category: successKey, Title: fmt.Sprintf("%d scan(s) cancelled", cancelled)})
 	// Back to the Scans tab: the redirect re-renders the table with fresh DB
 	// state, so every flipped row shows "cancelled" without per-scan SSE pushes.
+	// The push above is for the other pages left open on those rows.
 	s.redirect(w, r, fmt.Sprintf("/repositories/%d#rt3", repoID))
 }
 

@@ -98,3 +98,39 @@ func TestReadSnippet(t *testing.T) {
 		}
 	})
 }
+
+func TestReadSnippet_capsLargeFiles(t *testing.T) {
+	srcDir := t.TempDir()
+	content := make([]byte, snippetMaxBytes+6)
+	copy(content[snippetMaxBytes:], "\ntail\n")
+	if err := os.WriteFile(filepath.Join(srcDir, "big.go"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSnippet(srcDir, "big.go:2"); got != "" {
+		t.Errorf("readSnippet past size cap = %q, want \"\"", got)
+	}
+}
+
+func TestReadSnippet_allowsContainedSymlink(t *testing.T) {
+	srcDir := t.TempDir()
+	writeNumberedFile(t, srcDir, "a.go", 20)
+	if err := os.Symlink("a.go", filepath.Join(srcDir, "alias.go")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSnippet(srcDir, "alias.go:10"); !strings.Contains(got, "line 10") {
+		t.Errorf("readSnippet via contained symlink = %q, want line 10", got)
+	}
+}
+
+func TestReadSnippet_refusesSymlinkedRoot(t *testing.T) {
+	realRoot := t.TempDir()
+	writeNumberedFile(t, realRoot, "host-secret.go", 2)
+	srcDir := filepath.Join(t.TempDir(), "src")
+	if err := os.Symlink(realRoot, srcDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := readSnippet(srcDir, "host-secret.go:1"); got != "" {
+		t.Errorf("readSnippet through symlinked root = %q, want empty", got)
+	}
+}

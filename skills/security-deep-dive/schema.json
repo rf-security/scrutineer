@@ -41,6 +41,7 @@
 
     "findings":  { "type": "array", "items": { "$ref": "#/$defs/finding" } },
     "ruled_out": { "type": "array", "items": { "$ref": "#/$defs/ruled_out_entry" } },
+    "coverage": { "$ref": "#/$defs/coverage_claim" },
 
     "prior_art": { "$ref": "#/$defs/markdown" },
     "reach":     { "$ref": "#/$defs/markdown" }
@@ -58,6 +59,62 @@
     "confidence": {
       "type": "string",
       "enum": ["high", "medium", "low"]
+    },
+    "coverage_disposition": {
+      "type": "string",
+      "enum": ["reviewed_clean", "reviewed_findings", "supporting", "deferred", "excluded", "failed", "cost_capped"]
+    },
+    "coverage_claim": {
+      "type": "object",
+      "required": ["receipts"],
+      "additionalProperties": false,
+      "properties": {
+        "receipts": { "type": "array", "items": { "$ref": "#/$defs/coverage_receipt" } },
+        "surfaces": { "type": "array", "items": { "$ref": "#/$defs/coverage_surface" } },
+        "open_questions": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "dropped_findings": { "type": "array", "items": { "$ref": "#/$defs/coverage_dropped_finding" } }
+      }
+    },
+    "coverage_receipt": {
+      "type": "object",
+      "required": ["path", "disposition"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "disposition": { "$ref": "#/$defs/coverage_disposition" },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "disposition": { "enum": ["deferred", "excluded", "failed", "cost_capped"] } }, "required": ["disposition"] },
+          "then": { "required": ["reason"] }
+        }
+      ]
+    },
+    "coverage_surface": {
+      "type": "object",
+      "required": ["name", "disposition", "evidence_ref"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "disposition": { "$ref": "#/$defs/coverage_disposition" },
+        "evidence_ref": { "type": "string", "minLength": 1 }
+      }
+    },
+    "coverage_dropped_finding": {
+      "type": "object",
+      "required": ["reason"],
+      "additionalProperties": false,
+      "properties": {
+        "fingerprint": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 },
+        "detail": { "type": "string" }
+      },
+      "anyOf": [
+        { "required": ["fingerprint"] },
+        { "required": ["path"] }
+      ]
     },
     "sink_class": {
       "type": "string",
@@ -81,7 +138,8 @@
         "Round-trip integrity",
         "Authorization and access control",
         "Temporary files",
-        "Agentic"
+        "Agentic",
+        "API misuse"
       ]
     },
     "sink_id":    { "type": "string", "pattern": "^S[0-9]+$" },
@@ -171,7 +229,8 @@
         "sinks":   { "type": "array", "items": { "$ref": "#/$defs/sink_id" }, "minItems": 1 },
         "step":    { "$ref": "#/$defs/step" },
         "reason":  { "$ref": "#/$defs/markdown" },
-        "summary": { "type": "string" }
+        "summary": { "type": "string" },
+        "analyst_feedback_ids": { "type": "array", "maxItems": 20, "uniqueItems": true, "items": { "type": "integer", "minimum": 1 }, "description": "review_id of each staged analyst_feedback decision whose reason this ruling relied on after current-code evidence confirmed it still holds. Omit or leave empty when no decision was relied on." }
       }
     },
 
@@ -187,6 +246,7 @@
         "id":            { "$ref": "#/$defs/finding_id" },
         "sinks":         { "type": "array", "items": { "$ref": "#/$defs/sink_id" }, "minItems": 1 },
         "title":         { "type": "string" },
+        "summary":       { "type": "string", "minLength": 1, "description": "One plain-prose paragraph of four sentences, shown under the title on the finding page. The first names the affected package, version and entry point, the second the minimum conditions for it to be a security bug, the third what the bug is, and the fourth the proof of concept result with the path it took to the bug and the operating system it ran on. When no reproduction ran, the fourth sentence says so and why instead of naming a result or an operating system. No file paths, line numbers or source-level trace." },
         "severity":      { "$ref": "#/$defs/severity" },
         "confidence":    { "$ref": "#/$defs/confidence" },
         "cwe":           { "$ref": "#/$defs/cwe" },
@@ -194,11 +254,14 @@
         "affected":      { "type": "string" },
         "reachability":  { "$ref": "#/$defs/reachability" },
         "quality_tier":  { "$ref": "#/$defs/quality_tier" },
+        "rule": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9][a-z0-9._-]*$", "description": "Optional stable bug family as a lowercase slug, the same for every finding of this kind in any repository, e.g. sql-injection, path-traversal, missing-authz-check, integer-overflow-alloc."},
+        "anchor": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Optional short name for the broken root control, written so it survives file moves and line drift: the guard, check or invariant that is missing or wrong, e.g. archive entry names are joined to the extraction root without rejecting parent segments. No file paths, line numbers or finding ids. Two findings with the same rule and anchor describe the same root cause."},
+        "instance": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Optional, only when one root cause is independently attackable at several sites: names this site, e.g. the endpoint or parameter, so it stays apart from the other sites with the same rule and anchor."},
         "reach_checked": { "type": "integer", "minimum": 0 },
         "reach_exposed": { "type": "integer", "minimum": 0 },
         "trace":      { "$ref": "#/$defs/markdown" },
         "boundary":   { "$ref": "#/$defs/markdown" },
-        "validation": { "$ref": "#/$defs/markdown", "description": "The reproduction: the script or commands you ran, verbatim and in full, followed by their output. The script content is mandatory, not a description of it — output alone, without the thing that produced it, cannot be re-run or acted on by a later verify pass." },
+        "validation": { "$ref": "#/$defs/markdown", "description": "The reproduction: every script and crafted input verbatim in a separate closed Markdown fence with language filename=relative/path on its opening line. Use unique safe relative paths and reserve README.md for bundle instructions. Include exact build/run commands in a sh filename=run.sh fence. Put observed output and quoted source excerpts in separate unnamed text or console fences. Close fences on their own lines. Include the full file contents, not descriptions or --- FILENAME --- delimiters." },
         "prior_art":  { "$ref": "#/$defs/markdown" },
         "discovered_via": { "type": "string", "enum": ["source", "issue-tracker", "advisory", "documentation"], "description": "How this finding was first identified. source = found by reading code. issue-tracker = an open or closed issue described it. advisory = a prior CVE/GHSA on this or a sibling project pointed at it. documentation = the project's own docs describe the weakness. Folded into prior_art on ingest so disclose can vary its opening line; not a separate database column." },
         "reach":      { "$ref": "#/$defs/markdown" },

@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"errors"
+	"flag"
 	"reflect"
 	"strings"
 	"testing"
 
+	"scrutineer/internal/egressgrant"
 	"scrutineer/internal/worker"
 )
 
@@ -77,6 +79,25 @@ func TestParseProxyConfig_RequiresTokenAndAllow(t *testing.T) {
 	}
 }
 
+func TestParseProxyConfig_RequiredCapability(t *testing.T) {
+	env := envMap(map[string]string{
+		"SCRUTINEER_PROXY_TOKEN": "tok",
+		"SCRUTINEER_PROXY_ALLOW": "example.com",
+	})
+	if _, err := parseProxyConfig([]string{"--require-capability=" + worker.ProxyCapabilityDenyAPIConnect}, env); err != nil {
+		t.Fatalf("supported capability rejected: %v", err)
+	}
+	if _, err := parseProxyConfig([]string{"--require-capability=unknown"}, env); err == nil {
+		t.Fatal("unsupported required capability accepted")
+	}
+	if _, err := parseProxyConfig([]string{"--require-capability=unknown", "-h"}, env); err == nil || errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("unsupported capability hidden by help: %v", err)
+	}
+	if _, err := parseProxyConfig([]string{"--require-capability=" + worker.ProxyCapabilityDenyAPIConnect, "-h"}, env); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("supported capability with help: got %v, want flag.ErrHelp", err)
+	}
+}
+
 func TestSplitAllow(t *testing.T) {
 	cases := []struct {
 		in   string
@@ -103,6 +124,7 @@ func TestEgressSidecarEnvContract(t *testing.T) {
 		Token:     "tok",
 		Allow:     []string{"*.anthropic.com", "host.docker.internal"},
 		APIPort:   "8080",
+		HostPorts: []string{"11434"},
 		GatewayIP: "192.0.2.9",
 	}
 	env := map[string]string{}
@@ -123,6 +145,9 @@ func TestEgressSidecarEnvContract(t *testing.T) {
 	}
 	if got.apiPort != cfg.APIPort {
 		t.Errorf("api port: host set %q, sidecar read %q", cfg.APIPort, got.apiPort)
+	}
+	if !reflect.DeepEqual(got.hostPorts, cfg.HostPorts) {
+		t.Errorf("host ports: host set %v, sidecar read %v", cfg.HostPorts, got.hostPorts)
 	}
 	if got.listen != worker.SidecarListenFirstIface+":3128" {
 		t.Errorf("listen: sidecar read %q, want %s:3128", got.listen, worker.SidecarListenFirstIface)
@@ -176,5 +201,44 @@ func TestDispatch_RoutesProxy(t *testing.T) {
 	}
 	if err == nil {
 		t.Error("expected an error from proxy with no token/allowlist configured")
+	}
+}
+
+func TestParseProxyConfig_CapabilityList(t *testing.T) {
+	env := envMap(map[string]string{"SCRUTINEER_PROXY_TOKEN": "tok", "SCRUTINEER_PROXY_ALLOW": "example.com"})
+	both := "--require-capability=" + worker.ProxyCapabilityDenyAPIConnect + "," + worker.ProxyCapabilityEgressPortGrants
+	if _, err := parseProxyConfig([]string{both}, env); err != nil {
+		t.Fatalf("known capability list rejected: %v", err)
+	}
+	if _, err := parseProxyConfig([]string{both + ",unknown"}, env); err == nil || !strings.Contains(err.Error(), "unsupported required capability") {
+		t.Fatalf("unknown list item accepted: %v", err)
+	}
+	if _, err := parseProxyConfig([]string{both, "-h"}, env); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("capability list with help: got %v, want flag.ErrHelp", err)
+	}
+}
+
+func TestParseProxyConfig_Grants(t *testing.T) {
+	env := map[string]string{
+		"SCRUTINEER_PROXY_TOKEN":  "tok",
+		"SCRUTINEER_PROXY_ALLOW":  "example.com",
+		"SCRUTINEER_PROXY_GRANTS": "*.example.org:443|8443,api.ecosyste.ms:443",
+	}
+	got, err := parseProxyConfig(nil, envMap(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []egressgrant.Grant{
+		{Host: "*.example.org", Ports: []string{"443", "8443"}},
+		{Host: "api.ecosyste.ms", Ports: []string{"443"}},
+	}
+	if !reflect.DeepEqual(got.grants, want) {
+		t.Errorf("grants = %+v, want %+v", got.grants, want)
+	}
+	for _, bad := range []string{"api.ecosyste.ms", "10.0.0.1:443", "a.example.com:0"} {
+		env["SCRUTINEER_PROXY_GRANTS"] = bad
+		if _, err := parseProxyConfig(nil, envMap(env)); err == nil {
+			t.Errorf("bad grants %q accepted", bad)
+		}
 	}
 }

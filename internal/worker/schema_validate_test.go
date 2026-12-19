@@ -6,11 +6,11 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/db/dbtest"
 	"scrutineer/internal/queue"
 )
 
@@ -85,10 +85,7 @@ func TestValidateReportSchema_capsErrorCount(t *testing.T) {
 
 func newSchemaTestWorker(t *testing.T, strict bool) (*Worker, *db.Skill, *db.Scan) {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	skill := db.Skill{
@@ -139,10 +136,7 @@ func (r *sequenceRunner) RunSkill(_ context.Context, sj SkillJob, emit func(Even
 
 func newQueuedSchemaSkillWorker(t *testing.T, strict bool, runner SkillRunner) (*Worker, uint, uint) {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	skill := db.Skill{
@@ -171,7 +165,7 @@ func TestParseSkillOutput_schemaWarnAndContinue(t *testing.T) {
 	// posture parser only decodes tier+summary and ignores unknown keys.
 	report := `{"tier":"ready","summary":"ok","extra":1}`
 	var events []Event
-	err := w.parseSkillOutput(skill, scan, report, func(e Event) { events = append(events, e) })
+	err := w.parseSkillOutput(context.Background(), skill, scan, report, func(e Event) { events = append(events, e) })
 	if err != nil {
 		t.Fatalf("warn mode should not return error: %v", err)
 	}
@@ -341,7 +335,7 @@ func TestParseSkillOutput_schemaStrictFails(t *testing.T) {
 
 	report := `{"tier":{"x":1}}`
 	var events []Event
-	err := w.parseSkillOutput(skill, scan, report, func(e Event) { events = append(events, e) })
+	err := w.parseSkillOutput(context.Background(), skill, scan, report, func(e Event) { events = append(events, e) })
 
 	var sve *SchemaValidationError
 	if !errors.As(err, &sve) {
@@ -366,7 +360,7 @@ func TestParseSkillOutput_schemaMessageUsesOutputFile(t *testing.T) {
 	skill.OutputFile = "custom-output.json"
 
 	var events []Event
-	err := w.parseSkillOutput(skill, scan, `{"tier":"ready","summary":"ok","extra":1}`, func(e Event) { events = append(events, e) })
+	err := w.parseSkillOutput(context.Background(), skill, scan, `{"tier":"ready","summary":"ok","extra":1}`, func(e Event) { events = append(events, e) })
 	if err != nil {
 		t.Fatalf("warn mode should not fail on schema mismatch: %v", err)
 	}
@@ -385,7 +379,7 @@ func TestParseSkillOutput_schemaStrictPassesThrough(t *testing.T) {
 	w, skill, scan := newSchemaTestWorker(t, true)
 
 	report := `{"tier":"partial","summary":"ok"}`
-	if err := w.parseSkillOutput(skill, scan, report, func(Event) {}); err != nil {
+	if err := w.parseSkillOutput(context.Background(), skill, scan, report, func(Event) {}); err != nil {
 		t.Fatalf("valid report should not error in strict mode: %v", err)
 	}
 	var repo db.Repository
@@ -396,10 +390,7 @@ func TestParseSkillOutput_schemaStrictPassesThrough(t *testing.T) {
 }
 
 func TestWrap_schemaStrictKeepsReportOnFailure(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	skill := db.Skill{
@@ -442,7 +433,7 @@ func TestParseSkillOutput_noSchemaSkipsValidation(t *testing.T) {
 	w, skill, scan := newSchemaTestWorker(t, true)
 	skill.SchemaJSON = ""
 
-	if err := w.parseSkillOutput(skill, scan, `{"tier":"ready"}`, func(Event) {}); err != nil {
+	if err := w.parseSkillOutput(context.Background(), skill, scan, `{"tier":"ready"}`, func(Event) {}); err != nil {
 		t.Fatalf("no schema should skip validation: %v", err)
 	}
 }

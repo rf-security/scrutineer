@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"scrutineer/internal/db"
 )
@@ -32,6 +34,7 @@ func TestFindingFields(t *testing.T) {
 		"severity":             {"Critical"},
 		"cve_id":               {" CVE-2026-12345 "},
 		"affected":             {">=1.0.0 <2.0.0"},
+		"disclosure_title":     {"Analyst-set advisory summary"},
 		"suggested_recipients": {"@alice (CODEOWNERS: crypto/*)"},
 		"ignored":              {"x"}, // not in analystFields, dropped
 		"resolution":           {""},  // present but unchanged, no-op
@@ -39,21 +42,22 @@ func TestFindingFields(t *testing.T) {
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("status = %d, want 303; body=%s", w.Code, w.Body)
 	}
-	if loc := w.Header().Get("Location"); loc != fmt.Sprintf("/findings/%d", f.ID) {
+	if loc := w.Header().Get("Location"); loc != fmt.Sprintf("/findings/%d#disclosure-fields", f.ID) {
 		t.Errorf("Location = %q", loc)
 	}
 
 	var got db.Finding
 	s.DB.First(&got, f.ID)
 	if got.Severity != "Critical" || got.CVEID != "CVE-2026-12345" || got.Affected != ">=1.0.0 <2.0.0" ||
+		got.DisclosureTitle != "Analyst-set advisory summary" ||
 		got.SuggestedRecipients != "@alice (CODEOWNERS: crypto/*)" {
-		t.Errorf("after edit: severity=%q cve=%q affected=%q recipients=%q",
-			got.Severity, got.CVEID, got.Affected, got.SuggestedRecipients)
+		t.Errorf("after edit: severity=%q cve=%q affected=%q disclosure_title=%q recipients=%q",
+			got.Severity, got.CVEID, got.Affected, got.DisclosureTitle, got.SuggestedRecipients)
 	}
 	var hist []db.FindingHistory
 	s.DB.Where("finding_id = ?", f.ID).Find(&hist)
-	if len(hist) != 4 {
-		t.Errorf("history rows = %d, want 4 (severity, cve_id, affected, suggested_recipients)", len(hist))
+	if len(hist) != 5 {
+		t.Errorf("history rows = %d, want 5 (severity, cve_id, affected, disclosure_title, suggested_recipients)", len(hist))
 	}
 	for _, h := range hist {
 		if h.Source != db.SourceAnalyst {
@@ -71,12 +75,78 @@ func TestFindingFields(t *testing.T) {
 		t.Errorf("GHSAID = %q, want empty (rejected value should not be stored)", got.GHSAID)
 	}
 	s.DB.Where("finding_id = ?", f.ID).Find(&hist)
-	if len(hist) != 4 {
-		t.Errorf("history rows after rejected write = %d, want still 4", len(hist))
+	if len(hist) != 5 {
+		t.Errorf("history rows after rejected write = %d, want still 5", len(hist))
 	}
 
 	if w := postForm(t, s, "/findings/999999/fields", url.Values{"severity": {"Low"}}); w.Code != http.StatusNotFound {
 		t.Errorf("missing finding: status = %d, want 404", w.Code)
+	}
+}
+
+func TestFindingDisclosureDraftSavePersistsEditedMarkdown(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f := seedFindingForForm(t, s)
+	const draft = "## Summary\n\nEdited text with `inline code`.\n\n- one\n  - two\n\n```ruby\nputs :ok\n```"
+
+	w := postForm(t, s, fmt.Sprintf("/findings/%d/disclosure-draft", f.ID), url.Values{
+		"disclosure_draft": {draft},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303; body=%s", w.Code, w.Body)
+	}
+	if got := w.Header().Get("Location"); got != fmt.Sprintf("/findings/%d#disclosure", f.ID) {
+		t.Errorf("Location = %q, want disclosure anchor", got)
+	}
+
+	var got db.Finding
+	s.DB.First(&got, f.ID)
+	if got.DisclosureDraft != draft {
+		t.Errorf("saved disclosure draft changed\nwant:\n%s\ngot:\n%s", draft, got.DisclosureDraft)
+	}
+	var history db.FindingHistory
+	if err := s.DB.Where("finding_id = ? AND field = ?", f.ID, "disclosure_draft").First(&history).Error; err != nil {
+		t.Fatalf("load disclosure history: %v", err)
+	}
+	if history.Source != db.SourceAnalyst || history.NewValue != draft {
+		t.Errorf("history = %+v, want analyst edit with saved markdown", history)
+	}
+
+	if w := postForm(t, s, "/findings/999999/disclosure-draft", url.Values{
+		"disclosure_draft": {draft},
+	}); w.Code != http.StatusNotFound {
+		t.Errorf("missing finding status = %d, want 404", w.Code)
+	}
+}
+
+func TestFindingDisclosureDraftSaveNormalizesBrowserNewlines(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f := seedFindingForForm(t, s)
+	const saved = "first line\nsecond line"
+	if err := s.DB.Model(&f).Update("disclosure_draft", saved).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	w := postForm(t, s, fmt.Sprintf("/findings/%d/disclosure-draft", f.ID), url.Values{
+		"disclosure_draft": {"first line\r\nsecond line"},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303; body=%s", w.Code, w.Body)
+	}
+
+	var got db.Finding
+	s.DB.First(&got, f.ID)
+	if got.DisclosureDraft != saved {
+		t.Errorf("saved disclosure newlines = %q, want %q", got.DisclosureDraft, saved)
+	}
+	var historyCount int64
+	s.DB.Model(&db.FindingHistory{}).
+		Where("finding_id = ? AND field = ?", f.ID, "disclosure_draft").
+		Count(&historyCount)
+	if historyCount != 0 {
+		t.Errorf("history rows = %d, want 0 for an unchanged browser submission", historyCount)
 	}
 }
 
@@ -171,6 +241,37 @@ func TestFindingCommunications(t *testing.T) {
 	}
 }
 
+// TestFindingNotes pins the analyst author on finding-page notes, the refusal
+// of an empty note, and the timestamp-only line of a note saved without one.
+func TestFindingNotes(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f := seedFindingForForm(t, s)
+	legacy := db.FindingNote{FindingID: f.ID, Body: "legacy note", CreatedAt: time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)}
+	s.DB.Create(&legacy)
+	path := fmt.Sprintf("/findings/%d/notes", f.ID)
+
+	if w := postForm(t, s, path, url.Values{"body": {"  "}}); w.Code != http.StatusUnprocessableEntity {
+		t.Errorf("empty note: status = %d, want 422", w.Code)
+	}
+	if w := postForm(t, s, path, url.Values{"body": {"checked the parser"}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303; body=%s", w.Code, w.Body)
+	}
+	var rows []db.FindingNote
+	s.DB.Where("finding_id = ?", f.ID).Order("id").Find(&rows)
+	if len(rows) != 2 || rows[1].Body != "checked the parser" || rows[1].By != "analyst" {
+		t.Fatalf("notes = %+v, want the legacy note plus one by analyst", rows)
+	}
+
+	body := getPage(t, s, fmt.Sprintf("/findings/%d", f.ID)).Body.String()
+	if want := "analyst · " + rows[1].CreatedAt.Format("2006-01-02 15:04"); !strings.Contains(body, want) {
+		t.Errorf("page missing %q", want)
+	}
+	if want := ">2026-01-02 03:04</div>"; !strings.Contains(body, want) {
+		t.Errorf("legacy note line missing %q", want)
+	}
+}
+
 func TestFindingReferences(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
@@ -238,5 +339,37 @@ func TestFindingLabels(t *testing.T) {
 	}
 	if got := labelsOf(); len(got) != 0 {
 		t.Errorf("labels after clear = %v, want []", got)
+	}
+}
+
+func TestFindingFieldsSummarySeverity(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f := seedFindingForForm(t, s)
+	s.DB.Model(&f).Update("cwe", "CWE-79")
+
+	page := getPage(t, s, fmt.Sprintf("/findings/%d", f.ID)).Body.String()
+	if n := strings.Count(page, `name="severity"`); n != 1 {
+		t.Fatalf("severity inputs = %d, want 1", n)
+	}
+	summary, _, _ := strings.Cut(page, `id="disclosure-fields"`)
+	if !strings.Contains(summary, `name="severity"`) || !strings.Contains(summary, `name="anchor" value="finding-summary"`) {
+		t.Fatal("severity form is not in the summary block")
+	}
+
+	path := fmt.Sprintf("/findings/%d/fields", f.ID)
+	w := postForm(t, s, path, url.Values{"severity": {"Low"}, "anchor": {"finding-summary"}})
+	if loc := w.Header().Get("Location"); w.Code != http.StatusSeeOther || loc != fmt.Sprintf("/findings/%d#finding-summary", f.ID) {
+		t.Fatalf("status = %d, Location = %q", w.Code, loc)
+	}
+	var got db.Finding
+	s.DB.First(&got, f.ID)
+	if got.Severity != "Low" || got.CWE != "CWE-79" {
+		t.Errorf("severity = %q, cwe = %q; want Low, CWE-79", got.Severity, got.CWE)
+	}
+
+	w = postForm(t, s, path, url.Values{"severity": {"High"}, "anchor": {"elsewhere"}})
+	if loc := w.Header().Get("Location"); loc != fmt.Sprintf("/findings/%d#disclosure-fields", f.ID) {
+		t.Errorf("unknown anchor: Location = %q", loc)
 	}
 }

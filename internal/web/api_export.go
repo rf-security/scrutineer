@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -23,17 +25,108 @@ const exportPrefix = "/api/v1"
 
 func (s *Server) exportHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /repositories/{id}", s.apiDeleteRepository)
+	mux.HandleFunc("GET /repositories/{id}", s.apiExportRepository)
 	mux.HandleFunc("GET /repositories/{id}/findings", s.apiExportRepoFindings)
 	mux.HandleFunc("GET /repositories", s.apiExportRepositories)
+	mux.HandleFunc("DELETE /findings/{id}", s.apiDeleteFinding)
+	mux.HandleFunc("GET /findings/{id}", s.apiExportFinding)
 	mux.HandleFunc("GET /findings", s.apiExportFindings)
 	mux.HandleFunc("GET /scans", s.apiExportScans)
 	mux.HandleFunc("POST /import", s.handleImport)
-	// Audit endpoints return instance-wide findings and review aggregates,
-	// so they live behind the host-only boundary with the other operator
-	// exports rather than under per-scan bearer auth (#454).
+	mux.HandleFunc("POST /import/oss-crs", s.handleImportOSSCRS)
+	mux.HandleFunc("GET /repositories/{id}/import-artifacts", s.apiListImportArtifacts)
+	mux.HandleFunc("GET /import-artifacts/{id}", s.apiDownloadImportArtifact)
+	// Audit endpoints return instance-wide findings, review aggregates and
+	// queue depth, so they live behind the host-only boundary with the other
+	// operator exports rather than under per-scan bearer auth (#454).
 	mux.HandleFunc("GET /audit/queue", s.apiAuditQueue)
 	mux.HandleFunc("GET /audit/metrics", s.apiAuditMetrics)
+	mux.HandleFunc("GET /audit/queue-depth", s.apiAuditQueueDepth)
 	return mux
+}
+
+func (s *Server) apiDeleteRepository(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.loadExportRepositoryByID(w, r)
+	if !ok {
+		return
+	}
+	deleted, err := s.deleteRepository(repo)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeAPIError(w, http.StatusNotFound, "repository not found")
+			return
+		}
+		if errors.Is(err, errRepositoryDeleteInFlight) {
+			writeAPIError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.removeRepositoryArtifacts(deleted)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) apiDeleteFinding(w http.ResponseWriter, r *http.Request) {
+	finding, ok := s.loadExportFindingByID(w, r)
+	if !ok {
+		return
+	}
+	deleted, err := s.deleteFinding(finding)
+	if err != nil {
+		if errors.Is(err, errFindingDeleteInFlight) {
+			writeAPIError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.removeFindingArtifacts(deleted)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) loadExportRepositoryByID(w http.ResponseWriter, r *http.Request) (db.Repository, bool) {
+	var repo db.Repository
+	id, ok := exportPathID(w, r, "repository")
+	if !ok {
+		return repo, false
+	}
+	if err := s.DB.First(&repo, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeAPIError(w, http.StatusNotFound, "repository not found")
+			return repo, false
+		}
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return repo, false
+	}
+	return repo, true
+}
+
+func (s *Server) loadExportFindingByID(w http.ResponseWriter, r *http.Request) (db.Finding, bool) {
+	var finding db.Finding
+	id, ok := exportPathID(w, r, "finding")
+	if !ok {
+		return finding, false
+	}
+	if err := s.DB.First(&finding, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeAPIError(w, http.StatusNotFound, "finding not found")
+			return finding, false
+		}
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return finding, false
+	}
+	return finding, true
+}
+
+func exportPathID(w http.ResponseWriter, r *http.Request, name string) (int, bool) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "invalid "+name+" id")
+		return 0, false
+	}
+	return id, true
 }
 
 // repositoryExportRow is the selected Repositories-tab projection used by the
@@ -48,6 +141,7 @@ type repositoryExportRow struct {
 	Owner              string
 	Languages          string
 	Stars              int
+	Origin             string
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 	LastScanID         *uint
@@ -68,7 +162,49 @@ func (s *Server) apiExportRepositories(w http.ResponseWriter, r *http.Request) {
 	if !validateExportFormat(w, r) {
 		return
 	}
-	q := s.DB.Table("repositories").
+	q := s.repositoryExportQuery().Order("repositories.updated_at desc")
+	streamJSONL(w, q, s.Log, repositoryExport)
+}
+
+// apiExportRepository returns one repository with the same shape as a line of
+// the repositories JSONL export.
+func (s *Server) apiExportRepository(w http.ResponseWriter, r *http.Request) {
+	if !validateExportFormat(w, r) {
+		return
+	}
+	id, ok := exportPathID(w, r, "repository")
+	if !ok {
+		return
+	}
+	var rows []repositoryExportRow
+	if err := s.repositoryExportQuery().Where("repositories.id = ?", id).Limit(1).Scan(&rows).Error; err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(rows) == 0 {
+		writeAPIError(w, http.StatusNotFound, "repository not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, repositoryExport(rows[0]))
+}
+
+// apiExportFinding returns one finding with the same shape as a line of the
+// findings JSONL export.
+func (s *Server) apiExportFinding(w http.ResponseWriter, r *http.Request) {
+	if !validateExportFormat(w, r) {
+		return
+	}
+	finding, ok := s.loadExportFindingByID(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, findingExport(finding))
+}
+
+// repositoryExportQuery selects the repositoryExportRow projection shared by
+// the repositories export and the single-repository read.
+func (s *Server) repositoryExportQuery() *gorm.DB {
+	return s.DB.Table("repositories").
 		Select(`repositories.id,
 			repositories.url,
 			repositories.name,
@@ -76,6 +212,7 @@ func (s *Server) apiExportRepositories(w http.ResponseWriter, r *http.Request) {
 			repositories.owner,
 			repositories.languages,
 			repositories.stars,
+			repositories.origin,
 			repositories.created_at,
 			repositories.updated_at,
 			last_scans.id AS last_scan_id,
@@ -88,18 +225,16 @@ func (s *Server) apiExportRepositories(w http.ResponseWriter, r *http.Request) {
 			(` + deepDiveFindingsCountSQL + `) AS findings_count`).
 		Joins(`LEFT JOIN scans AS last_scans ON last_scans.id = (
 			SELECT id FROM scans
-			WHERE repository_id = repositories.id
+			WHERE repository_id = repositories.id AND candidate_of_scan_id IS NULL
 			ORDER BY id DESC
 			LIMIT 1
-		)`).
-		Order("repositories.updated_at desc")
-	streamJSONL(w, q, repositoryExport)
+		)`)
 }
 
 func (s *Server) apiExportRepoFindings(w http.ResponseWriter, r *http.Request) {
 	format := r.URL.Query().Get("format")
-	if format != "" && format != "jsonl" && format != "bundle" {
-		writeAPIError(w, http.StatusBadRequest, "unsupported format: jsonl or bundle")
+	if format != "" && format != "jsonl" && format != "bundle" && format != "sarif" {
+		writeAPIError(w, http.StatusBadRequest, "unsupported format: jsonl, bundle or sarif")
 		return
 	}
 	// encrypt only applies to the bundle format. Rejecting it here is a
@@ -110,24 +245,17 @@ func (s *Server) apiExportRepoFindings(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "encrypt requires format=bundle")
 		return
 	}
-	// scope=findings curates the bundle to the Findings bucket (deep-dive,
-	// vuln-scan, imports), dropping per-repo scanner noise. Like encrypt it only
-	// applies to the bundle format; reject it elsewhere rather than silently
-	// returning the full set a caller asked to narrow.
-	scope := r.URL.Query().Get("scope")
-	if scope != "" && scope != "findings" {
-		writeAPIError(w, http.StatusBadRequest, "unsupported scope: findings")
-		return
-	}
-	if scope != "" && format != "bundle" {
-		writeAPIError(w, http.StatusBadRequest, "scope requires format=bundle")
+	// scope=findings curates every format to the Findings bucket (deep-dive,
+	// vuln-scan, imports), dropping per-repo scanner noise. Unknown values are
+	// rejected rather than silently returning the full set a caller asked to
+	// narrow.
+	if !validFindingScope(w, r) {
 		return
 	}
 	// include=all promotes the bundle to the archival superset (the operator's
 	// enrichment, disclosure work product, and notes/comms/refs child records).
-	// Like encrypt and scope it only applies to the bundle format; reject it
-	// elsewhere rather than silently returning the lean default a caller asked
-	// to widen.
+	// Like encrypt it only applies to the bundle format; reject it elsewhere
+	// rather than silently returning the lean default a caller asked to widen.
 	include := r.URL.Query().Get("include")
 	if include != "" && include != "all" {
 		writeAPIError(w, http.StatusBadRequest, "unsupported include: all")
@@ -149,11 +277,15 @@ func (s *Server) apiExportRepoFindings(w http.ResponseWriter, r *http.Request) {
 		s.apiExportRepoBundle(w, r, &repo)
 		return
 	}
+	if format == "sarif" {
+		s.apiExportRepoSARIF(w, r, &repo)
+		return
+	}
 	q := s.DB.Model(&db.Finding{}).
 		Where("repository_id = ?", id).
 		Order("id desc")
 	q = applyFindingFilters(q, r)
-	streamJSONL(w, q, findingExport)
+	streamJSONL(w, q, s.Log, findingExport)
 }
 
 // sharingBundle is the self-contained sharing format that round-trips
@@ -215,10 +347,15 @@ type sharingFinding struct {
 	QualityTier  string `json:"quality_tier,omitempty"`
 	Boundary     string `json:"boundary,omitempty"`
 	Validation   string `json:"validation,omitempty"`
+	Summary      string `json:"summary,omitempty"`
 	PriorArt     string `json:"prior_art,omitempty"`
 	Reach        string `json:"reach,omitempty"`
 	Rating       string `json:"rating,omitempty"`
 	FixCommit    string `json:"fix_commit,omitempty"`
+	// Model is provenance like Commit and VID — which model produced the
+	// finding on the exporting instance — so it rides the default bundle
+	// and survives the round-trip into the receiver's Finding.Model.
+	Model string `json:"model,omitempty"`
 
 	// Sinks rides the default bundle. Everything below it is populated only for
 	// include=all; omitempty keeps a default bundle byte-identical to the
@@ -234,14 +371,19 @@ type sharingFinding struct {
 	CVSSv4Vector            string `json:"cvss_v4_vector,omitempty"`
 	Mitigation              string `json:"mitigation,omitempty"`
 	MitigationSemgrep       string `json:"mitigation_semgrep,omitempty"`
+	MinimizedReproducer     string `json:"minimized_reproducer,omitempty"`
 	BreakingChange          string `json:"breaking_change,omitempty"`
 	BreakingChangeRationale string `json:"breaking_change_rationale,omitempty"`
 	DupCheck                string `json:"dup_check,omitempty"`
 	DisclosureDraft         string `json:"disclosure_draft,omitempty"`
+	DisclosureTitle         string `json:"disclosure_title,omitempty"`
 	SuggestedRecipients     string `json:"suggested_recipients,omitempty"`
 	ExploitedInWild         string `json:"exploited_in_wild,omitempty"`
 	ExploitedInWildEvidence string `json:"exploited_in_wild_evidence,omitempty"`
 	UpstreamFixCommit       string `json:"upstream_fix_commit,omitempty"`
+	Rule                    string `json:"rule,omitempty"`
+	Anchor                  string `json:"anchor,omitempty"`
+	Instance                string `json:"instance,omitempty"`
 
 	Notes          []sharingNote          `json:"notes,omitempty"`
 	Communications []sharingCommunication `json:"communications,omitempty"`
@@ -287,13 +429,6 @@ func (s *Server) apiExportRepoBundle(w http.ResponseWriter, r *http.Request, rep
 	var findings []db.Finding
 	q := s.DB.Where("repository_id = ?", repo.ID).
 		Order("id desc")
-	if r.URL.Query().Get("scope") == "findings" {
-		// Curate to the Findings bucket — drop semgrep/zizmor scanner noise,
-		// keep deep-dive, vuln-scan, and operator imports (nonScannerScanFilter,
-		// the same predicate the Findings tab uses). Validated in
-		// apiExportRepoFindings; the default (no scope) shares every finding.
-		q = q.Where(nonScannerScanFilter)
-	}
 	if includeAll {
 		// Load the child records only for the archival superset. Ordered so the
 		// bundle is deterministic (byte-stable re-exports) and reads in the same
@@ -338,10 +473,12 @@ func (s *Server) apiExportRepoBundle(w http.ResponseWriter, r *http.Request, rep
 			QualityTier:  f.QualityTier,
 			Boundary:     f.Boundary,
 			Validation:   f.Validation,
+			Summary:      f.Summary,
 			PriorArt:     f.PriorArt,
 			Reach:        f.Reach,
 			Rating:       f.Rating,
 			FixCommit:    f.SuggestedFixCommit,
+			Model:        f.Model,
 			Sinks:        f.Sinks,
 		}
 		if includeAll {
@@ -354,16 +491,21 @@ func (s *Server) apiExportRepoBundle(w http.ResponseWriter, r *http.Request, rep
 			sf.CVSSv4Vector = f.CVSSv4Vector
 			sf.Mitigation = f.Mitigation
 			sf.MitigationSemgrep = f.MitigationSemgrep
+			sf.MinimizedReproducer = f.MinimizedReproducer
 			sf.BreakingChange = f.BreakingChange
 			sf.BreakingChangeRationale = f.BreakingChangeRationale
 			sf.DupCheck = f.DupCheck
 			sf.DisclosureDraft = f.DisclosureDraft
+			sf.DisclosureTitle = f.DisclosureTitle
 			sf.SuggestedRecipients = f.SuggestedRecipients
 			sf.ExploitedInWild = f.ExploitedInWild
 			sf.ExploitedInWildEvidence = f.ExploitedInWildEvidence
 			// The real upstream fix commit rides the new key; the legacy
 			// fix_commit above carries the SuggestedFix base.
 			sf.UpstreamFixCommit = f.FixCommit
+			sf.Rule = f.Rule
+			sf.Anchor = f.Anchor
+			sf.Instance = f.Instance
 			for _, n := range f.Notes {
 				sf.Notes = append(sf.Notes, sharingNote{Body: n.Body, By: n.By, CreatedAt: n.CreatedAt})
 			}
@@ -527,11 +669,35 @@ func encryptBundle(plain []byte, recipients []age.Recipient) ([]byte, error) {
 }
 
 func (s *Server) apiExportFindings(w http.ResponseWriter, r *http.Request) {
-	if !validateExportFormat(w, r) {
+	if !validFindingScope(w, r) {
 		return
 	}
-	q := applyFindingFilters(s.DB.Model(&db.Finding{}).Order("id desc"), r)
-	streamJSONL(w, q, findingExport)
+	format := r.URL.Query().Get("format")
+	if format != "" && format != "jsonl" && format != "sarif" {
+		writeAPIError(w, http.StatusBadRequest, "unsupported format: jsonl or sarif")
+		return
+	}
+	if !validateExportBundleParams(w, r) {
+		return
+	}
+	q := s.DB.Model(&db.Finding{}).Order("id desc")
+	params := r.URL.Query()
+	q, ok := filterExportRepository(w, q, params)
+	if !ok {
+		return
+	}
+	if q, ok = filterExportTime(w, q, params, "since", "created_at"); !ok {
+		return
+	}
+	if q, ok = filterExportTime(w, q, params, "updated_since", "updated_at"); !ok {
+		return
+	}
+	q = applyFindingFilters(q, r)
+	if format == "sarif" {
+		s.apiExportGlobalSARIF(w, r, q)
+		return
+	}
+	streamJSONL(w, q, s.Log, findingExport)
 }
 
 func (s *Server) apiExportScans(w http.ResponseWriter, r *http.Request) {
@@ -539,13 +705,65 @@ func (s *Server) apiExportScans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := s.DB.Model(&db.Scan{}).Order("id desc")
-	if v := r.URL.Query().Get(statusKey); v != "" {
+	params := r.URL.Query()
+	q, ok := filterExportRepository(w, q, params)
+	if !ok {
+		return
+	}
+	if v := params.Get("kind"); v != "" {
+		q = q.Where("kind = ?", v)
+	}
+	if q, ok = filterExportTime(w, q, params, "since", "created_at"); !ok {
+		return
+	}
+	if v := params.Get(statusKey); v != "" {
 		q = q.Where("status = ?", v)
 	}
-	if v := r.URL.Query().Get("skill"); v != "" {
+	if v := params.Get("skill"); v != "" {
 		q = q.Where("skill_name = ?", v)
 	}
-	streamJSONL(w, q, scanExport)
+	streamJSONL(w, q, s.Log, scanExport)
+}
+
+// filterExportRepository applies the repository_id filter, writing a 400 and
+// returning false when the value is not a positive integer.
+func filterExportRepository(w http.ResponseWriter, q *gorm.DB, params url.Values) (*gorm.DB, bool) {
+	if !params.Has("repository_id") {
+		return q, true
+	}
+	id, err := strconv.ParseInt(params.Get("repository_id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "repository_id must be a positive integer")
+		return q, false
+	}
+	return q.Where("repository_id = ?", id), true
+}
+
+// filterExportTime applies an RFC3339 lower bound on column for the named
+// query parameter, writing a 400 and returning false when it does not parse.
+func filterExportTime(w http.ResponseWriter, q *gorm.DB, params url.Values, param, column string) (*gorm.DB, bool) {
+	if !params.Has(param) {
+		return q, true
+	}
+	t, err := time.Parse(time.RFC3339, params.Get(param))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, param+" must be an RFC3339 timestamp")
+		return q, false
+	}
+	return exportSince(q, column, t), true
+}
+
+// exportSince keeps rows whose column is at or after since. column is always a
+// constant column name, never user input.
+func exportSince(q *gorm.DB, column string, since time.Time) *gorm.DB {
+	if q.Name() == string(db.DialectPostgres) {
+		return q.Where(column+" >= ?", since)
+	}
+	// SQLite timestamps retain local offsets. Compare seconds and the fraction
+	// separately: text ordering ignores offsets, while julianday loses nanoseconds.
+	return q.Where(`(unixepoch(`+column+`),
+		CASE WHEN substr(`+column+`, 20, 1) = '.' THEN CAST(substr(`+column+`, 20) AS REAL) ELSE 0 END
+	) >= (?, ?)`, since.Unix(), float64(since.Nanosecond())/float64(time.Second))
 }
 
 // repositoryExport maps a repositoryExportRow to the public JSON object. Repos
@@ -559,6 +777,7 @@ func repositoryExport(row repositoryExportRow) map[string]any {
 		"owner":          row.Owner,
 		"languages":      row.Languages,
 		"stars":          row.Stars,
+		"origin":         row.Origin,
 		"findings_count": row.FindingsCount,
 		"created_at":     row.CreatedAt,
 		"updated_at":     row.UpdatedAt,
@@ -579,25 +798,24 @@ func repositoryExport(row repositoryExportRow) map[string]any {
 	return out
 }
 
-func validateExportFormat(w http.ResponseWriter, r *http.Request) bool {
+// validateExportQuery rejects the format, encrypt and include values that the
+// JSONL exports and single-row reads do not support.
+func validateExportQuery(w http.ResponseWriter, r *http.Request) bool {
 	if v := r.URL.Query().Get("format"); v != "" && v != "jsonl" {
 		writeAPIError(w, http.StatusBadRequest, "unsupported format: only jsonl")
 		return false
 	}
-	// encrypt is only meaningful for per-repository bundle exports. Rejecting
-	// it here stops a request that asked for encryption from silently
-	// streaming plaintext NDJSON off these endpoints.
+	return validateExportBundleParams(w, r)
+}
+
+// validateExportBundleParams rejects options that would imply a bundle export.
+func validateExportBundleParams(w http.ResponseWriter, r *http.Request) bool {
+	// Rejecting encryption on streaming exports avoids silently returning plaintext.
 	if r.URL.Query().Get("encrypt") != "" {
 		writeAPIError(w, http.StatusBadRequest, "encrypt is only supported on per-repository bundle exports")
 		return false
 	}
-	// scope curates the per-repository bundle and has no meaning on these
-	// cross-repo NDJSON dumps; reject it rather than silently ignore it.
-	if r.URL.Query().Get("scope") != "" {
-		writeAPIError(w, http.StatusBadRequest, "scope is only supported on per-repository bundle exports")
-		return false
-	}
-	// include selects the archival bundle superset; likewise bundle-only.
+	// include selects the archival bundle superset; like encrypt, bundle-only.
 	if r.URL.Query().Get("include") != "" {
 		writeAPIError(w, http.StatusBadRequest, "include is only supported on per-repository bundle exports")
 		return false
@@ -605,20 +823,64 @@ func validateExportFormat(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// validateExportFormat is validateExportQuery for endpoints that do not take
+// scope; it rejects scope rather than silently ignoring it.
+func validateExportFormat(w http.ResponseWriter, r *http.Request) bool {
+	if !validateExportQuery(w, r) {
+		return false
+	}
+	if r.URL.Query().Get("scope") != "" {
+		writeAPIError(w, http.StatusBadRequest, "scope is only supported on /v1/findings and /v1/repositories/{id}/findings")
+		return false
+	}
+	return true
+}
+
+// validFindingScope accepts an empty scope or scope=findings, writing a 400
+// and returning false for anything else.
+func validFindingScope(w http.ResponseWriter, r *http.Request) bool {
+	if scope := r.URL.Query().Get("scope"); scope != "" && scope != "findings" {
+		writeAPIError(w, http.StatusBadRequest, "unsupported scope: only findings")
+		return false
+	}
+	return true
+}
+
 func applyFindingFilters(q *gorm.DB, r *http.Request) *gorm.DB {
-	if v := r.URL.Query().Get("severity"); v != "" {
+	params := r.URL.Query()
+	if v := params.Get("severity"); v != "" {
 		q = q.Where("severity = ?", v)
 	}
-	if v := r.URL.Query().Get(statusKey); v != "" {
+	if v := params.Get(statusKey); v != "" {
 		q = q.Where("status = ?", v)
+	}
+	q = filterBySubPath(q, params.Get("sub_path"))
+	// scope=findings curates to the bucket the Findings tab shows; the callers
+	// validate the value.
+	if params.Get("scope") == "findings" {
+		q = q.Where(nonScannerScanFilter)
+	}
+	return q
+}
+
+// filterBySubPath applies the shared findings-list and export semantics.
+// A dot selects repository-root findings; an empty value includes every scope.
+func filterBySubPath(q *gorm.DB, v string) *gorm.DB {
+	v = strings.TrimSpace(v)
+	if v == "." {
+		return q.Where("sub_path = '' OR sub_path IS NULL")
+	}
+	if v != "" {
+		return q.Where("sub_path = ?", v)
 	}
 	return q
 }
 
 // streamJSONL iterates rows incrementally so a million-row export never
-// preloads into memory. The body is partial on mid-stream errors: once
-// we have committed to 200, a truncated stream is the only honest signal.
-func streamJSONL[T any](w http.ResponseWriter, q *gorm.DB, project func(T) map[string]any) {
+// preloads into memory. Before the first row, errors can still return a normal
+// 500; after the stream is committed, errors abort the connection so clients do
+// not mistake a truncated export for a clean EOF.
+func streamJSONL[T any](w http.ResponseWriter, q *gorm.DB, log *slog.Logger, project func(T) map[string]any) {
 	rows, err := q.Rows()
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
@@ -626,72 +888,133 @@ func streamJSONL[T any](w http.ResponseWriter, q *gorm.DB, project func(T) map[s
 	}
 	defer func() { _ = rows.Close() }()
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-	enc := json.NewEncoder(w)
+	cw := &commitTrackingResponseWriter{ResponseWriter: w}
+	enc := json.NewEncoder(cw)
 	flusher, _ := w.(http.Flusher)
 	for rows.Next() {
 		var item T
 		if err := q.ScanRows(rows, &item); err != nil {
+			handleJSONLStreamError(w, log, err, cw.committed)
 			return
 		}
 		if err := enc.Encode(project(item)); err != nil {
+			handleJSONLStreamError(w, log, err, cw.committed)
 			return
 		}
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
+	if err := rows.Err(); err != nil {
+		handleJSONLStreamError(w, log, err, cw.committed)
+	}
+}
+
+type commitTrackingResponseWriter struct {
+	http.ResponseWriter
+	committed bool
+}
+
+func (w *commitTrackingResponseWriter) Write(p []byte) (int, error) {
+	w.committed = true
+	n, err := w.ResponseWriter.Write(p)
+	return n, err
+}
+
+func handleJSONLStreamError(w http.ResponseWriter, log *slog.Logger, err error, committed bool) {
+	if !committed {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	log.Error("jsonl export stream failed", "err", err)
+	panic(http.ErrAbortHandler)
 }
 
 // findingExport mirrors every db.Finding column. Relations (labels, notes,
 // ...) are exposed via dedicated endpoints, not inlined here.
 func findingExport(f db.Finding) map[string]any {
 	return map[string]any{
-		"id":                   f.ID,
-		"scan_id":              f.ScanID,
-		"repository_id":        f.RepositoryID,
-		"commit":               f.Commit,
-		"sub_path":             f.SubPath,
-		"fingerprint":          f.Fingerprint,
-		"last_seen_scan_id":    f.LastSeenScanID,
-		"last_seen_commit":     f.LastSeenCommit,
-		"seen_count":           f.SeenCount,
-		"missed_count":         f.MissedCount,
-		"last_missed_scan_id":  f.LastMissedScanID,
-		"finding_id":           f.FindingID,
-		"sinks":                f.Sinks,
-		"title":                f.Title,
-		"severity":             f.Severity,
-		statusKey:              string(f.Status),
-		"cwe":                  f.CWE,
-		"location":             f.Location,
-		"vid":                  f.VID,
-		"affected":             f.Affected,
-		"reachability":         f.Reachability,
-		"quality_tier":         f.QualityTier,
-		"cve_id":               f.CVEID,
-		"ghsa_id":              f.GHSAID,
-		"cvss_vector":          f.CVSSVector,
-		"cvss_score":           f.CVSSScore,
-		"fix_version":          f.FixVersion,
-		"fix_commit":           f.FixCommit,
-		"resolution":           string(f.Resolution),
-		"disclosure_draft":     f.DisclosureDraft,
-		"suggested_recipients": f.SuggestedRecipients,
-		"assignee":             f.Assignee,
-		"trace":                f.Trace,
-		"boundary":             f.Boundary,
-		"validation":           f.Validation,
-		"prior_art":            f.PriorArt,
-		"reach":                f.Reach,
-		"rating":               f.Rating,
-		"created_at":           f.CreatedAt,
-		"updated_at":           f.UpdatedAt,
+		"id":                              f.ID,
+		"scan_id":                         f.ScanID,
+		"repository_id":                   f.RepositoryID,
+		"commit":                          f.Commit,
+		"sub_path":                        f.SubPath,
+		"model":                           f.Model,
+		"fingerprint":                     f.Fingerprint,
+		"last_seen_scan_id":               f.LastSeenScanID,
+		"last_seen_commit":                f.LastSeenCommit,
+		"seen_count":                      f.SeenCount,
+		"missed_count":                    f.MissedCount,
+		"last_missed_scan_id":             f.LastMissedScanID,
+		"finding_id":                      f.FindingID,
+		"sinks":                           f.Sinks,
+		"title":                           f.Title,
+		"severity":                        f.Severity,
+		"severity_caps":                   f.SeverityCapList(),
+		"severity_calibration_incomplete": f.SeverityCalibrationIncomplete,
+		"confidence":                      f.Confidence,
+		statusKey:                         string(f.Status),
+		"cwe":                             f.CWE,
+		"location":                        f.Location,
+		"locations":                       f.Locations,
+		"snippet":                         f.Snippet,
+		"vid":                             f.VID,
+		"affected":                        f.Affected,
+		"reachability":                    f.Reachability,
+		"quality_tier":                    f.QualityTier,
+		"rule":                            f.Rule,
+		"anchor":                          f.Anchor,
+		"instance":                        f.Instance,
+		"imported_from":                   f.ImportedFrom,
+		"cve_id":                          f.CVEID,
+		"ghsa_id":                         f.GHSAID,
+		"cvss_vector":                     f.CVSSVector,
+		"cvss_score":                      f.CVSSScore,
+		"cvss_v4_vector":                  f.CVSSv4Vector,
+		"cvss_v4_score":                   f.CVSSv4Score,
+		"fix_version":                     f.FixVersion,
+		"fix_commit":                      f.FixCommit,
+		"released_at":                     f.ReleasedAt,
+		"release_tag":                     f.ReleaseTag,
+		"release_url":                     f.ReleaseURL,
+		"resolution":                      string(f.Resolution),
+		"disclosure_draft":                f.DisclosureDraft,
+		"disclosure_title":                f.DisclosureTitle,
+		"suggested_recipients":            f.SuggestedRecipients,
+		"federation_claim_contacts":       f.FederationClaimContacts,
+		"federation_claim_at":             f.FederationClaimAt,
+		"assignee":                        f.Assignee,
+		"duplicate_of_id":                 f.DuplicateOfID,
+		"last_revalidate_verdict":         f.LastRevalidateVerdict,
+		"production_viability":            f.ProductionViability,
+		"novelty":                         string(f.Novelty),
+		"novelty_checked_commit":          f.NoveltyCheckedCommit,
+		"novelty_checked_at":              f.NoveltyCheckedAt,
+		"suggested_fix":                   f.SuggestedFix,
+		"suggested_fix_commit":            f.SuggestedFixCommit,
+		"breaking_change":                 f.BreakingChange,
+		"breaking_change_rationale":       f.BreakingChangeRationale,
+		"exploited_in_wild":               f.ExploitedInWild,
+		"exploited_in_wild_evidence":      f.ExploitedInWildEvidence,
+		"mitigation":                      f.Mitigation,
+		"mitigation_semgrep":              f.MitigationSemgrep,
+		"minimized_reproducer":            f.MinimizedReproducer,
+		"summary":                         f.Summary,
+		"trace":                           f.Trace,
+		"boundary":                        f.Boundary,
+		"validation":                      f.Validation,
+		"prior_art":                       f.PriorArt,
+		"reach":                           f.Reach,
+		"rating":                          f.Rating,
+		"dup_check":                       f.DupCheck,
+		"created_at":                      f.CreatedAt,
+		"updated_at":                      f.UpdatedAt,
 	}
 }
 
 // scanExport mirrors db.Scan's columns minus APIToken: the bearer is the
-// running scan's auth credential and must never leak through an
-// unauthenticated channel.
+// running scan's auth credential, scoped to that scan, and must never leave
+// the instance, even to an operator-authenticated caller.
 func scanExport(sc db.Scan) map[string]any {
 	out := map[string]any{
 		"id":                 sc.ID,
@@ -714,6 +1037,8 @@ func scanExport(sc db.Scan) map[string]any {
 		"cache_read_tokens":  sc.CacheReadTokens,
 		"cache_write_tokens": sc.CacheWriteTokens,
 		"max_turns_hit":      sc.MaxTurnsHit,
+		"max_cost_usd":       sc.MaxCostUSD,
+		"cost_capped":        sc.CostCapped,
 		"prompt":             sc.Prompt,
 		"report":             sc.Report,
 		"log":                sc.Log,
@@ -723,6 +1048,14 @@ func scanExport(sc db.Scan) map[string]any {
 		"updated_at":         sc.UpdatedAt,
 	}
 	out["refusal_audit"] = sc.RefusalAudit
+	out["verification_feedback"] = sc.VerificationFeedback
+	out["triage_scan_id"] = sc.TriageScanID
+	out["exploration_mode"] = sc.ExplorationMode
+	out["exploration_path"] = sc.ExplorationPath
 	out["refusal_audit_warning"] = sc.RefusalAuditWarning
+	out["candidate_experiment"] = sc.CandidateExperiment
+	out["candidate_of_scan_id"] = sc.CandidateOfScanID
+	out["candidate_config_sha256"] = sc.CandidateConfigSHA256
+	out["staged_threat_model_sha256"] = sc.StagedThreatModelSHA256
 	return out
 }

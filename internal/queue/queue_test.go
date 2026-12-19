@@ -5,28 +5,53 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"scrutineer/internal/db"
+	"scrutineer/internal/db/dbtest"
 )
 
 func newTestQueue(t *testing.T, concurrency int) *Queue {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "q.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	sqldb, err := gdb.DB()
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, err := New(sqldb, slog.New(slog.NewTextHandler(io.Discard, nil)), concurrency)
+	q, err := New(sqldb, slog.New(slog.NewTextHandler(io.Discard, nil)), concurrency, SQLite)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = sqldb.Close() })
 	return q
+}
+
+func TestQueue_ReconfigureConcurrentShutdown(t *testing.T) {
+	for range 10 {
+		q := newTestQueue(t, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		started := make(chan struct{}, 1)
+		q.Register("job", func(context.Context, []byte) error {
+			started <- struct{}{}
+			return nil
+		})
+		if err := q.Enqueue(ctx, "job", 1, 0); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { q.Start(ctx); close(done) }()
+		waitChan(t, started, "runner did not start")
+		reconfigured := make(chan struct{})
+		go func() {
+			for range 20 {
+				q.Reconfigure(2)
+			}
+			close(reconfigured)
+		}()
+		cancel()
+		waitChan(t, reconfigured, "Reconfigure did not return during shutdown")
+		waitChan(t, done, "Start did not return during shutdown")
+	}
 }
 
 func TestQueue_ReconfigureBeforeStart(t *testing.T) {
@@ -41,6 +66,23 @@ func TestQueue_ReconfigureBeforeStart(t *testing.T) {
 	q.Reconfigure(0) // non-positive clamps to the built-in default
 	if q.Concurrency() != DefaultWorkerConcurrency {
 		t.Errorf("after Reconfigure(0) = %d, want %d", q.Concurrency(), DefaultWorkerConcurrency)
+	}
+}
+
+func TestQueue_MaxConcurrencyCapsEveryReconfigure(t *testing.T) {
+	q := newTestQueue(t, 8)
+	q.SetMaxConcurrency(1)
+	if q.Concurrency() != 1 {
+		t.Fatalf("concurrency after SetMaxConcurrency(1) = %d, want 1", q.Concurrency())
+	}
+
+	q.Reconfigure(12)
+	if q.Concurrency() != 1 {
+		t.Errorf("concurrency after Reconfigure(12) = %d, want capped value 1", q.Concurrency())
+	}
+	q.Reconfigure(0)
+	if q.Concurrency() != 1 {
+		t.Errorf("concurrency after Reconfigure(0) = %d, want capped value 1", q.Concurrency())
 	}
 }
 

@@ -1,6 +1,9 @@
 package web
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -37,16 +40,17 @@ func (s *Server) skillShow(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.render(w, r, "skill_show.html", map[string]any{"S": skill})
+	s.render(w, r, "skill_show.html", map[string]any{"S": skill, pageTitleKey: skill.Name})
 }
 
 func (s *Server) skillNew(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "skill_form.html", map[string]any{
-		"S":      db.Skill{Active: true, Source: "ui"},
-		"Action": "/skills",
-		"Verb":   "Create",
-		"Models": Models,
-		"Tiers":  ModelTiers,
+		pageTitleKey: "New skill",
+		"S":          db.Skill{Active: true, Source: "ui"},
+		"Action":     "/skills",
+		"Verb":       "Create",
+		"Models":     Models,
+		"Tiers":      ModelTiers,
 	})
 }
 
@@ -58,11 +62,12 @@ func (s *Server) skillEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, r, "skill_form.html", map[string]any{
-		"S":      skill,
-		"Action": "/skills/" + strconv.Itoa(int(skill.ID)),
-		"Verb":   "Save",
-		"Models": Models,
-		"Tiers":  ModelTiers,
+		pageTitleKey: "Edit " + skill.Name,
+		"S":          skill,
+		"Action":     "/skills/" + strconv.Itoa(int(skill.ID)),
+		"Verb":       "Save",
+		"Models":     Models,
+		"Tiers":      ModelTiers,
 	})
 }
 
@@ -71,35 +76,14 @@ func (s *Server) skillCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	skill := db.Skill{
-		Name:        strings.TrimSpace(r.FormValue("name")),
-		Description: strings.TrimSpace(r.FormValue("description")),
-		Body:        r.FormValue("body"),
-		OutputFile:  strings.TrimSpace(r.FormValue("output_file")),
-		OutputKind:  strings.TrimSpace(r.FormValue("output_kind")),
-		MaxTurns:    parseMaxTurns(r.FormValue("max_turns")),
-		Model:       parseSkillModel(r.FormValue("model")),
-		SchemaJSON:  r.FormValue("schema_json"),
-		Source:      "ui",
-		Active:      true,
-		Version:     1,
-	}
-	if skill.Name == "" || skill.Description == "" {
-		http.Error(w, "name and description are required", http.StatusBadRequest)
+	form := readSkillForm(r)
+	if msg := validateSkillForm(form); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
 		return
 	}
-	if !validateSkillName(skill.Name) {
-		http.Error(w, "name must be lowercase alphanumeric with hyphens (e.g. my-skill-1)", http.StatusBadRequest)
-		return
-	}
-	if !validateOutputFile(skill.OutputFile) {
-		http.Error(w, "output_file must be a plain filename with no path separators", http.StatusBadRequest)
-		return
-	}
-	if !skills.OutputKinds[skill.OutputKind] {
-		http.Error(w, "output_kind is not a recognised parser", http.StatusBadRequest)
-		return
-	}
+	skill := db.Skill{Source: "ui", Active: true, Version: 1}
+	form.apply(&skill)
+	skill.Active = true
 	if err := s.DB.Create(&skill).Error; err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -118,33 +102,73 @@ func (s *Server) skillUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	skill.Name = strings.TrimSpace(r.FormValue("name"))
-	skill.Description = strings.TrimSpace(r.FormValue("description"))
-	skill.Body = r.FormValue("body")
-	skill.OutputFile = strings.TrimSpace(r.FormValue("output_file"))
-	skill.OutputKind = strings.TrimSpace(r.FormValue("output_kind"))
-	skill.MaxTurns = parseMaxTurns(r.FormValue("max_turns"))
-	skill.Model = parseSkillModel(r.FormValue("model"))
-	skill.SchemaJSON = r.FormValue("schema_json")
-	skill.Active = r.FormValue("active") == "on"
-	if !validateSkillName(skill.Name) {
-		http.Error(w, "name must be lowercase alphanumeric with hyphens (e.g. my-skill-1)", http.StatusBadRequest)
+	form := readSkillForm(r)
+	if msg := validateSkillForm(form); msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
 		return
 	}
-	if !validateOutputFile(skill.OutputFile) {
-		http.Error(w, "output_file must be a plain filename with no path separators", http.StatusBadRequest)
-		return
-	}
-	if !skills.OutputKinds[skill.OutputKind] {
-		http.Error(w, "output_kind is not a recognised parser", http.StatusBadRequest)
-		return
-	}
+	form.apply(&skill)
 	skill.Version++
 	if err := s.DB.Save(&skill).Error; err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	http.Redirect(w, r, "/skills/"+strconv.Itoa(int(skill.ID)), http.StatusSeeOther)
+}
+
+type skillFormValues struct {
+	Name        string
+	Description string
+	Body        string
+	OutputFile  string
+	OutputKind  string
+	MaxTurns    int
+	Model       string
+	SchemaJSON  string
+	Active      bool
+}
+
+func readSkillForm(r *http.Request) skillFormValues {
+	return skillFormValues{
+		Name:        strings.TrimSpace(r.FormValue("name")),
+		Description: strings.TrimSpace(r.FormValue("description")),
+		Body:        r.FormValue("body"),
+		OutputFile:  strings.TrimSpace(r.FormValue("output_file")),
+		OutputKind:  strings.TrimSpace(r.FormValue("output_kind")),
+		MaxTurns:    parseMaxTurns(r.FormValue("max_turns")),
+		Model:       parseSkillModel(r.FormValue("model")),
+		SchemaJSON:  strings.TrimSpace(r.FormValue("schema_json")),
+		Active:      r.FormValue("active") == "on",
+	}
+}
+
+func validateSkillForm(form skillFormValues) string {
+	switch {
+	case form.Name == "" || form.Description == "":
+		return "name and description are required"
+	case !validateSkillName(form.Name):
+		return "name must be lowercase alphanumeric with hyphens (e.g. my-skill-1)"
+	case !validateOutputFile(form.OutputFile):
+		return "output_file must be a plain filename with no path separators"
+	case !skills.OutputKinds[form.OutputKind]:
+		return "output_kind is not a recognised parser"
+	case form.SchemaJSON != "" && !json.Valid([]byte(form.SchemaJSON)):
+		return "schema_json must be valid JSON"
+	default:
+		return ""
+	}
+}
+
+func (form skillFormValues) apply(skill *db.Skill) {
+	skill.Name = form.Name
+	skill.Description = form.Description
+	skill.Body = form.Body
+	skill.OutputFile = form.OutputFile
+	skill.OutputKind = form.OutputKind
+	skill.MaxTurns = form.MaxTurns
+	skill.Model = form.Model
+	skill.SchemaJSON = form.SchemaJSON
+	skill.Active = form.Active
 }
 
 func parseMaxTurns(s string) int {
@@ -166,6 +190,22 @@ func parseSkillModel(s string) string {
 	return s
 }
 
+// parseMaxCostUSD reads the optional max_cost_usd form value. Empty means no cap.
+func parseMaxCostUSD(raw string) (float64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q is not a number", ErrInvalidMaxCost, raw)
+	}
+	if err := validateMaxCostUSD(v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
 // skillRun enqueues a skill-backed scan for a repo. Accepts skill_id and
 // optional model as form fields; posted from the repo page's skill picker.
 func (s *Server) skillRun(w http.ResponseWriter, r *http.Request) {
@@ -180,7 +220,20 @@ func (s *Server) skillRun(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "skill not found or inactive", http.StatusNotFound)
 		return
 	}
-	scanID, err := s.enqueueSkill(r.Context(), uint(repoID), uint(skillID), r.FormValue("model"))
+	maxCost, err := parseMaxCostUSD(r.FormValue("max_cost_usd"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	scanID, err := s.enqueueSkillWith(r.Context(), uint(repoID), uint(skillID), ScanOpts{
+		Model:        r.FormValue("model"),
+		EgressPolicy: strings.TrimSpace(r.FormValue("egress_policy")),
+		MaxCostUSD:   maxCost,
+	})
+	if errors.Is(err, ErrUnknownEgressPolicy) || errors.Is(err, ErrInvalidMaxCost) {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

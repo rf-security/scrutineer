@@ -2,10 +2,15 @@ package worker
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+
+	"scrutineer/internal/poc"
+	"scrutineer/internal/skills"
+	"scrutineer/internal/verification"
 )
 
 // SchemaValidationError carries the formatted validator output for a report
@@ -26,25 +31,74 @@ const maxSchemaErrors = 8
 // ValidateSkillReport validates both a skill's JSON Schema and any
 // skill-specific semantic contract. Schema validation always runs first so a
 // malformed report keeps the established JSON/schema error path.
-func ValidateSkillReport(skillName, schemaJSON, report string) string {
+func ValidateSkillReport(skillName, schemaJSON, pocField, report string) string {
 	if detail := ValidateReportSchema(schemaJSON, report); detail != "" {
 		return detail
 	}
+	if detail := validateReportPoC(pocField, report); detail != "" {
+		return detail
+	}
 	return ValidateReportSemantics(skillName, report)
+}
+
+// validateReportPoC checks the report field a skill names in
+// scrutineer.poc_field.
+func validateReportPoC(pocField, report string) string {
+	if pocField == "" {
+		return ""
+	}
+	var parsed struct {
+		Findings []struct {
+			Validation string `json:"validation"`
+		} `json:"findings"`
+		Reproducer string `json:"reproducer"`
+	}
+	if err := json.Unmarshal([]byte(report), &parsed); err != nil {
+		return "report.json is not valid JSON: " + err.Error()
+	}
+	if pocField == skills.PoCFieldReproducer {
+		if err := poc.Validate(parsed.Reproducer); err != nil {
+			return "/reproducer: " + err.Error()
+		}
+		return ""
+	}
+	var errs []string
+	for i, finding := range parsed.Findings {
+		if err := poc.Validate(finding.Validation); err != nil {
+			errs = append(errs, fmt.Sprintf("/findings/%d/validation: %s", i, err))
+		}
+	}
+	return formatSemanticValidationErrors(errs)
 }
 
 // ValidateReportSemantics checks report invariants that JSON Schema cannot
 // express. It intentionally applies only to skills with an explicit contract;
 // all other skills retain their existing schema-only validation behavior.
 func ValidateReportSemantics(skillName, report string) string {
-	if skillName != deepDiveSkillName {
+	switch skillName {
+	case deepDiveSkillName:
+		var parsed deepDiveSemanticReport
+		if err := json.Unmarshal([]byte(report), &parsed); err != nil {
+			return "report.json is not valid JSON: " + err.Error()
+		}
+		return validateDeepDiveSinkDispositions(parsed)
+	case verifySkillName:
+		_, err := verification.Parse(report)
+		if errors.Is(err, verification.ErrMissingRubric) {
+			return ""
+		}
+		if err != nil {
+			return "verify rubric: " + err.Error()
+		}
+		return ""
+	case reattackSkillName:
+		if _, _, _, err := decodeReattackReport(report); err != nil {
+			return "reattack report: " + err.Error()
+		}
+		return ""
+	default:
 		return ""
 	}
-	var parsed deepDiveSemanticReport
-	if err := json.Unmarshal([]byte(report), &parsed); err != nil {
-		return "report.json is not valid JSON: " + err.Error()
-	}
-	return validateDeepDiveSinkDispositions(parsed)
 }
 
 // ValidateReportSchema compiles schemaJSON and validates report against it.

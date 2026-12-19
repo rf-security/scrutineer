@@ -12,16 +12,14 @@ import (
 	"testing"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/db/dbtest"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
 func TestParseFindingsOutput_capturesSnippetAndRefreshesOnReobserve(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, DataDir: t.TempDir(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -81,10 +79,7 @@ func TestParseFindingsOutput_capturesSnippetAndRefreshesOnReobserve(t *testing.T
 }
 
 func TestParseFindingsOutput_referencesCreatedOnNewAndUpsertedOnReobserve(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -135,62 +130,156 @@ func TestParseFindingsOutput_referencesCreatedOnNewAndUpsertedOnReobserve(t *tes
 	}
 }
 
-func TestParseFindingsOutput_auditInjectionSchemaReferencesIngest(t *testing.T) {
-	schema, err := os.ReadFile("../../skills/audit-injection/schema.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	report := `{"findings":[{
-		"id":"F001",
-		"title":"Webhook branch name reaches a shell command",
-		"severity":"High",
-		"confidence":"high",
-		"cwe":"CWE-78",
-		"location":"internal/hooks/run.go:88",
-		"reachability":"reachable",
-		"quality_tier":"high",
-		"trace":"The webhook branch parameter is concatenated into sh -c before the deployment command runs.",
-		"boundary":"An authenticated repository webhook supplies the branch name.",
-		"validation":"Static review confirmed the shell wrapper receives one command string and found no allowlist or argv conversion.",
-		"discovered_via":"source",
-		"rating":"High because an attacker controlling the webhook value can execute commands as the deployment worker.",
-		"references":[{"url":"https://example.com/advisory","summary":"Related advisory","tags":"advisory,audit-injection"}]
-	}]}`
-	if got := ValidateReportSchema(string(schema), report); got != "" {
-		t.Fatalf("schema rejected parser fixture: %s", got)
+func TestParseFindingsOutput_auditSchemasReferencesIngest(t *testing.T) {
+	cases := []struct {
+		skillName string
+		report    string
+		wantTags  string
+	}{
+		{
+			skillName: "audit-injection",
+			report: `{"findings":[{
+				"id":"F001",
+				"title":"Webhook branch name reaches a shell command",
+				"severity":"High",
+				"confidence":"high",
+				"cwe":"CWE-78",
+				"location":"internal/hooks/run.go:88",
+				"reachability":"reachable",
+				"quality_tier":"high",
+				"trace":"The webhook branch parameter is concatenated into sh -c before the deployment command runs.",
+				"boundary":"An authenticated repository webhook supplies the branch name.",
+				"validation":"Static review confirmed the shell wrapper receives one command string and found no allowlist or argv conversion.",
+				"discovered_via":"source",
+				"rating":"High because an attacker controlling the webhook value can execute commands as the deployment worker.",
+				"references":[{"url":"https://example.com/advisory","summary":"Related advisory","tags":"advisory,audit-injection"}]
+			}]}`,
+			wantTags: "advisory,audit-injection",
+		},
+		{
+			skillName: "audit-exfil",
+			report: `{"findings":[{
+				"id":"F001",
+				"title":"Webhook URL fetch can reach internal metadata service",
+				"severity":"High",
+				"confidence":"high",
+				"cwe":"CWE-918",
+				"location":"internal/webhooks/route:v2/fetch.go:91",
+				"reachability":"reachable",
+				"quality_tier":"high",
+				"trace":"The webhook endpoint stores a caller-provided callback URL and later passes it to http.Client.Do.",
+				"boundary":"An authenticated project member controls the callback URL, while the worker can reach internal services.",
+				"validation":"Static review confirmed the request follows redirects and found no host, scheme, or private-IP allowlist.",
+				"discovered_via":"source",
+				"rating":"High because a project member can make the server disclose cloud metadata or internal service responses.",
+				"references":[{"url":"https://example.com/advisory","summary":"Related advisory","tags":"advisory,audit-exfil"}]
+			}]}`,
+			wantTags: "advisory,audit-exfil",
+		},
+		{
+			skillName: "audit-authz",
+			report: `{"findings":[{
+				"id":"F001",
+				"title":"Invoice lookup omits tenant ownership",
+				"severity":"High",
+				"confidence":"high",
+				"cwe":"CWE-639",
+				"location":"internal/invoices/show.go:74",
+				"reachability":"reachable",
+				"quality_tier":"high",
+				"trace":"The authenticated endpoint passes the caller-controlled invoice ID to a global lookup and returns the row.",
+				"boundary":"A tenant member may supply another tenant's invoice ID.",
+				"validation":"Static review resolved the route middleware and repository helper, then confirmed neither checks invoice tenant membership.",
+				"discovered_via":"source",
+				"rating":"High because any authenticated tenant member can read another tenant's billing record.",
+				"references":[{"url":"https://example.com/advisory","summary":"Related advisory","tags":"advisory,audit-authz"}]
+			}]}`,
+			wantTags: "advisory,audit-authz",
+		},
+		{
+			skillName: "audit-pii",
+			report: `{"findings":[{
+				"id":"F001",
+				"title":"Customer email is written to an analytics event",
+				"severity":"Medium",
+				"confidence":"high",
+				"cwe":"CWE-359",
+				"location":"internal/analytics/signup.go:64",
+				"reachability":"reachable",
+				"quality_tier":"high",
+				"trace":"The signup handler passes the account email to the analytics properties map without redaction.",
+				"boundary":"A user email leaves the application database and is retained by the third-party analytics provider.",
+				"validation":"Static review confirmed this is a runtime account value, not an example literal, and found no hashing or analytics allowlist.",
+				"discovered_via":"source",
+				"rating":"Medium because every signup discloses a personal identifier to a durable third-party sink.",
+				"references":[{"url":"https://example.com/advisory","summary":"Related advisory","tags":"advisory,audit-pii"}]
+			}]}`,
+			wantTags: "advisory,audit-pii",
+		},
+		{
+			skillName: "audit-memory",
+			report: `{"findings":[{
+				"id":"F001",
+				"title":"Overflowed growth leaves parser buffer undersized",
+				"severity":"High",
+				"confidence":"high",
+				"cwe":"CWE-787",
+				"location":"lib/xmlparse.c:418",
+				"reachability":"reachable",
+				"quality_tier":"high",
+				"trace":"A library caller's XML token length reaches bytes * 2 in size_t; the wrapped allocation is smaller after overflow and the decoder writes the full token.",
+				"boundary":"The public parser API accepts untrusted XML bytes and reaches the first-party token buffer in the library build.",
+				"validation":"The literal realloc inventory hit was traced through the local wrapper; neither the wrapper nor callers check multiplication overflow before allocation.",
+				"discovered_via":"source",
+				"rating":"High because a crafted document can cause an out-of-bounds write in applications embedding the parser.",
+				"references":[{"url":"https://example.com/advisory","summary":"Related advisory","tags":"advisory,audit-memory"}]
+			}]}`,
+			wantTags: "advisory,audit-memory",
+		},
 	}
 
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	repo := db.Repository{URL: "https://x/r", Name: "r"}
-	gdb.Create(&repo)
-	scan := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "audit-injection", Status: db.ScanDone, Commit: "aaa"}
-	gdb.Create(scan)
-	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for _, tc := range cases {
+		t.Run(tc.skillName, func(t *testing.T) {
+			schema := loadBundledSchema(t, filepath.Join("../../skills", tc.skillName, "schema.json"))
+			if got := ValidateReportSchema(schema, tc.report); got != "" {
+				t.Fatalf("schema rejected parser fixture: %s", got)
+			}
 
-	if err := w.parseFindingsOutput(&db.Skill{}, scan, report, func(Event) {}); err != nil {
-		t.Fatal(err)
-	}
+			gdb := dbtest.Open(t)
+			repo := db.Repository{URL: "https://x/r", Name: "r"}
+			gdb.Create(&repo)
+			scan := &db.Scan{
+				RepositoryID: repo.ID,
+				Kind:         JobSkill,
+				SkillName:    tc.skillName,
+				Status:       db.ScanDone,
+				Commit:       "aaa",
+			}
+			gdb.Create(scan)
+			w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
-	var refs []db.FindingReference
-	if err := gdb.Find(&refs).Error; err != nil {
-		t.Fatal(err)
-	}
-	if len(refs) != 1 {
-		t.Fatalf("references = %d, want 1", len(refs))
-	}
-	if refs[0].URL != "https://example.com/advisory" || refs[0].Summary != "Related advisory" || refs[0].Tags != "advisory,audit-injection" {
-		t.Errorf("reference = %+v", refs[0])
+			if err := w.parseFindingsOutput(&db.Skill{}, scan, tc.report, func(Event) {}); err != nil {
+				t.Fatal(err)
+			}
+
+			var refs []db.FindingReference
+			if err := gdb.Find(&refs).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(refs) != 1 {
+				t.Fatalf("references = %d, want 1", len(refs))
+			}
+			if refs[0].URL != "https://example.com/advisory" ||
+				refs[0].Summary != "Related advisory" ||
+				refs[0].Tags != tc.wantTags {
+				t.Errorf("reference = %+v", refs[0])
+			}
+		})
 	}
 }
 
 func TestParseFindingsOutput_minConfidenceDropsBelowThreshold(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	scan := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "x", Status: db.ScanDone}
@@ -221,10 +310,7 @@ func TestParseFindingsOutput_minConfidenceDropsBelowThreshold(t *testing.T) {
 }
 
 func TestParseFindingsOutput_failOnTriggers(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	scan := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "x", Status: db.ScanDone}
@@ -236,7 +322,7 @@ func TestParseFindingsOutput_failOnTriggers(t *testing.T) {
 		{"id":"F2","title":"b","severity":"Critical","cwe":"CWE-2","location":"b.rb:1"}
 	]}`
 	skill := &db.Skill{FailOn: "High"}
-	err = w.parseFindingsOutput(skill, scan, report, func(Event) {})
+	err := w.parseFindingsOutput(skill, scan, report, func(Event) {})
 	var fe *FailOnThresholdError
 	if !errors.As(err, &fe) {
 		t.Fatalf("expected FailOnThresholdError, got %v", err)
@@ -252,10 +338,7 @@ func TestParseFindingsOutput_failOnTriggers(t *testing.T) {
 }
 
 func TestParseFindingsOutput_failOnNoTriggerBelowThreshold(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	scan := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "x", Status: db.ScanDone}
@@ -269,10 +352,7 @@ func TestParseFindingsOutput_failOnNoTriggerBelowThreshold(t *testing.T) {
 }
 
 func TestParseFindingsOutput_dedupesAcrossScans(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 
@@ -368,10 +448,7 @@ func TestParseFindingsOutput_dedupesAcrossScans(t *testing.T) {
 }
 
 func TestParseFindingsOutput_preservesAnalystStatusOnReobservation(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -407,10 +484,7 @@ func TestParseFindingsOutput_preservesAnalystStatusOnReobservation(t *testing.T)
 }
 
 func TestParseFindingsOutput_rejectedWithoutStatusHistoryDoesNotLogRecordNotFound(t *testing.T) {
-	base, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := dbtest.Open(t)
 	var logs bytes.Buffer
 	gdb := base.Session(&gorm.Session{
 		Logger: logger.New(log.New(&logs, "", 0), logger.Config{LogLevel: logger.Warn}),
@@ -444,10 +518,7 @@ func TestParseFindingsOutput_rejectedWithoutStatusHistoryDoesNotLogRecordNotFoun
 }
 
 func TestParseFindingsOutput_intraScanCollisionMergesLocations(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -484,10 +555,7 @@ func TestParseFindingsOutput_intraScanCollisionMergesLocations(t *testing.T) {
 }
 
 func TestParseFindingsOutput_locationsArrayFromReport(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -517,10 +585,7 @@ func TestParseFindingsOutput_locationsArrayFromReport(t *testing.T) {
 }
 
 func TestParseFindingsOutput_rescanRefreshesLocations(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -560,10 +625,7 @@ func TestParseFindingsOutput_rescanRefreshesLocations(t *testing.T) {
 }
 
 func TestParseFindingsOutput_notObservedScopedToSkillAndSubpath(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -617,11 +679,73 @@ func TestParseFindingsOutput_notObservedScopedToSkillAndSubpath(t *testing.T) {
 	}
 }
 
-func TestParseFindingsOutput_reobservationResetsMissedCount(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
+func TestDoSkillPartialScanPreservesPriorFindings(t *testing.T) {
+	const emptyReport = `{"findings":[]}`
+	for _, tc := range []struct {
+		name                 string
+		runner               SkillRunner
+		maxCost              float64
+		costCapped, maxTurns bool
+		missed               int
+		status               db.FindingLifecycle
+	}{
+		{
+			name: "full scan", runner: fakeRunner{skillRes: SkillResult{Report: emptyReport}},
+			missed: 1, status: db.FindingRejected,
+		},
+		{
+			name: "cost-capped", maxCost: 1, costCapped: true, status: db.FindingNew,
+			runner: &capRunner{
+				first: blockUntilCapped("session-1"),
+				finalize: func(SkillJob) (SkillResult, error) {
+					return SkillResult{Report: emptyReport}, nil
+				},
+			},
+		},
+		{
+			name: "max-turns", maxTurns: true, status: db.FindingNew,
+			runner: fakeRunner{skillRes: SkillResult{Report: emptyReport}, skillErr: &MaxTurnsReachedError{}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, base := costCapFixture(t, 0)
+			w.AutoRejectMissedCount = 1
+			if err := w.DB.Model(&db.Skill{}).Where("id = ?", *base.SkillID).Update("output_kind", "findings").Error; err != nil {
+				t.Fatal(err)
+			}
+			w.Runner = fakeRunner{skillRes: SkillResult{Report: `{"findings":[{"id":"F1","title":"Shell injection","severity":"High","cwe":"CWE-78","location":"a.go:1"}]}`}}
+			if got := runCapScan(t, w, base); got.Status != db.ScanDone {
+				t.Fatalf("initial scan status = %s: %s", got.Status, got.Error)
+			}
+			scan := db.Scan{
+				RepositoryID: base.RepositoryID, Kind: JobSkill, SkillID: base.SkillID,
+				Status: db.ScanQueued, Model: "fake", MaxCostUSD: tc.maxCost,
+			}
+			if err := w.DB.Create(&scan).Error; err != nil {
+				t.Fatal(err)
+			}
+			w.Runner = tc.runner
+			got := runCapScan(t, w, &scan)
+			if got.Status != db.ScanDone || got.CostCapped != tc.costCapped || got.MaxTurnsHit != tc.maxTurns {
+				t.Fatalf("scan status = %s, cost-capped = %t, max-turns = %t: %s", got.Status, got.CostCapped, got.MaxTurnsHit, got.Error)
+			}
+			var f db.Finding
+			if err := w.DB.Where("repository_id = ?", base.RepositoryID).First(&f).Error; err != nil {
+				t.Fatal(err)
+			}
+			var lastMissed uint
+			if tc.missed > 0 {
+				lastMissed = got.ID
+			}
+			if f.MissedCount != tc.missed || f.LastMissedScanID != lastMissed || f.Status != tc.status {
+				t.Fatalf("finding missed = %d, last missed = %d, status = %s; want %d, %d, %s", f.MissedCount, f.LastMissedScanID, f.Status, tc.missed, lastMissed, tc.status)
+			}
+		})
 	}
+}
+
+func TestParseFindingsOutput_reobservationResetsMissedCount(t *testing.T) {
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -666,10 +790,7 @@ func TestParseFindingsOutput_reobservationResetsMissedCount(t *testing.T) {
 }
 
 func TestParseFindingsOutput_autoRejectReversibility(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), AutoRejectMissedCount: 2}
@@ -739,10 +860,7 @@ func TestParseFindingsOutput_autoRejectReversibility(t *testing.T) {
 }
 
 func TestParseFindingsOutput_notObservedSkipsClosedFindings(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://x/r", Name: "r"}
 	gdb.Create(&repo)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
@@ -766,5 +884,149 @@ func TestParseFindingsOutput_notObservedSkipsClosedFindings(t *testing.T) {
 	gdb.First(&f)
 	if f.MissedCount != 0 {
 		t.Errorf("closed finding should not accrue missed count: missed=%d", f.MissedCount)
+	}
+}
+
+func TestParseFindingsOutput_focusAreaScanDoesNotMarkOtherAreasMissed(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://x/r", Name: "r"}
+	gdb.Create(&repo)
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	emit := func(Event) {}
+
+	// Focus-area deep-dive on auth finds F1.
+	s1 := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "security-deep-dive",
+		SubPath: "", FocusArea: `{"name":"auth"}`, Status: db.ScanDone, Commit: "abc"}
+	gdb.Create(s1)
+	if err := w.parseFindingsOutput(&db.Skill{}, s1,
+		`{"findings":[{"id":"F1","title":"x","severity":"High","cwe":"CWE-89","location":"a.rb:1"}]}`, emit); err != nil {
+		t.Fatal(err)
+	}
+
+	// A sibling focus area finds its own finding and nothing from auth. It
+	// was never in scope to re-observe F1, so it must not count as a miss.
+	s2 := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "security-deep-dive",
+		SubPath: "", FocusArea: `{"name":"deserialization"}`, Status: db.ScanDone, Commit: "abc"}
+	gdb.Create(s2)
+	if err := w.parseFindingsOutput(&db.Skill{}, s2,
+		`{"findings":[{"id":"F2","title":"y","severity":"High","cwe":"CWE-502","location":"b.rb:2"}]}`, emit); err != nil {
+		t.Fatal(err)
+	}
+
+	var f1 db.Finding
+	if err := gdb.Where("title = ?", "x").First(&f1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if f1.MissedCount != 0 {
+		t.Errorf("sibling focus-area scan marked F1 missed: missed=%d last_missed=%d",
+			f1.MissedCount, f1.LastMissedScanID)
+	}
+
+	// A full-repo rescan of the same skill IS in scope for everything, so it
+	// still counts as a miss. Guards against disabling the signal outright.
+	s3 := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "security-deep-dive",
+		SubPath: "", Status: db.ScanDone, Commit: "def"}
+	gdb.Create(s3)
+	if err := w.parseFindingsOutput(&db.Skill{}, s3, `{"findings":[]}`, emit); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := gdb.Where("title = ?", "x").First(&f1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if f1.MissedCount != 1 || f1.LastMissedScanID != s3.ID {
+		t.Errorf("full-repo rescan should mark F1 missed: missed=%d last_missed=%d",
+			f1.MissedCount, f1.LastMissedScanID)
+	}
+}
+
+func TestParseFindingsOutput_focusAreaScanDoesNotAutoReject(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://x/r", Name: "r"}
+	gdb.Create(&repo)
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), AutoRejectMissedCount: 1}
+	emit := func(Event) {}
+
+	s1 := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "security-deep-dive",
+		SubPath: "", FocusArea: `{"name":"auth"}`, Status: db.ScanDone, Commit: "abc"}
+	gdb.Create(s1)
+	if err := w.parseFindingsOutput(&db.Skill{}, s1,
+		`{"findings":[{"id":"F1","title":"x","severity":"High","cwe":"CWE-89","location":"a.rb:1"}]}`, emit); err != nil {
+		t.Fatal(err)
+	}
+
+	s2 := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "security-deep-dive",
+		SubPath: "", FocusArea: `{"name":"ssrf"}`, Status: db.ScanDone, Commit: "abc"}
+	gdb.Create(s2)
+	if err := w.parseFindingsOutput(&db.Skill{}, s2, `{"findings":[]}`, emit); err != nil {
+		t.Fatal(err)
+	}
+
+	var f1 db.Finding
+	if err := gdb.Where("title = ?", "x").First(&f1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if f1.Status == db.FindingRejected {
+		t.Errorf("sibling focus-area scan auto-rejected a valid finding (missed=%d)", f1.MissedCount)
+	}
+	if f1.MissedCount != 0 {
+		t.Errorf("sibling focus-area scan marked F1 missed: missed=%d", f1.MissedCount)
+	}
+}
+
+func TestMarkNotObserved_leavesStatusChangedAfterReadAlone(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://x/r", Name: "r"}
+	gdb.Create(&repo)
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), AutoRejectMissedCount: 1}
+
+	s1 := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "k", Status: db.ScanDone, Commit: "abc"}
+	gdb.Create(s1)
+	if err := w.parseFindingsOutput(&db.Skill{}, s1,
+		`{"findings":[{"id":"F1","title":"x","severity":"High","cwe":"CWE-89","location":"a.rb:1"}]}`, func(Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	var f db.Finding
+	if err := gdb.First(&f).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	const callback = "test:analyst_closes_after_read"
+	fired := false
+	if err := gdb.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if fired || tx.Statement.Table != "findings" {
+			return
+		}
+		fired = true
+		if err := gdb.Exec("UPDATE findings SET status = ? WHERE id = ?", db.FindingNotSecurity, f.ID).Error; err != nil {
+			t.Error(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gdb.Callback().Query().Remove(callback) })
+
+	s2 := &db.Scan{RepositoryID: repo.ID, Kind: JobSkill, SkillName: "k", Status: db.ScanDone, Commit: "def"}
+	gdb.Create(s2)
+	if got := w.markNotObserved(s2, map[string]bool{}); got != 0 {
+		t.Errorf("markNotObserved counted %d findings, want 0", got)
+	}
+	if !fired {
+		t.Fatal("analyst write never interleaved")
+	}
+
+	if err := gdb.First(&f, f.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if f.Status != db.FindingNotSecurity {
+		t.Errorf("status = %s, want the analyst's %s", f.Status, db.FindingNotSecurity)
+	}
+	if f.MissedCount != 0 {
+		t.Errorf("missed_count = %d, want 0", f.MissedCount)
+	}
+	var hist int64
+	gdb.Model(&db.FindingHistory{}).Where("finding_id = ? AND field IN ?", f.ID, []string{"not_observed", "status"}).Count(&hist)
+	if hist != 0 {
+		t.Errorf("got %d not_observed/status history rows, want 0", hist)
 	}
 }

@@ -1,19 +1,16 @@
 package web
 
 import (
-	"bytes"
 	"context"
-	"errors"
-	"io"
 	"net/http"
 	"os"
-	"os/exec"
-	"path"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/git-pkgs/clone"
+	"github.com/git-pkgs/clone/gogit"
+	"github.com/git-pkgs/magic"
 
 	"scrutineer/internal/db"
 	"scrutineer/internal/worker"
@@ -23,14 +20,10 @@ import (
 // browser; larger files render as a "too large" notice.
 const maxBrowserBytes = 2 << 20
 
-// commitRE accepts abbreviated SHAs (down to 4 hex chars) because the code
-// browser is fed user-clicked links that often carry the short form, and up
-// to 64 for SHA-256 object-format repos. Contrast gitSHARE in finding_osv.go,
-// which requires a full 40/64-char hash because the OSV GIT range schema does.
-var commitRE = regexp.MustCompile(`^[0-9a-f]{4,64}$`)
-
-// repoBlob reads one file via `git show <commit>:<path>` from the worker's
-// repo-cache, so historical commits resolve even after rescans move HEAD.
+// repoBlob reads one file at <commit>:<path> from the worker's repo-cache,
+// so historical commits resolve even after rescans move HEAD. Local (file://)
+// repositories never populate the cache because scans copy them straight from
+// disk, so their blobs are read from the local checkout's own history.
 func (s *Server) repoBlob(w http.ResponseWriter, r *http.Request) {
 	id64, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
 	if err != nil {
@@ -38,7 +31,11 @@ func (s *Server) repoBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	commit := r.PathValue("commit")
-	if !commitRE.MatchString(commit) {
+	// clone.ValidCommit accepts abbreviated SHAs (down to 4 hex chars)
+	// because the code browser is fed user-clicked links that often carry
+	// the short form. Contrast gitSHARE in finding_osv.go, which requires
+	// a full 40/64-char hash because the OSV GIT range schema does.
+	if !clone.ValidCommit(commit) {
 		http.Error(w, "bad commit", http.StatusBadRequest)
 		return
 	}
@@ -55,109 +52,87 @@ func (s *Server) repoBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cacheSrc := filepath.Join(worker.RepoCacheRoot(s.Worker.DataDir, repo.URL), "src")
-	if _, err := os.Stat(filepath.Join(cacheSrc, ".git")); err != nil {
+	title := cleanPath + " · " + repo.Name
+	local := repo.IsLocal()
+	repoDir := filepath.Join(worker.RepoCacheRoot(s.Worker.DataDir, repo.URL), "src")
+	if local {
+		repoDir = repo.LocalPath()
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
 		s.render(w, r, "code_browser.html", map[string]any{
-			"Repo":      repo,
-			"Commit":    commit,
-			"Path":      cleanPath,
-			"Highlight": parseHighlight(r.URL.Query().Get("line")),
-			"Missing":   true,
+			pageTitleKey: title,
+			"Repo":       repo,
+			"Commit":     commit,
+			"Path":       cleanPath,
+			"Highlight":  parseHighlight(r.URL.Query().Get("line")),
+			"Local":      local,
+			"Missing":    true,
 		})
 		return
 	}
 
-	if err := s.Worker.EnsureCommit(r.Context(), repo.URL, commit); err != nil {
-		s.render(w, r, "code_browser.html", map[string]any{
-			"Repo":      repo,
-			"Commit":    commit,
-			"Path":      cleanPath,
-			"Highlight": parseHighlight(r.URL.Query().Get("line")),
-			"Error":     err.Error(),
-		})
-		return
+	// EnsureCommit deepens the shallow cache clone; a local checkout already
+	// carries its own history and is never fetched into.
+	if !local {
+		if err := s.Worker.EnsureCommit(r.Context(), repo.URL, commit); err != nil {
+			s.render(w, r, "code_browser.html", map[string]any{
+				pageTitleKey: title,
+				"Repo":       repo,
+				"Commit":     commit,
+				"Path":       cleanPath,
+				"Highlight":  parseHighlight(r.URL.Query().Get("line")),
+				"Error":      err.Error(),
+			})
+			return
+		}
 	}
 
-	content, binary, truncated, err := gitShowBlob(r.Context(), cacheSrc, commit, cleanPath)
+	blob, err := gitShowBlob(r.Context(), repoDir, commit, cleanPath)
 	if err != nil {
 		s.render(w, r, "code_browser.html", map[string]any{
-			"Repo":      repo,
-			"Commit":    commit,
-			"Path":      cleanPath,
-			"Highlight": parseHighlight(r.URL.Query().Get("line")),
-			"Error":     err.Error(),
+			pageTitleKey: title,
+			"Repo":       repo,
+			"Commit":     commit,
+			"Path":       cleanPath,
+			"Highlight":  parseHighlight(r.URL.Query().Get("line")),
+			"Local":      local,
+			"Error":      err.Error(),
 		})
 		return
+	}
+	renderable := renderableBlob(blob.Detection)
+	content := ""
+	if renderable {
+		content = string(blob.Content)
 	}
 
 	s.render(w, r, "code_browser.html", map[string]any{
-		"Repo":      repo,
-		"Commit":    commit,
-		"Path":      cleanPath,
-		"Highlight": parseHighlight(r.URL.Query().Get("line")),
-		"Binary":    binary,
-		"Truncated": truncated,
-		"Content":   content,
-		"Language":  highlightLang(cleanPath),
+		pageTitleKey:  title,
+		"Repo":        repo,
+		"Commit":      commit,
+		"Path":        cleanPath,
+		"Highlight":   parseHighlight(r.URL.Query().Get("line")),
+		"Unsupported": !renderable,
+		"Truncated":   blob.Truncated,
+		"Content":     content,
+		"Language":    highlightLang(cleanPath, blob.Detection.Format),
+		"Local":       local,
 	})
 }
 
 // sanitizeBlobPath rejects absolute paths, traversal segments and NUL bytes,
-// and returns the slash-form path safe to feed `git show <commit>:<path>`.
-func sanitizeBlobPath(p string) (string, bool) {
-	if p == "" || strings.ContainsRune(p, 0) || strings.HasPrefix(p, "/") {
-		return "", false
-	}
-	p = strings.TrimPrefix(p, "./")
-	if slices.Contains(strings.Split(p, "/"), "..") {
-		return "", false
-	}
-	clean := path.Clean(p)
-	if clean == "." || clean == "" {
-		return "", false
-	}
-	return clean, true
+// and returns the slash-form path safe to pass as a blob path to either
+// reader. Also used by forge_link.go for its own path checks.
+func sanitizeBlobPath(p string) (string, bool) { return clone.SanitizePath(p) }
+
+// gitShowBlob reads through go-git (with a git-CLI fallback) at the code
+// browser's fixed byte cap.
+func gitShowBlob(ctx context.Context, repoDir, commit, blobPath string) (clone.BlobResult, error) {
+	return gogit.InspectBlob(ctx, repoDir, commit, blobPath, maxBrowserBytes)
 }
 
-// gitShowBlob runs `git show <commit>:<path>` and returns
-// (content, isBinary, truncated, err). The read is capped at
-// maxBrowserBytes+1 so the extra byte distinguishes "at the cap"
-// from "truncated".
-func gitShowBlob(ctx context.Context, repoDir, commit, blobPath string) (string, bool, bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "show", commit+":"+blobPath)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", false, false, err
-	}
-	var errBuf bytes.Buffer
-	cmd.Stderr = &errBuf
-	if err := cmd.Start(); err != nil {
-		return "", false, false, err
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(stdout, maxBrowserBytes+1))
-	if len(raw) > maxBrowserBytes {
-		// Drain so git doesn't block on a full pipe before Wait.
-		_, _ = io.Copy(io.Discard, stdout)
-	}
-	if waitErr := cmd.Wait(); waitErr != nil {
-		msg := strings.TrimSpace(errBuf.String())
-		if msg == "" {
-			msg = waitErr.Error()
-		}
-		return "", false, false, errors.New(msg)
-	}
-	if readErr != nil {
-		return "", false, false, readErr
-	}
-	truncated := false
-	if len(raw) > maxBrowserBytes {
-		raw = raw[:maxBrowserBytes]
-		truncated = true
-	}
-	if bytes.IndexByte(raw, 0) != -1 {
-		return "", true, truncated, nil
-	}
-	return string(raw), false, truncated, nil
+func renderableBlob(result magic.Result) bool {
+	return result.Kind == magic.KindText && (result.Encoding == "" || result.Encoding == "utf-8")
 }
 
 // parseHighlight decodes `line=N` or `line=N-M` into an inclusive range.
@@ -182,8 +157,9 @@ func parseHighlight(raw string) [2]int {
 }
 
 // highlightLang returns the highlight.js language hint for path,
+// falling back to the sniffed content format for extensionless files,
 // or "" to let the library auto-detect.
-func highlightLang(p string) string {
+func highlightLang(p, format string) string {
 	switch strings.ToLower(filepath.Ext(p)) {
 	case ".go":
 		return "go"
@@ -227,6 +203,12 @@ func highlightLang(p string) string {
 		return "markdown"
 	case ".toml":
 		return "toml"
+	}
+	switch format {
+	case magic.FormatJSON:
+		return "json"
+	case magic.FormatXML, magic.FormatHTML, magic.FormatSVG:
+		return "xml"
 	}
 	return ""
 }

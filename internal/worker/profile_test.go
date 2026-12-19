@@ -90,6 +90,11 @@ func TestMatchProfile(t *testing.T) {
 		{"composer case-insensitive", briefJSON("package_manager:composer"), "php"},
 		{"bundler matches ruby", briefJSON("package_manager:Bundler"), "ruby"},
 		{"bundler case-insensitive", briefJSON("package_manager:bundler"), "ruby"},
+		{"RubyGems matches ruby", briefJSON("package_manager:RubyGems"), "ruby"},
+		{"RubyGems case-insensitive", briefJSON("package_manager:rubygems"), "ruby"},
+		{"RubyGems with secondary Ruby matches ruby", `{"package_managers":[{"name":"RubyGems"}],"languages":[{"name":"Python"},{"name":"Ruby"}]}`, "ruby"},
+		{"RubyGems native extension matches ruby-ext", briefJSON("package_manager:RubyGems", "native_extension:mkmf"), "ruby-ext"},
+		{"RubyGems Rails app matches ruby-rails", briefJSON("package_manager:RubyGems", "build:Rails"), "ruby-rails"},
 		{"npm matches node", briefJSON("package_manager:npm"), "node"},
 		{"pnpm matches node", briefJSON("package_manager:pnpm"), "node"},
 		{"yarn matches node", briefJSON("package_manager:Yarn"), "node"},
@@ -102,6 +107,7 @@ func TestMatchProfile(t *testing.T) {
 		{"setuptools matches python", briefJSON("package_manager:setuptools"), "python"},
 		{"go modules matches go", briefJSON("package_manager:Go Modules"), "go"},
 		{"go modules case-insensitive", briefJSON("package_manager:go modules"), "go"},
+		{"sbt matches scala", briefJSON("package_manager:sbt"), "scala"},
 		{"maven matches java", briefJSON("package_manager:Maven"), "java"},
 		{"gradle matches java", briefJSON("package_manager:Gradle"), "java"},
 		{"gradle case-insensitive", briefJSON("package_manager:gradle"), "java"},
@@ -113,6 +119,7 @@ func TestMatchProfile(t *testing.T) {
 		{"mix case-insensitive", briefJSON("package_manager:mix"), "beam"},
 		{"cargo matches rust", briefJSON("package_manager:Cargo"), "rust"},
 		{"SwiftPM matches swift", briefJSON("package_manager:Swift Package Manager"), "swift"},
+		{"opam matches ocaml", briefJSON("package_manager:opam"), "ocaml"},
 		{"cpanm matches perl", briefJSON("package_manager:cpanm"), "perl"},
 
 		// registry order: first match in builtinProfiles wins, not brief order
@@ -145,16 +152,27 @@ func TestMatchProfile(t *testing.T) {
 			"ruby-ext",
 		},
 		{"Rake alone does not select ruby-rails", briefJSON("package_manager:Bundler", "build:Rake"), "ruby"},
+		{"Dune selects ocaml", briefJSON("build:Dune"), "ocaml"},
 		{"CMake selects c-cpp", briefJSON("build:CMake"), "c-cpp"},
 		{"Make selects c-cpp", briefJSON("build:Make"), "c-cpp"},
 		{"Autotools selects c-cpp", briefJSON("build:Autotools"), "c-cpp"},
 		{"Meson selects c-cpp", briefJSON("build:Meson"), "c-cpp"},
 
 		// language fallbacks
+		{"Scala language matches scala (belt-and-braces for a *.scala-only checkout)", briefJSON("language:Scala"), "scala"},
+		{"Kotlin language matches kotlin", briefJSON("language:Kotlin"), "kotlin"},
 		{"Perl language matches perl (belt-and-braces for a *.pl-only dist)", briefJSON("language:Perl"), "perl"},
 		{"C language matches c-cpp", briefJSON("language:C"), "c-cpp"},
 		{"C++ language matches c-cpp", briefJSON("language:C++"), "c-cpp"},
 		{"Swift language matches swift (Xcode-project-only checkout)", briefJSON("language:Swift"), "swift"},
+		{"OCaml language matches ocaml (belt-and-braces for a *.ml-only checkout)", briefJSON("language:OCaml"), "ocaml"},
+		{
+			// An opam package that ships a compat Makefile (many do; it just
+			// calls dune) must not fall through to c-cpp.
+			"opam + Make picks ocaml over c-cpp (registry order)",
+			briefJSON("package_manager:opam", "build:Make", "build:Dune", "language:OCaml"),
+			"ocaml",
+		},
 		{
 			// A Swift package that vendors C sources or a Makefile must
 			// still route to swift, not c-cpp.
@@ -171,11 +189,69 @@ func TestMatchProfile(t *testing.T) {
 			"perl",
 		},
 		{
+			// Regression for #884: curl is ~85% C but ships hundreds of
+			// tests/*.pl. brief sorts languages by source-file count, so only the
+			// dominant language may participate in matching; the perl
+			// language selector must not fire on a secondary language.
+			"C-dominant repo with Perl test harness picks c-cpp (#884)",
+			`{"languages":[{"name":"C","category":"language"},{"name":"Perl","category":"language"}],"tools":{"build":[{"name":"Autotools"}]}}`,
+			"c-cpp",
+		},
+		{
+			// Same repo shape after a focus-area prune that dropped
+			// configure.ac/CMakeLists.txt: no build tool, but C is still
+			// the dominant language and must still win.
+			"C-dominant repo without build tool still picks c-cpp (#884)",
+			`{"languages":[{"name":"C","category":"language"},{"name":"Perl","category":"language"}]}`,
+			"c-cpp",
+		},
+		{
+			// Data/markup/prose entries in brief's languages array are
+			// skipped; the first *programming* language is the dominant one.
+			"non-language category is skipped when picking dominant language",
+			`{"languages":[{"name":"YAML","category":"data"},{"name":"Perl","category":"language"}]}`,
+			"perl",
+		},
+		{
+			"empty language name is skipped when picking dominant language",
+			`{"languages":[{"name":"","category":"language"},{"name":"C","category":"language"}]}`,
+			"c-cpp",
+		},
+		{
 			// A Bundler repo that also has a Makefile (common for gem
 			// build tasks) must not fall through to c-cpp.
 			"bundler + Make picks ruby over c-cpp",
 			briefJSON("package_manager:Bundler", "build:Make", "language:Ruby"),
 			"ruby",
+		},
+		{
+			// An sbt repo that also ships a Makefile (many do; it just
+			// wraps `sbt compile`) must not fall through to c-cpp.
+			"sbt + Make picks scala over c-cpp (registry order)",
+			briefJSON("package_manager:sbt", "build:Make", "language:Scala"),
+			"scala",
+		},
+		{
+			// A Scala-on-Gradle build reports both Gradle and Scala. scala
+			// is a superset of java (BaseProfile), so the Scala language
+			// selector routing here loses nothing and gains the sbt
+			// launcher plus Scala-specific reproducer guidance.
+			"Gradle + Scala language picks scala over java",
+			briefJSON("package_manager:Gradle", "language:Scala"),
+			"scala",
+		},
+		{
+			"Gradle + Kotlin language picks kotlin over java",
+			briefJSON("package_manager:Gradle", "language:Kotlin"),
+			"kotlin",
+		},
+		{
+			// A Java-majority project with a build.gradle.kts and a few *.kt
+			// files reports Java as the dominant language, so the Kotlin
+			// language selector must not fire and Gradle routes to java.
+			"Java-dominant repo with secondary Kotlin picks java",
+			`{"languages":[{"name":"Java","category":"language"},{"name":"Kotlin","category":"language"}],"package_managers":[{"name":"Gradle"}]}`,
+			"java",
 		},
 
 		// no-match cases
@@ -440,32 +516,50 @@ func assertProfileChainAcyclic(t *testing.T, kind string, next func(Profile) str
 	}
 }
 
-func TestRepoShipsProfileDockerfiles(t *testing.T) {
+func TestRepoShipsProfileFiles(t *testing.T) {
 	wd, _ := os.Getwd()
 	repoRoot := filepath.Join(wd, "..", "..")
-	for _, p := range builtinProfiles {
-		path := filepath.Join(repoRoot, "docker", "profiles", p.Name, "Dockerfile")
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("expected %s profile Dockerfile to exist: %v", p.Name, err)
+	for _, name := range []string{
+		"Dockerfile",
+		// This row keeps the language profiles honest about the
+		// per-container PROFILE.md they advertise. The runtime treats PROFILE.md
+		// as optional (a profile without one simply gets no orientation injected
+		// at scan time), but every shipped profile documents specifics the agent
+		// needs to behave correctly, so the test requires one per registered
+		// profile. Iterating builtinProfiles rather than a hand-kept list keeps
+		// this test out of the conflict path when a profile is added.
+		"PROFILE.md",
+	} {
+		for _, p := range builtinProfiles {
+			path := filepath.Join(repoRoot, "docker", "profiles", p.Name, name)
+			if _, err := os.Stat(path); err != nil {
+				t.Errorf("expected %s profile %s to exist: %v", p.Name, name, err)
+			}
 		}
 	}
 }
 
-// TestProfileGuidesShip keeps the language profiles honest about the
-// per-container PROFILE.md they advertise. The runtime treats PROFILE.md
-// as optional (a profile without one simply gets no orientation injected
-// at scan time), but every shipped profile documents specifics the agent
-// needs to behave correctly, so the test requires one per registered
-// profile. Iterating builtinProfiles rather than a hand-kept list keeps
-// this test out of the conflict path when a profile is added.
-func TestProfileGuidesShip(t *testing.T) {
-	wd, _ := os.Getwd()
-	repoRoot := filepath.Join(wd, "..", "..")
-	for _, p := range builtinProfiles {
-		guide := filepath.Join(repoRoot, "docker", "profiles", p.Name, "PROFILE.md")
-		if _, err := os.Stat(guide); err != nil {
-			t.Errorf("expected %s profile PROFILE.md to exist: %v", p.Name, err)
-		}
+func TestEnsureImage_buildErrorIncludesOutput(t *testing.T) {
+	bin := t.TempDir()
+	rt := writeFakeBin(t, bin, "runtime", `#!/bin/sh
+case "$1" in
+  image) exit 1 ;;
+  build) echo "step 7/9: apt-get stalled on deb.debian.org"; exit 1 ;;
+esac
+`)
+	profiles := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(profiles, "node"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profiles, "node", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Profile{Name: "node"}.EnsureImage(context.Background(), ContainerRuntime{Bin: rt}, profiles, "", func(Event) {})
+	if err == nil {
+		t.Fatal("expected build error, got nil")
+	}
+	if !strings.Contains(err.Error(), "apt-get stalled on deb.debian.org") {
+		t.Errorf("build output not in error: %v", err)
 	}
 }
 
@@ -513,6 +607,46 @@ func TestBrakemanVersionParity(t *testing.T) {
 	}
 	if rails != ext {
 		t.Errorf("BRAKEMAN_VERSION drift: ruby-rails=%q ruby-ext=%q (keep them in lockstep)", rails, ext)
+	}
+}
+
+// TestChainedProfilesInCIWorkflow keeps .github/workflows/profile-images.yml
+// in sync with builtinProfiles' BaseProfile entries. That workflow special-
+// cases chained profiles (it must build the base image first and pass it as
+// BASE_IMAGE); a new BaseProfile entry that is not listed there would build
+// FROM the runner in CI and pass, then fail at the worker's on-demand build
+// because the Dockerfile's ARG BASE_IMAGE never resolved to a java/ruby image.
+func TestChainedProfilesInCIWorkflow(t *testing.T) {
+	wd, _ := os.Getwd()
+	wf := filepath.Join(wd, "..", "..", ".github", "workflows", "profile-images.yml")
+	b, err := os.ReadFile(wf)
+	if err != nil {
+		t.Fatalf("read workflow: %v", err)
+	}
+	// Match `<profile>) base=<base> ;;` lines inside the case block.
+	re := regexp.MustCompile(`(?m)^\s+(\S+)\)\s+base=(\S+)\s+;;`)
+	got := map[string]string{}
+	for _, m := range re.FindAllStringSubmatch(string(b), -1) {
+		if m[1] != "*" {
+			got[m[1]] = m[2]
+		}
+	}
+	want := map[string]string{}
+	for _, p := range builtinProfiles {
+		if p.BaseProfile != "" {
+			want[p.Name] = p.BaseProfile
+		}
+	}
+	for name, base := range want {
+		if got[name] != base {
+			t.Errorf("workflow case for %q maps to base %q, want %q (add `%s) base=%s ;;` to %s)",
+				name, got[name], base, name, base, wf)
+		}
+	}
+	for name := range got {
+		if _, ok := want[name]; !ok {
+			t.Errorf("workflow case for %q has no matching BaseProfile in builtinProfiles (stale entry?)", name)
+		}
 	}
 }
 

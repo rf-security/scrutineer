@@ -5,13 +5,15 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 )
 
 // RunnerImageName returns the container image the given runner uses for scans,
 // or "" when the runner is not container-backed (e.g. LocalClaude under
 // --no-container), where there is no fixed image to interrogate.
 func RunnerImageName(r SkillRunner) string {
-	if d, ok := r.(ContainerRunner); ok {
+	if d, ok := containerRunnerOf(r); ok {
 		return d.image()
 	}
 	return ""
@@ -22,10 +24,21 @@ func RunnerImageName(r SkillRunner) string {
 // --no-container). The web settings page passes it to the version probes so a
 // podman host queries podman rather than a non-existent docker daemon.
 func RuntimeOf(r SkillRunner) ContainerRuntime {
-	if d, ok := r.(ContainerRunner); ok {
+	if d, ok := containerRunnerOf(r); ok {
 		return d.Runtime
 	}
 	return ContainerRuntime{}
+}
+
+// containerRunnerOf looks through a HostSplitRunner to its container side, so
+// the settings page keeps reporting the image and runtime when host_skills is
+// set.
+func containerRunnerOf(r SkillRunner) (ContainerRunner, bool) {
+	if s, ok := r.(HostSplitRunner); ok {
+		r = s.Container
+	}
+	d, ok := r.(ContainerRunner)
+	return d, ok
 }
 
 // RuntimeServerVersion returns a human-readable engine version for the settings
@@ -37,23 +50,23 @@ func RuntimeOf(r SkillRunner) ContainerRuntime {
 // so the settings page can bound how long it waits.
 func RuntimeServerVersion(ctx context.Context, rt ContainerRuntime) string {
 	if rt.Bin == runtimeApple {
-		out, err := exec.CommandContext(ctx, rt.bin(), "--version").Output()
+		out, err := exec.CommandContext(ctx, runtimeBin(rt), "--version").Output()
 		if err != nil {
 			return ""
 		}
-		v := firstDottedVersion(string(out))
+		v := versionRe.FindString(string(out))
 		if v == "" {
 			return ""
 		}
 		// Display the product identity ("Apple container"), not just the bare
 		// executable, so the settings row is traceable to --runtime apple.
-		return "Apple " + rt.bin() + " " + v
+		return "Apple " + runtimeBin(rt) + " " + v
 	}
 	format := "{{.Server.Version}}"
 	if rt.Bin == runtimePodman {
 		format = "{{.Version}}"
 	}
-	out, err := exec.CommandContext(ctx, rt.bin(), "version", "--format", format).Output()
+	out, err := exec.CommandContext(ctx, runtimeBin(rt), "version", "--format", format).Output()
 	if err != nil {
 		return ""
 	}
@@ -61,7 +74,7 @@ func RuntimeServerVersion(ctx context.Context, rt ContainerRuntime) string {
 	if v == "" {
 		return ""
 	}
-	return rt.bin() + " " + v
+	return runtimeBin(rt) + " " + v
 }
 
 // RunnerImageRevision returns the git commit the runner image was built from,
@@ -77,7 +90,7 @@ func RunnerImageRevision(ctx context.Context, rt ContainerRuntime, image string)
 		return ""
 	}
 	const format = `{{index .Config.Labels "org.opencontainers.image.revision"}}`
-	out, err := exec.CommandContext(ctx, rt.bin(), "image", "inspect", "--format", format, "--", image).Output()
+	out, err := exec.CommandContext(ctx, runtimeBin(rt), "image", "inspect", "--format", format, "--", image).Output()
 	if err != nil {
 		return ""
 	}
@@ -95,9 +108,11 @@ func RunnerImageRevision(ctx context.Context, rt ContainerRuntime, image string)
 // that binary's name to QueryRunnerToolVersions so adding a harness needs no
 // change here.
 type RunnerToolVersions struct {
-	Zizmor  string
-	Semgrep string
-	Harness string
+	Zizmor      string
+	Semgrep     string
+	Bandit      string
+	Betterleaks string
+	Harness     string
 }
 
 // queryToolsScript builds the sh script that prints each tool's version as a
@@ -109,6 +124,10 @@ type RunnerToolVersions struct {
 func queryToolsScript(harnessBin string) string {
 	return `echo "zizmor=$(zizmor --version 2>/dev/null)"; ` +
 		`echo "semgrep=$(semgrep --version 2>/dev/null)"; ` +
+		// bandit prints the interpreter it runs under on a second line, which
+		// carries an `=` of its own and would parse as a key here.
+		`echo "bandit=$(bandit --version 2>/dev/null | head -n 1)"; ` +
+		`echo "betterleaks=$(betterleaks --version 2>/dev/null)"; ` +
 		`echo "harness=$(` + harnessBin + ` --version 2>/dev/null)"`
 }
 
@@ -127,14 +146,14 @@ func QueryRunnerToolVersions(ctx context.Context, rt ContainerRuntime, image, ha
 	if image == "" {
 		return RunnerToolVersions{}
 	}
-	args := rt.runArgs("--rm")
-	if rt.supportsPullNever() {
+	args := runtimeRunArgs(rt, "--rm")
+	if supportsPullNever(rt) {
 		args = append(args, "--pull", "never")
 	} else if !imageExistsLocally(ctx, rt, image) {
 		return RunnerToolVersions{}
 	}
 	args = append(args, "--entrypoint", "sh", "--", image, "-c", queryToolsScript(harnessBin))
-	out, err := exec.CommandContext(ctx, rt.bin(), args...).Output()
+	out, err := exec.CommandContext(ctx, runtimeBin(rt), args...).Output()
 	if err != nil {
 		return RunnerToolVersions{}
 	}
@@ -142,7 +161,8 @@ func QueryRunnerToolVersions(ctx context.Context, rt ContainerRuntime, image, ha
 }
 
 // versionRe matches the first dotted-numeric version token in a string, so
-// "zizmor 1.26.1" and "2.1.123 (Claude Code)" both reduce to the bare number.
+// "zizmor 1.26.1", "2.1.123 (Claude Code)" and "container CLI version 1.2.3
+// (build: release)" all reduce to the bare number.
 var versionRe = regexp.MustCompile(`\d+\.\d+[\w.\-+]*`)
 
 func parseToolVersions(out string) RunnerToolVersions {
@@ -158,9 +178,64 @@ func parseToolVersions(out string) RunnerToolVersions {
 			v.Zizmor = val
 		case "semgrep":
 			v.Semgrep = val
+		case "bandit":
+			v.Bandit = val
+		case "betterleaks":
+			v.Betterleaks = val
 		case "harness":
 			v.Harness = val
 		}
 	}
+	return v
+}
+
+// backendVersions caches the agent CLI version per runner image digest: a
+// digest names immutable content, and each probe starts a container.
+// backendProbeSlot is held across the probe, so scans starting together on a
+// new image run one probe container and then read its result.
+var (
+	backendVersions  sync.Map
+	backendProbeSlot = make(chan struct{}, 1)
+)
+
+const backendVersionTimeout = 15 * time.Second
+
+// backendVersion returns the version the image's agent CLI reports, or "" when
+// the image has no resolved digest or the probe fails. A failure is not cached,
+// so the next scan probes again.
+func backendVersion(ctx context.Context, rt ContainerRuntime, image, digest, bin string) string {
+	if digest == "" {
+		return ""
+	}
+	key := runtimeBin(rt) + " " + digest + " " + bin
+	if v, ok := backendVersions.Load(key); ok {
+		return v.(string)
+	}
+	select {
+	case backendProbeSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ""
+	}
+	defer func() { <-backendProbeSlot }()
+	if v, ok := backendVersions.Load(key); ok {
+		return v.(string)
+	}
+	ctx, cancel := context.WithTimeout(ctx, backendVersionTimeout)
+	defer cancel()
+	name := "scrutineer-version-probe-" + randomProbeID()
+	args := runtimeRunArgs(rt, "--rm", "--name", name, "--network", "none", "--entrypoint", bin, "--", image, "--version")
+	out, err := exec.CommandContext(ctx, runtimeBin(rt), args...).Output()
+	if err != nil {
+		// Killing the runtime CLI on timeout leaves a --rm container running.
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), backendProbeCleanupTimeout)
+		defer cancelCleanup()
+		_ = exec.CommandContext(cleanupCtx, runtimeBin(rt), "rm", "--force", name).Run()
+		return ""
+	}
+	v := versionRe.FindString(string(out))
+	if v == "" {
+		return ""
+	}
+	backendVersions.Store(key, v)
 	return v
 }

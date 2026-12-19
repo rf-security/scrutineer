@@ -1,10 +1,12 @@
 # Egress proxy sidecar — operator validation (rootless podman)
 
-scrutineer makes `--hardened` work under **rootless podman** by running its
-egress allowlist proxy as a **per-scan sidecar container** instead of a host
-process. This page is the checklist for validating it on a real rootless podman
-host — the parts that can't be unit-tested because they depend on the kernel and
-the rootless network backend.
+scrutineer makes `--hardened` work under **rootless podman** and **Docker
+Desktop** by running its egress allowlist proxy as a **per-scan sidecar
+container** instead of a host process. Docker Desktop needs no host setup: its
+default bridge already reaches the host, so the per-scan verification is the
+only check. This page is the checklist for validating the sidecar on a real
+rootless podman host — the parts that can't be unit-tested because they depend
+on the kernel and the rootless network backend.
 
 > **TL;DR of what to verify:** (1) your rootless backend forwards `host-gateway`
 > to the host **loopback**; (2) a real `--hardened` scan runs and its egress is
@@ -46,8 +48,8 @@ just as it didn't under the host-proxy path:
   the sidecar's own upstream lookups.
 
 So `--internal` correctly blocks **all** external egress including UDP (QUIC/
-HTTP3, stray DNS), and nothing legitimate breaks. This matches the existing
-docker `--hardened` behaviour; the sidecar does not change it. If you ever add a
+HTTP3, stray DNS), and nothing legitimate breaks. This matches the host-proxy
+`--hardened` path; the sidecar does not change it. If you ever add a
 skill that genuinely needs outbound UDP, it would need a different transport than
 this proxy — not in scope here.
 
@@ -262,6 +264,18 @@ go test -tags podman -run TestIntegration -count=1 -v ./internal/worker/
 | Verification: `internal network ... cannot reach the egress proxy sidecar` | Sidecar didn't come up in time, or it couldn't be reached at its `--internal` IP | Check `podman logs scrutineer-proxy-<id>`; confirm the sidecar attached to the per-scan network. |
 | Verification: `did not block external egress` | `--internal` isn't isolating egress on this backend | Backend/version issue; do not run hardened here. |
 | `runner image ... lacks curl` | Custom runner image missing curl (hardened verification needs it) | Use an image built from `docker/runner/Dockerfile.runner`. |
+
+## Per-skill grants
+
+When the operator configures `egress_policies` (see
+[egress-policies.md](egress-policies.md)), the sidecar for a scan of a skill with
+a policy receives one more variable, `SCRUTINEER_PROXY_GRANTS`, formatted as
+`host:port1|port2,host2:port`. The sidecar then requires the
+`egress-port-grants-v1` capability in addition to `deny-api-connect-v1`
+(`--require-capability` takes a comma-separated list). Sidecars for skills
+without a policy get the same environment and arguments as before. A runner
+image whose `scrutineer` binary predates the capability exits at startup, so the
+scan is refused rather than run without the port restriction.
 
 ## See also
 

@@ -3,6 +3,9 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,8 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/git-pkgs/clone"
+
 	"scrutineer/internal/db"
-	"scrutineer/internal/testutil"
 )
 
 func TestPrepareLocalSrc(t *testing.T) {
@@ -88,95 +92,10 @@ func TestPrepareLocalSrcRejectsMissing(t *testing.T) {
 	}
 }
 
-// TestFetchRefChecksOutRequestedRef exercises the cache-reuse path: a
-// single-branch shallow cache cloned at the default branch must still be
-// able to check out a different branch, a tag, a raw commit SHA, and back
-// to the default — the breakage that motivated fetching by name and
-// resetting to FETCH_HEAD. The SHA case also backs the first-clone path,
-// which now resolves a ref through fetchRef instead of `git clone --branch`.
-func TestFetchRefChecksOutRequestedRef(t *testing.T) {
-	origin := t.TempDir()
-	git := func(dir string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = testutil.GitEnv()
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %s: %v", args, out, err)
-		}
-		return strings.TrimSpace(string(out))
-	}
-	write := func(content string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(origin, "f"), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	git(origin, "init", "-q", "-b", "main", ".")
-	git(origin, "config", "user.email", "t@t.t")
-	git(origin, "config", "user.name", "t")
-	git(origin, "config", "commit.gpgsign", "false")
-	// Let the origin serve an unadvertised commit by SHA; without this a
-	// `git fetch origin <sha>` for a non-tip commit is refused.
-	git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
-	write("a")
-	git(origin, "add", "f")
-	git(origin, "commit", "-qm", "a")
-	firstSHA := git(origin, "rev-parse", "HEAD")
-	git(origin, "checkout", "-q", "-b", "feature")
-	write("c")
-	git(origin, "commit", "-qam", "c")
-	featureSHA := git(origin, "rev-parse", "HEAD")
-	git(origin, "checkout", "-q", "main")
-	write("b")
-	git(origin, "commit", "-qam", "b")
-	git(origin, "tag", "-m", "v1", "v1")
-	mainSHA := git(origin, "rev-parse", "HEAD")
-	tagSHA := git(origin, "rev-parse", "v1^{commit}")
-
-	// Mimic the per-URL cache: a shallow single-branch clone of the default.
-	cache := t.TempDir()
-	git(cache, "clone", "-q", "--depth", "1", "--branch", "main", "file://"+origin, ".")
-
-	ctx := context.Background()
-	noop := func(Event) {}
-	cases := []struct{ ref, want string }{
-		{"feature", featureSHA}, // a non-default branch absent from the cache
-		{"v1", tagSHA},          // a tag
-		{firstSHA, firstSHA},    // a raw commit SHA — what `git clone --branch` rejects
-		{"", mainSHA},           // empty ref -> default branch
-	}
-	for _, c := range cases {
-		if err := fetchRef(ctx, gitRetry{}, cache, c.ref, false, noop); err != nil {
-			t.Fatalf("fetchRef(%q): %v", c.ref, err)
-		}
-		if got := git(cache, "rev-parse", "HEAD"); got != c.want {
-			t.Errorf("after fetchRef(%q): HEAD = %s, want %s", c.ref, got, c.want)
-		}
-	}
-
-	if err := fetchRef(ctx, gitRetry{}, cache, "does-not-exist", false, noop); err == nil {
-		t.Error("fetchRef on a nonexistent ref should error")
-	}
-}
-
-func TestParseRemoteHeads(t *testing.T) {
-	out := "deadbeef\trefs/heads/main\n" +
-		"cafebabe\trefs/heads/7.2\n" +
-		"cafebabe\trefs/heads/7.2\n" + // duplicate ref
-		"00000000\trefs/heads/6.4\n" +
-		"feedface\trefs/tags/v1\n" // not a head, must be ignored
-	if got, want := parseRemoteHeads(out), []string{"6.4", "7.2", "main"}; !slices.Equal(got, want) {
-		t.Errorf("parseRemoteHeads = %v, want %v", got, want)
-	}
-	for _, in := range []string{"", "garbage with no tab", "  \n  "} {
-		if got := parseRemoteHeads(in); len(got) != 0 {
-			t.Errorf("parseRemoteHeads(%q) = %v, want empty", in, got)
-		}
-	}
-}
+// fetchRef checkout of a branch/tag/SHA/empty and parseRemoteHeads are
+// tested upstream in github.com/git-pkgs/clone (ensure_test.go,
+// remote_test.go); the equivalent scrutineer tests were removed when the
+// implementation moved there.
 
 func TestListRemoteBranchesRejectsNonHTTPS(t *testing.T) {
 	for _, u := range []string{"file:///etc", "git@github.com:foo/bar", "http://x/y", ""} {
@@ -255,7 +174,7 @@ func TestValidateGitRef(t *testing.T) {
 // fall through to `git clone` and try to reach example.invalid.
 func TestCloneOrFetchRejectsBadRefBeforeNetwork(t *testing.T) {
 	dst := t.TempDir()
-	err := cloneOrFetch(context.Background(), gitRetry{}, "https://example.invalid/repo", dst, false, "--upload-pack=/bin/sh", func(Event) {
+	err := cloneOrFetch(context.Background(), gitRetry{}, "https://example.invalid/repo", dst, false, "--upload-pack=/bin/sh", submoduleOptions{}, func(Event) {
 		t.Errorf("emit must not be called when validation rejects the ref")
 	})
 	if err == nil {
@@ -270,12 +189,173 @@ func TestCloneOrFetchRejectsBadRefBeforeNetwork(t *testing.T) {
 // same entry point so a future refactor that re-orders the validators
 // trips this test rather than silently changing the order users see.
 func TestCloneOrFetchRejectsBadURL(t *testing.T) {
-	err := cloneOrFetch(context.Background(), gitRetry{}, "ssh://git@example.invalid/repo", t.TempDir(), false, "main", func(Event) {})
+	err := cloneOrFetch(context.Background(), gitRetry{}, "ssh://git@example.invalid/repo", t.TempDir(), false, "main", submoduleOptions{}, func(Event) {})
 	if err == nil {
 		t.Fatal("expected error for non-https URL")
 	}
 	if !strings.Contains(err.Error(), "https://") {
 		t.Errorf("error %q should mention https requirement", err)
+	}
+}
+
+// newPrivateSubmoduleOrigin serves an origin whose vendor/private submodule
+// points at submoduleURL, which is never reachable without credentials. It
+// returns the origin's URL and directory.
+func newPrivateSubmoduleOrigin(t *testing.T, submoduleURL string, extraConfig ...string) (string, string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	originDir := t.TempDir()
+	testGit(t, originDir, "init", "--quiet", "-b", "main")
+	testGit(t, originDir, "config", "-f", ".gitmodules", "submodule.private.path", "vendor/private")
+	testGit(t, originDir, "config", "-f", ".gitmodules", "submodule.private.url", submoduleURL)
+	testGit(t, originDir, "add", ".gitmodules")
+	testGit(t, originDir, "update-index", "--add", "--cacheinfo",
+		"160000,0123456789abcdef0123456789abcdef01234567,vendor/private")
+	testGit(t, originDir, "commit", "--quiet", "-m", "private submodule")
+
+	url := "https://clone.test/private-submodule"
+	config := append([]string{
+		"url.file://" + originDir + ".insteadOf", url,
+		"protocol.file.allow", "always",
+	}, extraConfig...)
+	for i := 0; i < len(config); i += 2 {
+		t.Setenv(fmt.Sprintf("GIT_CONFIG_KEY_%d", i/2), config[i])
+		t.Setenv(fmt.Sprintf("GIT_CONFIG_VALUE_%d", i/2), config[i+1])
+	}
+	t.Setenv("GIT_CONFIG_COUNT", fmt.Sprint(len(config)/2))
+	t.Setenv("GIT_ALLOW_PROTOCOL", "https:file")
+	return url, originDir
+}
+
+func TestPrepareRepoSrcLogsMissingSubmodule(t *testing.T) {
+	url, _ := newPrivateSubmoduleOrigin(t, "https://127.0.0.1:1/example/private.git")
+
+	w := &Worker{DataDir: shortTempDir(t)}
+	var events []string
+	if _, err := w.prepareRepoSrcWithOptions(
+		context.Background(), url, "", t.TempDir(), RepoSrcOptions{RecurseSubmodules: true},
+		func(e Event) { events = append(events, FormatEvent(e)) },
+	); err != nil {
+		t.Fatalf("prepare with submodules: %v", err)
+	}
+	log := strings.Join(events, "\n")
+	want := "submodule vendor/private not fetched: fetch failed (https://127.0.0.1:1/example/private.git)"
+	if !strings.Contains(log, want) {
+		t.Errorf("scan log missing %q:\n%s", want, log)
+	}
+	if strings.Contains(log, "best effort") {
+		t.Errorf("scan log still marks the submodule step best effort:\n%s", log)
+	}
+}
+
+func TestPrepareRepoSrcDoesNotCopyStaleSubmoduleCheckout(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	libraryDir := t.TempDir()
+	testGit(t, libraryDir, "init", "--quiet", "-b", "main")
+	if err := os.WriteFile(filepath.Join(libraryDir, "lib.c"), []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, libraryDir, "add", "lib.c")
+	testGit(t, libraryDir, "commit", "--quiet", "-m", "old")
+
+	const libraryURL = "https://clone.test/library"
+	url, originDir := newPrivateSubmoduleOrigin(t, libraryURL, "url.file://"+libraryDir+".insteadOf", libraryURL)
+	setGitlink := func(commit string) {
+		testGit(t, originDir, "update-index", "--cacheinfo", "160000,"+commit+",vendor/private")
+		testGit(t, originDir, "commit", "--quiet", "-m", "point submodule at "+commit)
+	}
+	setGitlink(testGit(t, libraryDir, "rev-parse", "HEAD"))
+
+	w := &Worker{DataDir: shortTempDir(t)}
+	options := RepoSrcOptions{RecurseSubmodules: true}
+	first := t.TempDir()
+	if _, err := w.prepareRepoSrcWithOptions(context.Background(), url, "", first, options, func(Event) {}); err != nil {
+		t.Fatalf("first prepare: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(first, "src", "vendor", "private", "lib.c")); err != nil {
+		t.Fatalf("submodule not checked out: %v", err)
+	}
+
+	setGitlink("0123456789abcdef0123456789abcdef01234567")
+	second := t.TempDir()
+	if _, err := w.prepareRepoSrcWithOptions(context.Background(), url, "", second, options, func(Event) {}); err != nil {
+		t.Fatalf("second prepare: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(second, "src", "vendor", "private"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("scan copy holds the submodule's previous checkout: %d entries", len(entries))
+	}
+}
+
+func TestPrepareRepoSrcUsesCredentialHelperOnlyForTrustedSubmodules(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="private"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+
+	for _, test := range []struct {
+		credentialURLs []string
+		wantHelper     bool
+	}{
+		{nil, false},
+		{[]string{server.URL + "/other"}, false},
+		{[]string{server.URL + "/example"}, true},
+	} {
+		marker := filepath.Join(t.TempDir(), "helper-called")
+		t.Setenv("SCRUTINEER_TEST_HELPER_MARKER", filepath.ToSlash(marker))
+		url, _ := newPrivateSubmoduleOrigin(t, server.URL+"/example/private.git",
+			"credential.helper", `!f() { echo "$1" >> "$SCRUTINEER_TEST_HELPER_MARKER"; }; f`,
+			"http.sslVerify", "false",
+		)
+
+		w := &Worker{DataDir: shortTempDir(t), SubmoduleCredentialURLs: test.credentialURLs}
+		var events []string
+		if _, err := w.prepareRepoSrcWithOptions(
+			context.Background(), url, "", t.TempDir(), RepoSrcOptions{RecurseSubmodules: true},
+			func(e Event) { events = append(events, FormatEvent(e)) },
+		); err != nil {
+			t.Fatalf("credential URLs %q: prepare with submodules: %v", test.credentialURLs, err)
+		}
+		_, err := os.Stat(marker)
+		if called := err == nil; called != test.wantHelper {
+			t.Errorf("credential URLs %q: helper called = %v, want %v\n%s",
+				test.credentialURLs, called, test.wantHelper, strings.Join(events, "\n"))
+		}
+		if !slices.ContainsFunc(events, func(e string) bool { return strings.Contains(e, "vendor/private not fetched") }) {
+			t.Errorf("credential URLs %q: missing submodule not logged:\n%s", test.credentialURLs, strings.Join(events, "\n"))
+		}
+	}
+}
+
+func TestSubmoduleIssueText(t *testing.T) {
+	for _, test := range []struct {
+		issue clone.SubmoduleIssue
+		want  string
+	}{
+		{
+			clone.SubmoduleIssue{Path: "a", URL: "https://h/a.git", Reason: clone.SubmoduleIssueFetchFailed, Output: "fatal: denied"},
+			"submodule a not fetched: fetch failed (https://h/a.git)\nfatal: denied",
+		},
+		{
+			clone.SubmoduleIssue{Path: "a/b", Reason: clone.SubmoduleIssueDepthLimit},
+			"submodule a/b not fetched: nested deeper than the submodule depth limit",
+		},
+		{
+			clone.SubmoduleIssue{Path: "c", URL: "https://h/c.git", Reason: clone.SubmoduleIssueModuleLimit},
+			"submodule c not fetched: over the submodule count limit (https://h/c.git)",
+		},
+	} {
+		if got := submoduleIssueText(test.issue); got != test.want {
+			t.Errorf("submoduleIssueText(%+v) = %q, want %q", test.issue, got, test.want)
+		}
 	}
 }
 
@@ -295,5 +375,101 @@ func TestEnsureCloneWrapsValidationError(t *testing.T) {
 	}
 	if !strings.Contains(ru.Error(), "invalid ref") {
 		t.Errorf("RepoUnreachableError.Error() = %q, should mention invalid ref", ru.Error())
+	}
+}
+
+// newRefOrigin serves originDir at a fake https URL through insteadOf.
+// Pointing it at a path with no repository makes the remote unreachable.
+func newRefOrigin(t *testing.T, originDir string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	url := "https://clone.test/ref-origin"
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "url.file://"+originDir+".insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", url)
+	t.Setenv("GIT_ALLOW_PROTOCOL", "https:file")
+	return url
+}
+
+// TestEnsureCloneReportsMissingRefOnReachableRemote pins that a ref the
+// remote does not have is a RefNotFoundError, not a RepoUnreachableError.
+func TestEnsureCloneReportsMissingRefOnReachableRemote(t *testing.T) {
+	originDir := t.TempDir()
+	url := newRefOrigin(t, originDir)
+	testGit(t, originDir, "init", "--quiet", "-b", "main")
+	testGit(t, originDir, "commit", "--quiet", "--allow-empty", "-m", "init")
+	testGit(t, originDir, "branch", "topic/release")
+
+	for _, ref := range []string{"ffb6ecf7cc328b85d40f18dfd2faa641245a38bf", "no-such-branch", "release"} {
+		t.Run(ref, func(t *testing.T) {
+			_, err := ensureClone(context.Background(), db.Repository{URL: url}, t.TempDir(), false, ref, func(Event) {})
+			if !errors.As(err, new(*clone.RefNotFoundError)) {
+				t.Fatalf("error %T = %v, want *clone.RefNotFoundError", err, err)
+			}
+			if errors.As(err, new(*RepoUnreachableError)) {
+				t.Errorf("error %v must not read as RepoUnreachableError", err)
+			}
+			if !strings.Contains(err.Error(), "ref "+ref+" not found") {
+				t.Errorf("error %q should name the missing ref", err)
+			}
+		})
+	}
+}
+
+func TestEnsureCloneReportsUnreachableRemoteWithRef(t *testing.T) {
+	url := newRefOrigin(t, filepath.Join(t.TempDir(), "missing"))
+
+	_, err := ensureClone(context.Background(), db.Repository{URL: url}, t.TempDir(), false, "main", func(Event) {})
+	if !errors.As(err, new(*RepoUnreachableError)) {
+		t.Fatalf("error %T = %v, want *RepoUnreachableError", err, err)
+	}
+	if errors.As(err, new(*clone.RefNotFoundError)) {
+		t.Errorf("error %v must not read as RefNotFoundError", err)
+	}
+}
+
+// TestEnsureCloneReportsMissingRefOnEmptyRemote pins that a remote with no
+// HEAD to advertise still reads as reachable when the ref is missing.
+func TestEnsureCloneReportsMissingRefOnEmptyRemote(t *testing.T) {
+	originDir := t.TempDir()
+	url := newRefOrigin(t, originDir)
+	testGit(t, originDir, "init", "--quiet", "-b", "main")
+
+	_, err := ensureClone(context.Background(), db.Repository{URL: url}, t.TempDir(), false, "no-such-branch", func(Event) {})
+	if !errors.As(err, new(*clone.RefNotFoundError)) {
+		t.Fatalf("error %T = %v, want *clone.RefNotFoundError", err, err)
+	}
+}
+
+// TestEnsureCloneDoesNotReportAdvertisedRefMissing pins that a local failure
+// on a ref the remote advertises is not a RefNotFoundError.
+func TestEnsureCloneDoesNotReportAdvertisedRefMissing(t *testing.T) {
+	originDir := t.TempDir()
+	url := newRefOrigin(t, originDir)
+	testGit(t, originDir, "init", "--quiet", "-b", "main")
+	testGit(t, originDir, "commit", "--quiet", "--allow-empty", "-m", "init")
+	head := testGit(t, originDir, "rev-parse", "HEAD")
+
+	for _, ref := range []string{"main", head} {
+		t.Run(ref, func(t *testing.T) {
+			work := t.TempDir()
+			if _, err := ensureClone(context.Background(), db.Repository{URL: url}, work, false, ref, func(Event) {}); err != nil {
+				t.Fatal(err)
+			}
+			// A lock left by a killed git fails the reset without involving the remote.
+			if err := os.WriteFile(filepath.Join(work, "src", ".git", "index.lock"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := ensureClone(context.Background(), db.Repository{URL: url}, work, false, ref, func(Event) {})
+			if err == nil {
+				t.Fatal("ensureClone succeeded despite the stale index.lock")
+			}
+			if errors.As(err, new(*clone.RefNotFoundError)) {
+				t.Errorf("error %v must not read as RefNotFoundError", err)
+			}
+		})
 	}
 }

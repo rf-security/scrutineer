@@ -69,6 +69,152 @@ func TestSkillsCreateAndShow(t *testing.T) {
 	}
 }
 
+func TestSkillUpdate_rejectsBlankDescriptionWithoutChangingSkill(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	skill := db.Skill{
+		Name:        "hello",
+		Description: "original description",
+		Body:        "original body",
+		OutputKind:  "freeform",
+		Version:     1,
+		Active:      true,
+		Source:      "ui",
+	}
+	if err := s.DB.Create(&skill).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	w := postForm(t, s, "/skills/"+strconv.Itoa(int(skill.ID)), url.Values{
+		"name":        {"hello"},
+		"description": {"   "},
+		"body":        {"changed body"},
+		"output_kind": {"freeform"},
+		"active":      {"on"},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body)
+	}
+
+	var got db.Skill
+	if err := s.DB.First(&got, skill.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Description != "original description" || got.Body != "original body" || got.Version != 1 {
+		t.Fatalf("rejected update changed skill: description=%q body=%q version=%d",
+			got.Description, got.Body, got.Version)
+	}
+}
+
+func TestSkillCreate_rejectsInvalidSchemaJSON(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	w := postForm(t, s, "/skills", url.Values{
+		"name":        {"hello"},
+		"description": {"Say hi"},
+		"body":        {"# hello"},
+		"output_kind": {"freeform"},
+		"schema_json": {`{"type":`},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body)
+	}
+	var count int64
+	if err := s.DB.Model(&db.Skill{}).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("created %d skills from invalid schema, want 0", count)
+	}
+}
+
+func TestSkillUpdate_rejectsInvalidSchemaJSONWithoutChangingSkill(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	skill := db.Skill{
+		Name:        "hello",
+		Description: "original description",
+		Body:        "original body",
+		SchemaJSON:  `{"type":"object"}`,
+		OutputKind:  "freeform",
+		Version:     1,
+		Active:      true,
+		Source:      "ui",
+	}
+	if err := s.DB.Create(&skill).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	w := postForm(t, s, "/skills/"+strconv.Itoa(int(skill.ID)), url.Values{
+		"name":        {"hello"},
+		"description": {"changed description"},
+		"body":        {"changed body"},
+		"output_kind": {"freeform"},
+		"schema_json": {`{"type":`},
+		"active":      {"on"},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", w.Code, w.Body)
+	}
+
+	var got db.Skill
+	if err := s.DB.First(&got, skill.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Description != "original description" || got.Body != "original body" ||
+		got.SchemaJSON != `{"type":"object"}` || got.Version != 1 {
+		t.Fatalf("rejected update changed skill: description=%q body=%q schema=%q version=%d",
+			got.Description, got.Body, got.SchemaJSON, got.Version)
+	}
+}
+
+func TestSkillUpdate_appliesValidForm(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	skill := db.Skill{
+		Name:        "hello",
+		Description: "original description",
+		Body:        "original body",
+		OutputFile:  "old.json",
+		OutputKind:  "freeform",
+		MaxTurns:    1,
+		SchemaJSON:  `{"type":"object"}`,
+		Version:     1,
+		Active:      true,
+		Source:      "ui",
+	}
+	if err := s.DB.Create(&skill).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	w := postForm(t, s, "/skills/"+strconv.Itoa(int(skill.ID)), url.Values{
+		"name":        {"hello-updated"},
+		"description": {"new description"},
+		"body":        {"new body"},
+		"output_file": {"report.json"},
+		"output_kind": {"findings"},
+		"max_turns":   {"42"},
+		"model":       {"claude-sonnet-5"},
+		"schema_json": {`  {"type":"array"}  `},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303; body=%s", w.Code, w.Body)
+	}
+
+	var got db.Skill
+	if err := s.DB.First(&got, skill.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "hello-updated" || got.Description != "new description" ||
+		got.Body != "new body" || got.OutputFile != "report.json" ||
+		got.OutputKind != "findings" || got.MaxTurns != 42 ||
+		got.Model != "claude-sonnet-5" || got.SchemaJSON != `{"type":"array"}` ||
+		got.Active || got.Version != 2 || got.Source != "ui" {
+		t.Fatalf("updated skill = %+v", got)
+	}
+}
+
 func TestSkillCreate_rejectsTraversalName(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
@@ -167,8 +313,8 @@ func TestParseSkillModel(t *testing.T) {
 		{"   ", ""},
 		{"garbage", ""},
 		{ModelTierHigh, ModelTierHigh},
-		{"claude-sonnet-4-6", "claude-sonnet-4-6"},
-		{" claude-opus-4-7 ", "claude-opus-4-7"},
+		{"claude-sonnet-5", "claude-sonnet-5"},
+		{" claude-opus-4-8 ", "claude-opus-4-8"},
 	}
 	for _, tc := range tests {
 		got := parseSkillModel(tc.input)
@@ -201,7 +347,7 @@ func TestSkillRetry_preservesSkillID(t *testing.T) {
 	runForm := url.Values{"skill_id": {strconv.Itoa(int(skill.ID))}}
 	req := httptest.NewRequest("POST", "/repositories/"+strconv.Itoa(int(repo.ID))+"/skill-scan",
 		strings.NewReader(runForm.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -220,7 +366,7 @@ func TestSkillRetry_preservesSkillID(t *testing.T) {
 
 	// Retry it.
 	req = httptest.NewRequest("POST", "/scans/"+strconv.Itoa(int(initial.ID))+"/retry", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)

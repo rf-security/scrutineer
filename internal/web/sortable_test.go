@@ -231,10 +231,13 @@ func TestSort_derivedColumns(t *testing.T) {
 	repoNew := db.Repository{URL: "https://x/repo-new", Name: "repo-new"}
 	s.DB.Create(&repoOld)
 	s.DB.Create(&repoNew)
-	// repoOld scanned first (lower id) and finished; repoNew scanned later
-	// (higher id) and still running, with more findings.
+	// repoOld scanned first (lower id) and finished; repoNew finished a scan
+	// later (higher id) and has a newer one still running, with more findings.
+	// Last scan sorts by the newest done scan, so the running one is ignored.
 	s.DB.Create(&db.Scan{RepositoryID: repoOld.ID, Kind: "skill", Status: db.ScanDone,
 		StatusPriority: db.StatusPriorityFor(db.ScanDone), FindingsCount: 2})
+	s.DB.Create(&db.Scan{RepositoryID: repoNew.ID, Kind: "skill", Status: db.ScanDone,
+		StatusPriority: db.StatusPriorityFor(db.ScanDone)})
 	s.DB.Create(&db.Scan{RepositoryID: repoNew.ID, Kind: "skill", Status: db.ScanRunning,
 		StatusPriority: db.StatusPriorityFor(db.ScanRunning), FindingsCount: 9})
 

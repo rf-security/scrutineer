@@ -24,7 +24,12 @@ const (
 	githubPerPage  = 100
 	githubMaxPages = 100
 	githubTimeout  = 30 * time.Second
-	maxGitHubBody  = 25 * 1024 * 1024
+	// githubAccessTimeout bounds a whole repository-access lookup (every page).
+	// It is longer than githubTimeout because members of large organizations
+	// page through thousands of repositories at roughly a second per 100, and
+	// the lookup runs in the background behind the cache and progress page.
+	githubAccessTimeout = 120 * time.Second
+	maxGitHubBody       = 25 * 1024 * 1024
 )
 
 // githubUser is the slice of GET /user the portal needs.
@@ -124,7 +129,16 @@ type githubGraphQLResponse struct {
 // still has to enforce viewerPermission: READ and TRIAGE repositories are
 // returned so the portal can explain why their findings remain hidden.
 func fetchRepositoryAccess(ctx context.Context, token string) ([]githubRepo, error) {
-	ctx, cancel := context.WithTimeout(ctx, githubTimeout)
+	return fetchRepositoryAccessProgress(ctx, token, nil)
+}
+
+// fetchRepositoryAccessProgress is fetchRepositoryAccess that also hands the
+// repositories gathered so far to progress after each page, so a visitor can be
+// let in on a partial list while a long lookup continues. Each call receives a
+// prefix of the final result; later pages only ever add to it. The slice must
+// be treated as read-only. progress may be nil.
+func fetchRepositoryAccessProgress(ctx context.Context, token string, progress func(sofar []githubRepo)) ([]githubRepo, error) {
+	ctx, cancel := context.WithTimeout(ctx, githubAccessTimeout)
 	defer cancel()
 
 	var (
@@ -160,6 +174,11 @@ func fetchRepositoryAccess(ctx context.Context, token string) ([]githubRepo, err
 				CloneURL:         strings.TrimSuffix(r.URL, "/") + ".git",
 				ViewerPermission: r.ViewerPermission,
 			})
+		}
+		if progress != nil {
+			// Cap the capacity so a later append reallocates rather than writing
+			// into memory a reader of this prefix could see.
+			progress(repos[:len(repos):len(repos)])
 		}
 		if !connection.PageInfo.HasNextPage {
 			return repos, nil

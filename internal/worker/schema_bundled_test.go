@@ -11,31 +11,50 @@ import (
 	"scrutineer/internal/skills"
 )
 
-const sharedAuditSchemaRef = "../_shared/audit-findings.schema.json"
-
-func TestAuditFindingSchemasReferenceSharedContract(t *testing.T) {
-	paths := []string{
-		"../../skills/audit-injection/schema.json",
-		"../../skills/audit-exfil/schema.json",
-		"../../skills/audit-authz/schema.json",
-		"../../skills/audit-pii/schema.json",
-		"../../skills/audit-memory/schema.json",
-	}
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		var wrapper map[string]any
-		if err := json.Unmarshal(raw, &wrapper); err != nil {
-			t.Fatalf("decode %s: %v", path, err)
-		}
-		if got := wrapper["$ref"]; got != sharedAuditSchemaRef {
-			t.Errorf("%s $ref = %v, want %q", path, got, sharedAuditSchemaRef)
-		}
-		for _, keyword := range []string{"type", "properties", "$defs"} {
-			if _, ok := wrapper[keyword]; ok {
-				t.Errorf("%s defines validation keyword %q instead of using the shared contract", path, keyword)
+func TestAuditSchemasReferenceSharedContracts(t *testing.T) {
+	for _, tc := range []struct {
+		ref, noun string
+		paths     []string
+	}{
+		{"../_shared/audit-findings.schema.json", "contract", []string{
+			"../../skills/audit-injection/schema.json",
+			"../../skills/audit-exfil/schema.json",
+			"../../skills/audit-authz/schema.json",
+			"../../skills/audit-pii/schema.json",
+			"../../skills/audit-memory/schema.json",
+		}},
+		// Audit modes share one report envelope (scope, inventory, negative results,
+		// assumptions and design properties) so each new mode wraps it instead of
+		// copying it.
+		{"../_shared/audit-mode-report.schema.json", "envelope", []string{
+			"../../skills/audit-package-manager/schema.json",
+			"../../skills/audit-web/schema.json",
+			"../../skills/audit-embedded/schema.json",
+			"../../skills/audit-build-tooling/schema.json",
+			"../../skills/audit-file-parser/schema.json",
+			"../../skills/audit-mobile/schema.json",
+			"../../skills/audit-crypto/schema.json",
+		}},
+	} {
+		for _, path := range tc.paths {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			var wrapper map[string]any
+			if err := json.Unmarshal(raw, &wrapper); err != nil {
+				t.Fatalf("decode %s: %v", path, err)
+			}
+			if got := wrapper["$ref"]; got != tc.ref {
+				t.Errorf("%s $ref = %v, want %q", path, got, tc.ref)
+			}
+			for _, keyword := range []string{"type", "properties", "$defs"} {
+				if _, ok := wrapper[keyword]; ok {
+					t.Errorf("%s defines validation keyword %q instead of using the shared %s", path, keyword, tc.noun)
+				}
+			}
+			if bundled := loadBundledSchema(t, path); strings.Contains(bundled, ".schema.json") {
+				t.Errorf("%s bundled schema still references an external file", path)
 			}
 		}
 	}
@@ -82,6 +101,14 @@ func TestBundledSchemas_compileAndAcceptSamples(t *testing.T) {
 			  "references":[{"url":"https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
 			    "summary":"bandit docs: B608","tags":"docs"}]}],
 			  "notes":"bandit could not read 1 file(s): bad.py (syntax error while parsing AST from file)"}`,
+		},
+		{
+			"../../skills/betterleaks/schema.json",
+			`{"findings":[{"id":"F1","title":"github-pat","severity":"High",
+			  "confidence":"high","cwe":"","location":"config/token.env:4",
+			  "locations":["config/token.env:4"],
+			  "trace":"Detected a GitHub personal access token.",
+			  "rating":"High from Betterleaks rule github-pat"}]}`,
 		},
 		{
 			"../../skills/repo-overview/schema.json",
@@ -542,6 +569,40 @@ func TestSecurityDeepDiveSchemaRejectsInvalidCoverage(t *testing.T) {
 	}
 }
 
+// TestSecurityDeepDiveSchemaFindingSummary pins the optional, non-empty
+// string summary on a deep-dive finding.
+func TestSecurityDeepDiveSchemaFindingSummary(t *testing.T) {
+	report := func(summary string) string {
+		return `{
+		"repository":"https://github.com/o/r","commit":"abc1234","spec_version":14,
+		"model":"claude","date":"2026-08-27","languages":["Go"],
+		"boundaries":[{"actor":"caller","trusted":"no","controls":"bytes","source":"README.md:1"}],
+		"method":{"scope":"./src","grep_patterns":[],"inventory_count":1,"ruled_out_count":0,"unresolved_count":0},
+		"inventory":[{"id":"S1","location":"a.go:1","class":"Validation","boundary":"caller","consumes":"bytes"}],
+		"findings":[{"id":"F1","sinks":["S1"],"title":"t","severity":"Low","cwe":"CWE-20","location":"a.go:1",
+		  "reachability":"reachable","quality_tier":"low","trace":"t","boundary":"b","validation":"v","rating":"r"` +
+			summary + `}],
+		"ruled_out":[]}`
+	}
+	schema := loadBundledSchema(t, "../../skills/security-deep-dive/schema.json")
+	for name, summary := range map[string]string{
+		"absent":  "",
+		"present": `,"summary":"In widget 1.2.0, Parse accepts any input. It needs no configuration. It reads past the buffer. The PoC crashed Parse on Linux 6.8."`,
+	} {
+		if got := ValidateReportSchema(schema, report(summary)); got != "" {
+			t.Errorf("%s summary rejected: %s", name, got)
+		}
+	}
+	for name, summary := range map[string]string{
+		"empty":      `,"summary":""`,
+		"not string": `,"summary":["a","b"]`,
+	} {
+		if got := ValidateReportSchema(schema, report(summary)); !strings.Contains(got, "/findings/0/summary") {
+			t.Errorf("%s summary: error = %q, want one at /findings/0/summary", name, got)
+		}
+	}
+}
+
 func TestBundledSchemas_rejectBadShapes(t *testing.T) {
 	cases := []struct {
 		schema string
@@ -553,6 +614,9 @@ func TestBundledSchemas_rejectBadShapes(t *testing.T) {
 		{"../../skills/triage/schema.json", `{"release_watch":["55"]}`, "/release_watch/0"},
 		{"../../skills/bandit/schema.json",
 			`{"findings":[{"id":"F1","title":"B608","severity":"Severe","location":"app.py:9"}]}`,
+			"/findings/0/severity"},
+		{"../../skills/betterleaks/schema.json",
+			`{"findings":[{"id":"F1","title":"github-pat","severity":"Severe","location":"app.py:9"}]}`,
 			"/findings/0/severity"},
 		{"../../skills/repo-overview/schema.json", `{"languages":"go"}`, "/languages"},
 		{"../../skills/sbom/schema.json", `{"bomFormat":"SPDX","specVersion":"1.5"}`, "/bomFormat"},
@@ -1020,5 +1084,57 @@ func TestVerifySchema_rejectsAttackTreeVerdictContradictions(t *testing.T) {
 				t.Fatalf("error = %q, want substring %q", got, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestMinimizeSchema checks the minimize skill's schema: a minimized report
+// needs both runs, three reproducing attempts and a non-empty reproducer,
+// while the other statuses may leave the reproducer empty.
+func TestMinimizeSchema(t *testing.T) {
+	schema := loadBundledSchema(t, "../../skills/minimize/schema.json")
+	for _, report := range []string{
+		`{"status":"minimized",
+			  "preflight":{"classification":"local-safe","justification":"./build/parse < input.bin"},
+			  "original":{"failure_class":"heap-buffer-overflow","crash_site":"src/index.c:212","lines":46},
+			  "minimized":{"failure_class":"heap-buffer-overflow","crash_site":"src/index.c:212","lines":7,"attempts_reproduced":3},
+			  "removed":"- the worker threads: one thread reaches the same overflow",
+			  "reproducer":"` + "```sh filename=run.sh\\n./build/parse < input.bin\\n```" + `",
+			  "notes":""}`,
+		`{"status":"not_reduced",
+			  "preflight":{"classification":"local-safe","justification":"python3 poc.py"},
+			  "original":{"failure_class":"command injection","crash_site":"app/run.py:30","lines":12},
+			  "reproducer":"","notes":"every removal lost the injection",
+			  "different_bug":{"failure_class":"unhandled exception","crash_site":"app/parse.py:8",
+			    "evidence":"KeyError on an empty header","reproducer":"` + "```python filename=poc.py\\nparse({})\\n```" + `"}}`,
+		`{"status":"deferred",
+			  "preflight":{"classification":"external-reach","justification":"curl https://example.com"},
+			  "reproducer":"","notes":"the reproduction contacts example.com"}`,
+	} {
+		if got := ValidateReportSchema(schema, report); got != "" {
+			t.Errorf("rejected valid report: %s\n%s", got, report)
+		}
+	}
+	rejects := []struct{ report, want string }{
+		{`{"status":"shrunk","preflight":{"classification":"local-safe","justification":"x"},"reproducer":"","notes":""}`,
+			"/status"},
+		{`{"status":"minimized","preflight":{"classification":"local-safe","justification":"x"},
+			  "original":{"failure_class":"overflow","crash_site":"a.c:1"},
+			  "minimized":{"failure_class":"overflow","crash_site":"a.c:1","attempts_reproduced":2},
+			  "removed":"threads","reproducer":"x","notes":""}`,
+			"/minimized/attempts_reproduced"},
+		{`{"status":"minimized","preflight":{"classification":"local-safe","justification":"x"},
+			  "original":{"failure_class":"overflow","crash_site":"a.c:1"},
+			  "minimized":{"failure_class":"overflow","crash_site":"a.c:1","attempts_reproduced":3},
+			  "removed":"threads","reproducer":"","notes":""}`,
+			"/reproducer"},
+		{`{"status":"minimized","preflight":{"classification":"local-safe","justification":"x"},
+			  "reproducer":"x","notes":""}`,
+			"original"},
+	}
+	for _, tc := range rejects {
+		got := ValidateReportSchema(schema, tc.report)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("error = %q, want containing %q for %s", got, tc.want, tc.report)
+		}
 	}
 }

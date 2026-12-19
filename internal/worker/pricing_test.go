@@ -4,20 +4,30 @@ import (
 	"math"
 	"testing"
 
+	"scrutineer/internal/db"
+
 	"github.com/alpha-omega-security/harness"
 )
 
-func TestCostFromUsage_gpt6Astra(t *testing.T) {
+func TestCostFromUsage_gpt6Family(t *testing.T) {
 	usage := Usage{
 		InputTokens:      1_000_000,
 		OutputTokens:     1_000_000,
 		CacheReadTokens:  100_000,
 		CacheWriteTokens: 200_000,
 	}
-	const want = 59.60
-	for _, model := range []string{modelGPT6AstraID, "openai/gpt-6-astra[1m]"} {
-		if got := CostFromUsage(model, usage); math.Abs(got-want) > 1e-9 {
-			t.Errorf("CostFromUsage(%q) = %v, want %v", model, got, want)
+	for _, tt := range []struct {
+		models []string
+		want   float64
+	}{
+		{[]string{modelGPT6AstraID, "openai/gpt-6-astra[1m]"}, 59.60},
+		{[]string{modelGPT6SolID, "openai/gpt-6-sol[1m]"}, 11.92},
+		{[]string{modelGPT6LunaID, "openai/gpt-6-luna[1m]"}, 0.596},
+	} {
+		for _, model := range tt.models {
+			if got := CostFromUsage(model, usage); math.Abs(got-tt.want) > 1e-9 {
+				t.Errorf("CostFromUsage(%q) = %v, want %v", model, got, tt.want)
+			}
 		}
 	}
 }
@@ -61,5 +71,33 @@ func TestCostFromUsage_delegatesOtherModels(t *testing.T) {
 	const model = "anthropic/claude-sonnet-4-6[1m]"
 	if got, want := CostFromUsage(model, usage), harness.CostFromUsage(model, usage); got != want {
 		t.Errorf("CostFromUsage(%q) = %v, want Harness cost %v", model, got, want)
+	}
+}
+
+// A configured gpt-5.2 scan must not fall back to $0.
+func TestCostFromUsage_gpt52KeepsItsRate(t *testing.T) {
+	cases := []struct {
+		name  string
+		usage Usage
+		want  float64
+	}{
+		{"input and output", Usage{InputTokens: 1000, OutputTokens: 100}, 0.00315},
+		// Cache writes bill at the input rate, as harness v0.1.21 did.
+		{"cache read and write", Usage{InputTokens: 1000, CacheReadTokens: 200, CacheWriteTokens: 100, OutputTokens: 100}, 0.002835},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CostFromUsage("gpt-5.2", tc.usage); math.Abs(got-tc.want) > 1e-12 {
+				t.Errorf("CostFromUsage = %.7f, want %.7f", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecordScanResult_pricesGPT52WhenBackendOmitsCost(t *testing.T) {
+	scan := &db.Scan{Model: "gpt-5.2"}
+	e := (&Worker{}).recordScanResult(scan, Event{Kind: KindResult, Usage: Usage{InputTokens: 1000, OutputTokens: 100}})
+	if math.Abs(e.CostUSD-0.00315) > 1e-12 || math.Abs(scan.CostUSD-0.00315) > 1e-12 {
+		t.Errorf("event cost %.7f, scan cost %.7f, want 0.0031500", e.CostUSD, scan.CostUSD)
 	}
 }

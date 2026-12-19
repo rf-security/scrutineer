@@ -42,7 +42,7 @@ type claimCheckIndex struct {
 // contact. Non-POST requests and instances without federation_salt
 // answer a plain 404, so a non-federated instance is indistinguishable
 // from one without the endpoint. Like the rest of the UI it sits behind
-// the loopback Host check; exposing it to peers is a reverse-proxy
+// the Host check; exposing it to peers is a reverse-proxy
 // decision documented in docs/interchange.md.
 func (s *Server) claimCheck(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost || s.FederationSalt == "" {
@@ -77,8 +77,9 @@ func (s *Server) claimCheck(w http.ResponseWriter, r *http.Request) {
 
 // claimHashSet returns the salted hash of every claimable finding,
 // rebuilding the cached set at most once per claimCheckTTL. Rejected
-// findings are ones this instance decided are not real, and a duplicate
-// is covered by its canonical sibling; neither is ours to claim.
+// findings are ones this instance decided are not real, a not_security
+// finding is one it decided is not a vulnerability, and a duplicate is
+// covered by its canonical sibling; none of them is ours to claim.
 //
 // The rebuild scans the whole findings table and hashes every row while
 // holding the index lock, so the strategy assumes a bounded table: past
@@ -101,7 +102,7 @@ func (s *Server) claimHashSet() (map[string]struct{}, error) {
 	if err := s.DB.Model(&db.Finding{}).
 		Select("findings.sub_path, findings.location, findings.cwe, repositories.url").
 		Joins("JOIN repositories ON repositories.id = findings.repository_id").
-		Where("findings.status NOT IN ?", []db.FindingLifecycle{db.FindingRejected, db.FindingDuplicate}).
+		Where("findings.status NOT IN ?", []db.FindingLifecycle{db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity}).
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}

@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
-	"path/filepath"
+	"strings"
 	"testing"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/db/dbtest"
 )
 
 // backendRunner reports a backend the way the real harnesses do, so the claim
@@ -27,10 +28,7 @@ func (b backendRunner) Backend() string { return b.backend }
 
 func newRecipeWorker(t *testing.T, threatModel, scanConfig, backend string) (*Worker, db.Scan, uint) {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "recipe.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{
 		URL:         "https://example.com/x",
 		Name:        "x",
@@ -188,7 +186,7 @@ func TestBuildScanRecipe_digestsAndOptionalFields(t *testing.T) {
 
 	// An unset threat model is absent rather than recorded as the digest of
 	// the empty string, so "no threat model" cannot be mistaken for one.
-	empty, err := buildScanRecipe(base, "claude", "", "")
+	empty, err := buildScanRecipe(base, "claude", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,11 +201,11 @@ func TestBuildScanRecipe_digestsAndOptionalFields(t *testing.T) {
 	// An edit to the threat model has to change the digest, or a rerun
 	// before and after the edit stays indistinguishable — the thing #773
 	// exists to fix.
-	before, err := buildScanRecipe(base, "claude", "threats: a", "")
+	before, err := buildScanRecipe(base, "claude", "threats: a", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, err := buildScanRecipe(base, "claude", "threats: a and b", "")
+	after, err := buildScanRecipe(base, "claude", "threats: a and b", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +217,7 @@ func TestBuildScanRecipe_digestsAndOptionalFields(t *testing.T) {
 	// fields moved; invalid JSON is dropped rather than failing the claim.
 	withFocus := *base
 	withFocus.FocusArea = `{"area":"auth"}`
-	out, err := buildScanRecipe(&withFocus, "claude", "", "")
+	out, err := buildScanRecipe(&withFocus, "claude", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,11 +230,30 @@ func TestBuildScanRecipe_digestsAndOptionalFields(t *testing.T) {
 
 	broken := *base
 	broken.FocusArea = "not json"
-	out, err = buildScanRecipe(&broken, "claude", "", "")
+	out, err = buildScanRecipe(&broken, "claude", "", "", "")
 	if err != nil {
 		t.Fatalf("a malformed focus area must not fail the claim: %v", err)
 	}
 	if !json.Valid([]byte(out)) {
 		t.Errorf("recipe is not valid JSON with a malformed focus area: %s", out)
+	}
+}
+
+func TestBuildScanRecipe_recordsScanEgressPolicyName(t *testing.T) {
+	for _, tc := range []struct{ policy, wantKey bool }{{false, false}, {true, true}} {
+		scan := &db.Scan{Kind: JobSkill, SkillName: "deep-dive"}
+		if tc.policy {
+			scan.EgressPolicy = "registries"
+		}
+		raw, err := buildScanRecipe(scan, "claude", "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(raw, `"egress_policy":"registries"`); got != tc.wantKey {
+			t.Errorf("policy=%v: recipe %s, egress_policy present = %v", tc.policy, raw, got)
+		}
+		if !tc.policy && strings.Contains(raw, "egress_policy") {
+			t.Errorf("recipe without a policy mentions egress_policy: %s", raw)
+		}
 	}
 }

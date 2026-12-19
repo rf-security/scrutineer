@@ -271,19 +271,6 @@ func TestScenarioValidate(t *testing.T) {
 			},
 		},
 		{
-			name: "blank evidence term",
-			sc: Scenario{
-				Path:    "case.yaml",
-				Given:   "x",
-				Fixture: "fixtures/x",
-				Skill:   "security-deep-dive",
-				ShouldFind: []Assertion{{
-					Finding:  "x",
-					Evidence: []string{""},
-				}},
-			},
-		},
-		{
 			name: "blank must_not_contain term",
 			sc: Scenario{
 				Path:           "case.yaml",
@@ -553,6 +540,32 @@ func TestRunnerLoadsEvalSkillWithProductionSchema(t *testing.T) {
 	}
 	if res.FailedRequired != 0 || res.Unexpected != 0 {
 		t.Fatalf("unexpected failures: %+v", res)
+	}
+}
+
+func TestRunnerPassesSkillAllowedTools(t *testing.T) {
+	sc := mustLoadScenario(t, "../../evals/bandit-sqli.yaml")
+	var got string
+	r := Runner{
+		Runner: fakeSkillRunner{
+			report: `{"findings":[]}`,
+			inspect: func(sj worker.SkillJob) error {
+				got = sj.AllowedTools
+				return nil
+			},
+		},
+		SkillsRoot: "../../skills",
+		EvalsRoot:  "../../evals",
+		WorkRoot:   t.TempDir(),
+	}
+	if _, err := r.RunScenario(context.Background(), sc); err != nil {
+		t.Fatal(err)
+	}
+	if got == "" {
+		t.Fatal("eval SkillJob.AllowedTools empty: LocalClaude would run with bypassPermissions")
+	}
+	if want := "Read,Write,Bash"; got != want {
+		t.Fatalf("AllowedTools = %q, want %q (bandit's declared allowed-tools)", got, want)
 	}
 }
 

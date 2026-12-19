@@ -1,8 +1,8 @@
 // Package skills loads claude-code skill directories from disk and upserts
 // them into the database. Frontmatter parsing, spec-field validation,
 // schema.json loading, and content hashing live in
-// github.com/alpha-omega-security/harness/skills; this package layers the
-// scrutineer.* metadata keys and gorm persistence on top.
+// github.com/git-pkgs/skills; this package layers the scrutineer.* metadata
+// keys and gorm persistence on top.
 //
 // agentskills.io spec violations (name format, field lengths) are lenient:
 // they log a warning and the skill loads anyway, per the client guide. The
@@ -18,7 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	harnessskills "github.com/alpha-omega-security/harness/skills"
+	agentskills "github.com/git-pkgs/skills"
 
 	"scrutineer/internal/db"
 )
@@ -35,10 +35,15 @@ const (
 	metaFailOn            = "scrutineer.fail_on"
 	metaRequiresRemote    = "scrutineer.requires_remote"
 	metaRecurseSubmodules = "scrutineer.recurse_submodules"
+	metaFullHistory       = "scrutineer.full_history"
 	metaRequiresProfile   = "scrutineer.requires_profile"
 	metaPaths             = "scrutineer.paths"
 	metaIgnorePaths       = "scrutineer.ignore_paths"
 	metaRequires          = "scrutineer.requires"
+	metaRequiresCommands  = "scrutineer.requires_commands"
+	metaRequiresFeatures  = "scrutineer.requires_features"
+	metaDegradedMode      = "scrutineer.degraded_mode"
+	metaPoCField          = "scrutineer.poc_field"
 
 	// SchemaVersion is the only scrutineer.version this build accepts.
 	// Skills omitting the key are treated as version 1. Bump when the
@@ -62,11 +67,25 @@ var scrutineerKeys = map[string]bool{
 	metaFailOn:            true,
 	metaRequiresRemote:    true,
 	metaRecurseSubmodules: true,
+	metaFullHistory:       true,
 	metaRequiresProfile:   true,
 	metaPaths:             true,
 	metaIgnorePaths:       true,
 	metaRequires:          true,
+	metaRequiresCommands:  true,
+	metaRequiresFeatures:  true,
+	metaDegradedMode:      true,
+	metaPoCField:          true,
 }
+
+// scrutineer.poc_field names the report field holding reproduction Markdown,
+// which is then validated for named, closed fences.
+const (
+	PoCFieldValidation = "validation"
+	PoCFieldReproducer = "reproducer"
+)
+
+var pocFields = map[string]bool{PoCFieldValidation: true, PoCFieldReproducer: true}
 
 var confidenceLevels = map[string]bool{"low": true, "medium": true, "high": true}
 var severityLevels = map[string]bool{"Low": true, "Medium": true, "High": true, "Critical": true}
@@ -76,6 +95,7 @@ var severityLevels = map[string]bool{"Low": true, "Medium": true, "High": true, 
 // without parsing"; everything else maps to a parser in
 // internal/worker/skill.go.
 var OutputKinds = map[string]bool{
+	"reflection":      true,
 	"":                true,
 	"freeform":        true,
 	"findings":        true,
@@ -91,15 +111,18 @@ var OutputKinds = map[string]bool{
 	"critic":          true,
 	"breaking_change": true,
 	"mitigation":      true,
+	"minimize":        true,
 	"disclose":        true,
 	"release_watch":   true,
 	"subprojects":     true,
 	"repo_overview":   true,
 	"posture":         true,
+	"compliance":      true,
 	"patch":           true,
 	"reattack":        true,
 	"threat_model":    true,
 	"exposure":        true,
+	"report_style":    true,
 }
 
 // ModelValidator gates the scrutineer.model metadata key. When non-nil, a
@@ -116,10 +139,10 @@ var ProfileValidator func(string) bool
 
 // Parsed is a SKILL.md-plus-neighbours as extracted from disk. The
 // agentskills.io spec fields, Body, SchemaJSON, SourcePath, SourceHash, and
-// Warnings come from the embedded harness/skills.Skill; the fields below are
+// Warnings come from the embedded [agentskills.Skill]; the fields below are
 // the scrutineer.* metadata keys extracted from Metadata.
 type Parsed struct {
-	harnessskills.Skill
+	agentskills.Skill
 
 	OutputFile        string
 	OutputKind        string
@@ -130,10 +153,15 @@ type Parsed struct {
 	FailOn            string
 	RequiresRemote    bool
 	RecurseSubmodules bool
+	FullHistory       bool
 	RequiresProfile   string
 	Paths             []string
 	IgnorePaths       []string
 	Requires          []string
+	RequiresCommands  []string
+	RequiresFeatures  []string
+	DegradedMode      bool
+	PoCField          string
 }
 
 // ParseFile reads a single SKILL.md (with its sibling schema.json if any)
@@ -146,7 +174,7 @@ func ParseFile(path string) (*Parsed, error) {
 }
 
 func parseFileWithin(path, collectionRoot string) (*Parsed, error) {
-	base, err := harnessskills.Parse(path)
+	base, err := agentskills.Parse(path)
 	if err != nil {
 		return nil, err
 	}
@@ -170,11 +198,6 @@ func parseFileWithin(path, collectionRoot string) (*Parsed, error) {
 		return nil, fmt.Errorf("%s: description is required", path)
 	}
 	p := &Parsed{Skill: *base}
-	// The module warns when name is missing but not when it disagrees with the
-	// directory; scrutineer flags that too so a copy-paste keeps the two in sync.
-	if dir := filepath.Base(p.SourcePath); p.Name != dir {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("name %q does not match directory %q", p.Name, dir))
-	}
 	if err := p.validateMetadata(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -187,11 +210,11 @@ func hashBundledSchema(sourceHash, schema string) string {
 }
 
 // validateMetadata checks the scrutineer.* keys strictly. agentskills.io
-// spec violations stay as warnings (attached by harness/skills.Parse);
+// spec violations stay as warnings (attached by [agentskills.Parse]);
 // scrutineer-specific keys are a closed set under our control so typos are
 // hard errors.
 func (p *Parsed) validateMetadata() error {
-	if err := harnessskills.ValidateNamespace(p.Metadata, "scrutineer.", scrutineerKeys); err != nil {
+	if err := agentskills.ValidateNamespace(p.Metadata, "scrutineer.", scrutineerKeys); err != nil {
 		return err
 	}
 	if v, ok := p.Metadata[metaVersion]; ok {
@@ -203,14 +226,8 @@ func (p *Parsed) validateMetadata() error {
 			return fmt.Errorf("%s %d not supported (this build accepts %d)", metaVersion, got, SchemaVersion)
 		}
 	}
-	if v, ok := p.Metadata[metaOutputKind]; ok {
-		s, ok := v.(string)
-		if !ok {
-			return fmt.Errorf("%s must be a string, got %T", metaOutputKind, v)
-		}
-		if !OutputKinds[strings.TrimSpace(s)] {
-			return fmt.Errorf("%s %q is not a recognised parser", metaOutputKind, s)
-		}
+	if err := p.validateOutputMetadata(); err != nil {
+		return err
 	}
 	if v, ok := p.Metadata[metaMaxTurns]; ok {
 		if _, ok := v.(int); !ok {
@@ -225,6 +242,11 @@ func (p *Parsed) validateMetadata() error {
 	if v, ok := p.Metadata[metaRecurseSubmodules]; ok {
 		if _, ok := v.(bool); !ok {
 			return fmt.Errorf("%s must be a boolean, got %T", metaRecurseSubmodules, v)
+		}
+	}
+	if v, ok := p.Metadata[metaFullHistory]; ok {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("%s must be a boolean, got %T", metaFullHistory, v)
 		}
 	}
 	if err := checkRequiresProfile(p.Metadata); err != nil {
@@ -248,7 +270,21 @@ func (p *Parsed) validateMetadata() error {
 	if err := checkStringList(p.Metadata, metaRequires); err != nil {
 		return err
 	}
-	return nil
+	return p.validateCapabilityMetadata()
+}
+
+func (p *Parsed) validateCapabilityMetadata() error {
+	for _, key := range []string{metaRequiresCommands, metaRequiresFeatures} {
+		if err := checkStringList(p.Metadata, key); err != nil {
+			return err
+		}
+	}
+	if v, ok := p.Metadata[metaDegradedMode]; ok {
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("%s must be a boolean, got %T", metaDegradedMode, v)
+		}
+	}
+	return ValidateCapabilities(extractStringList(p.Metadata, metaRequiresCommands), extractStringList(p.Metadata, metaRequiresFeatures))
 }
 
 func checkStringList(m map[string]any, key string) error {
@@ -312,6 +348,27 @@ func checkRequiresProfile(m map[string]any) error {
 	return nil
 }
 
+func (p *Parsed) validateOutputMetadata() error {
+	if v, ok := p.Metadata[metaOutputKind]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("%s must be a string, got %T", metaOutputKind, v)
+		}
+		if !OutputKinds[strings.TrimSpace(s)] {
+			return fmt.Errorf("%s %q is not a recognised parser", metaOutputKind, s)
+		}
+		if strings.TrimSpace(s) == "reflection" && p.Name != "reflect" {
+			return fmt.Errorf("%s: reflection output is reserved for the reflect skill", metaOutputKind)
+		}
+	}
+	if v, ok := p.Metadata[metaPoCField]; ok {
+		if s, ok := v.(string); !ok || !pocFields[strings.TrimSpace(s)] {
+			return fmt.Errorf("%s must be %q or %q, got %v", metaPoCField, PoCFieldValidation, PoCFieldReproducer, v)
+		}
+	}
+	return nil
+}
+
 func checkEnum(m map[string]any, key string, allowed map[string]bool) error {
 	v, ok := m[key]
 	if !ok {
@@ -362,12 +419,21 @@ func (p *Parsed) extractMetadataKeys() {
 	if v, ok := p.Metadata[metaRecurseSubmodules].(bool); ok {
 		p.RecurseSubmodules = v
 	}
+	if v, ok := p.Metadata[metaFullHistory].(bool); ok {
+		p.FullHistory = v
+	}
 	if v, ok := p.Metadata[metaRequiresProfile].(string); ok {
 		p.RequiresProfile = strings.TrimSpace(v)
 	}
 	p.Paths = extractStringList(p.Metadata, metaPaths)
 	p.IgnorePaths = extractStringList(p.Metadata, metaIgnorePaths)
 	p.Requires = extractStringList(p.Metadata, metaRequires)
+	p.RequiresCommands = extractStringList(p.Metadata, metaRequiresCommands)
+	p.RequiresFeatures = extractStringList(p.Metadata, metaRequiresFeatures)
+	p.DegradedMode, _ = p.Metadata[metaDegradedMode].(bool)
+	if v, ok := p.Metadata[metaPoCField].(string); ok {
+		p.PoCField = strings.TrimSpace(v)
+	}
 }
 
 func extractStringList(m map[string]any, key string) []string {
@@ -418,10 +484,15 @@ func (p *Parsed) ToModel(source string) (*db.Skill, error) {
 		FailOn:            p.FailOn,
 		RequiresRemote:    p.RequiresRemote,
 		RecurseSubmodules: p.RecurseSubmodules,
+		FullHistory:       p.FullHistory,
 		RequiresProfile:   p.RequiresProfile,
 		Paths:             JoinPatterns(p.Paths),
 		IgnorePaths:       JoinPatterns(p.IgnorePaths),
 		Requires:          JoinPatterns(p.Requires),
+		RequiresCommands:  JoinPatterns(p.RequiresCommands),
+		RequiresFeatures:  JoinPatterns(p.RequiresFeatures),
+		DegradedMode:      p.DegradedMode,
+		PoCField:          p.PoCField,
 		Active:            true,
 		Source:            source,
 		SourcePath:        p.SourcePath,

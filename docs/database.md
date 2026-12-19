@@ -1,8 +1,42 @@
 # Database schema
 
-SQLite with WAL mode. GORM handles migrations on startup. The queue table (`goqite`) is managed separately with an embedded SQL schema.
+SQLite with WAL mode is the default. PostgreSQL is also supported. GORM handles migrations on startup, and the queue table (`goqite`) uses an embedded schema for the selected backend.
 
-See [backup.md](backup.md) for backing up and restoring this file: WAL mode means a plain `cp` can be inconsistent, so use `scrutineer backup`/`restore` or one of the documented strategies.
+For a new PostgreSQL instance (13 or later), create an empty database, give Scrutineer's role `USAGE` and `CREATE` on its `public` schema, and add its connection details to `scrutineer.yaml`:
+
+```yaml
+database:
+  driver: postgres
+  dsn: postgres://scrutineer:password@localhost:5432/scrutineer?sslmode=require
+```
+
+Start Scrutineer with `scrutineer -config scrutineer.yaml`. The database stores application records and queued jobs; the local data directory still stores scan workspaces and caches. Changing the connection does not copy records from an existing SQLite database.
+
+For local development, run the database example from the repository root:
+
+```sh
+docker compose -f docker/postgresdb/docker-compose.yaml up -d
+```
+
+Its default connection is `postgres://scrutineer:scrutineer@127.0.0.1:5432/scrutineer?sslmode=disable`. The example binds to loopback and stores database files in a named volume. If you set `POSTGRES_PASSWORD`, use that password in the connection string too.
+
+PostgreSQL backups use `pg_dump` and `pg_restore`, or your provider's backup service. The `scrutineer backup` and `restore` commands support SQLite; see [backup.md](backup.md) for those instructions.
+
+## Moving an existing SQLite instance to PostgreSQL
+
+Use the same Scrutineer revision for the SQLite instance and the migrator. Finish or cancel queued and running scans, drain the job queue, then stop Scrutineer. Keep both the source and destination instances stopped until the copy finishes. Create an empty PostgreSQL database owned by the account in the connection string and add it to `scrutineer.yaml` as `database.dsn`, leaving `database.driver` unset for now. Then run this command from the repository root:
+
+```sh
+go run ./scripts/migrate-sqlite-to-postgres -config scrutineer.yaml
+```
+
+The source is `scrutineer.db` in the config's data directory unless you pass `-sqlite`. The command refuses to start while something answers on the config's `addr`.
+
+The tool copies a temporary SQLite snapshot without running SQLite schema migrations, leaving the source data and schema unchanged. Missing tables or columns cause an error asking you to upgrade the SQLite instance first. Allow temporary disk space roughly equal to the SQLite database size; set `TMPDIR` to choose another disk. Rows are streamed in batches of 200, including scan history, findings, chat, and association tables. Text containing NUL bytes or invalid UTF-8 is cleaned for PostgreSQL, with affected row counts in the output. Binary uploads are copied unchanged.
+
+The destination must contain no application data. Schema creation, including PostgreSQL's schema-version setting, is allowed. The copy runs in one transaction, validates foreign keys, and advances ID sequences before committing. It requires table ownership rather than superuser access. A failed copy rolls back imported rows; fix the reported problem and rerun the command against the empty destination. Unknown source tables or columns cause an error so records are not silently omitted. Queued jobs are not copied.
+
+After a successful copy, set `database.driver` to `postgres` and restart Scrutineer. Keep the existing data directory for scan workspaces and caches, and retain the SQLite database as a backup. Check repository pages, scan history, and findings before resuming scans.
 
 ## repositories
 
@@ -32,26 +66,28 @@ The central entity. One row per git URL.
 | ecosystems_packages_data | text | Cached raw `packages.ecosyste.ms` lookup payload. |
 | ecosystems_packages_fetched_at | datetime | When `ecosystems_packages_data` was last refreshed. TTL 30 days. |
 | ecosystems_advisories_data | text | Cached `advisories.ecosyste.ms` payload, paginated and concatenated. |
-| ecosystems_advisories_fetched_at | datetime | When `ecosystems_advisories_data` was last refreshed. TTL 7 days. |
+| ecosystems_advisories_fetched_at | datetime | When `ecosystems_advisories_data` was last refreshed. TTL 24 hours. |
 | ecosystems_commits_data | text | Cached raw `commits.ecosyste.ms` lookup payload. |
 | ecosystems_commits_fetched_at | datetime | When `ecosystems_commits_data` was last refreshed. TTL 7 days. |
 | ecosystems_issues_data | text | Cached raw `issues.ecosyste.ms` lookup payload. |
 | ecosystems_issues_fetched_at | datetime | When `ecosystems_issues_data` was last refreshed. TTL 7 days. |
 | ecosystems_dependents_data | text | Cached dependents, chained off the packages lookup (per-package top dependents, capped). |
 | ecosystems_dependents_fetched_at | datetime | When `ecosystems_dependents_data` was last refreshed. TTL 30 days. |
-| disclosure_channel | text | Preferred reporting vector (email, GHSA URL, registry owner handle, SECURITY.md URL). Written by `maintainers`/`cna-match`, or by the interchange import job from a peer's `route` record when this instance has none of its own, or when the value stored is that same feed's own unstamped hint and the peer has corrected it (suffixed with the peer feed so the provenance is visible, the way `cna-match` appends the CNA name); analyst-editable. |
+| disclosure_channel | text | Preferred reporting vector (email, GHSA URL, registry owner handle, SECURITY.md URL). Written by `maintainers`/`cna-match`, or by the interchange import sync from a peer's `route` record when this instance has none of its own, or when the value stored is that same feed's own unstamped hint and the peer has corrected it (suffixed with the peer feed so the provenance is visible, the way `cna-match` appends the CNA name); analyst-editable. |
 | disclosure_channel_at | datetime | When `disclosure_channel` last changed, and the `verified_at` of the interchange `route` record. Only moves on a real change, so an unchanged `maintainers` re-run does not republish the record. Null for channels written before this column existed, which keeps them off the feed rather than stamping an invented timestamp. |
 | federation_opt_out_at | datetime | Non-null means the maintainer asked federated instances neither to scan this repository nor to contact them. Blocks every scan enqueue, refuses the job at worker dispatch and on the resume paths, stops the scheduler before it makes any network call (no upstream mirror push, no remote HEAD lookup), withdraws the repository from the `route` and `certificate` feed records, and publishes an `optout` record on the public feed. Recording it also cancels the repository's queued, running and paused scans. Set from the repo page or by an `optout` record imported from a peer feed. |
 | federation_opt_out_reason | text | Optional reason the maintainer gave; it travels with the `optout` record. |
 | posture | text | Disclosure-readiness tier from the `posture` skill: `ready`, `partial`, `unprepared`. |
 | posture_summary | text | One-line explanation that goes with `posture`. |
+| baseline_level | integer | Highest OpenSSF Baseline level (1-3) whose applicable controls all passed on the latest `compliance` run, every lower level included. 0 when none did or when the skill has not run. Derived from `compliance_controls` at write time. |
 | health | text | Evidence-based maintenance classification: `active`, `stale`, `abandoned`, or `zombie`. Empty until metadata or maintainer evidence is available. A repository whose newest package release is more than eighteen months old is held at `stale`. |
 | fork | text | `owner/name` of the staging fork inside `-fork-org`. Written by the `fork` skill. |
-| clone_error | text | Last clone/fetch failure message; non-empty means the repo is currently unreachable. Cleared on next successful clone. |
+| clone_error | text | Last clone/fetch failure message; non-empty means the repo is currently unreachable. Not set when the remote answers but lacks the scan's ref (an unpushed commit, a deleted branch): that scan fails instead. Cleared on next successful clone. |
 | disk_bytes | integer | Cached on-disk size of the persistent clone cache, so the repo list renders the disk badge from a column instead of walking each repo's cache per row. Refreshed by the worker after each scan and backfilled once at startup; 0 for local repos and remote repos not scanned since the column was added. |
-| threat_model | text | Operator's working-copy threat-model JSON. When set, the worker writes it to `./threat_model.json` in every skill workspace and `security-deep-dive` loads it instead of fetching the latest `threat-model` scan. Edited via the threat-model workbench tab. Empty = no override. |
+| threat_model | text | Operator's working-copy threat-model JSON. When set, the worker writes it to `./threat_model.json` in every skill workspace and `security-deep-dive` loads it instead of fetching the latest `threat-model` scan. Edited via the threat-model workbench tab. Empty = no override. Saves from the workbench and updates from a threat-model scan are rejected when an `entry_points` row has `attacker_controllable: "conditional"` without a non-empty `condition`. A model already stored is left as is until it is next saved. |
 | scan_config | text | Analyst-authored YAML with `focus_areas`, `known_bugs`, `attack_surface`, and `skip` patterns. Validated by the repository editor, staged as `scrutineer.scan_config` in every skill workspace, and its `skip` patterns layer onto each skill's path-filter deny list. Empty = no repository-specific guidance. |
-| scan_schedule | text | Recurring-scan schedule: `daily`, `weekly`, or a cron expression. Empty inherits the global `scan_schedule` setting; `off` disables scheduling even when a global default is set. |
+| scan_schedule | text | Recurring-scan schedule: `daily`, `weekly`, or a cron expression. Empty inherits the global `scan_schedule` setting; `off` disables scheduling even when a global default is set. The global setting does not apply to `dependency` repositories. |
+| origin | text | How the repository was added: `user` for a person (add form, bulk add, org import, audit, import) or `dependency` when SBOM resolution added it without queueing a scan. Adding the URL by hand or using the New scan or Scan all button on its page upgrades `dependency` to `user`. Running a single skill does not. A promoted repository with no scans is triaged. Defaults to `user`. |
 | upstream_url | text | Upstream this repository is a pushed staging copy of (no forge fork relationship). When set, the scheduler force-syncs the repository from it (a mirror push that overwrites local-only commits) before the new-commit check. Empty for ordinary repos. |
 | next_scheduled_scan_at | datetime | Scheduler bookkeeping: when the next scheduled run is due. Null means "recompute on the next tick"; schedule edits reset it instead of computing inline. |
 | created_at | datetime | |
@@ -59,20 +95,40 @@ The central entity. One row per git URL.
 
 ## audit_events
 
-Append-only audit trail for lifecycle and future operator/system actions. It
-coexists with `finding_histories`, which remains the specialised per-field
-change history for findings. `payload` is JSON stored portably as text.
+Append-only audit trail for scan lifecycle, scan-control actions, finding mutations, disclosure actions and operator-initiated repository creation/deletion. It coexists with `finding_histories`, which remains the specialised per-field change history for findings. `payload` is JSON stored portably as text.
 
 | Column | Type | Notes |
 |--------|------|-------|
 | id | integer PK | |
-| kind | text | Event name, for example `scan.started`, `scan.finished`, `scan.failed`, `scan.cancelled`, or `scan.paused`. Indexed with `created_at` for chronological dashboards. |
-| subject_type | text | Polymorphic subject type, currently `scan`. Part of the timeline index with `subject_id`. |
-| subject_id | integer | ID of the subject row, for example `scans.id`. |
-| actor | text | Skill name when available, otherwise the scan kind. |
-| source | text | Existing provenance enum, currently `system` for worker lifecycle events. |
-| payload | text | JSON metadata. Scan events include stable execution metadata and terminal metrics, without duplicating reports or logs. |
+| kind | text | Event name: `scan.started`, `scan.finished`, `scan.failed`, `scan.cancelled`, `scan.paused`, `scan.retry_requested`, `scan.retry_enqueue_failed`, `scan.resume_requested`, `scan.resume_enqueue_failed`, `scan.cancel_requested`, `finding.status_changed`, `finding.severity_changed`, `finding.labels_changed`, `disclosure.requested`, `disclosure.vince_submitted`, `disclosure.akrites_submitted`, `disclosure.pvr_submitted`, `disclosure.draft_updated`, `disclosure.communication_recorded`, `disclosure.channel_changed`, `repo.created`, or `repo.deleted`. Indexed with `created_at` for chronological dashboards. |
+| subject_type | text | Polymorphic subject type: `scan`, `finding`, or `repository`. Part of the timeline index with `subject_id`. |
+| subject_id | integer | ID of the subject row, for example `scans.id`, `findings.id`, or `repositories.id`. Not a foreign key: events survive subject deletion. |
+| actor | text | Scan lifecycle events use the skill name or scan kind. Finding mutations use the helper's `by` value; browser edits leave it empty because there is no session user. Authenticated skill API mutations instead identify the scan and its skill from the bearer-token lookup, not client-supplied text. Repository events leave it empty rather than inventing an operator identity. |
+| source | text | Existing provenance enum: `tool`, `model_suggested`, `analyst`, or `system`. Worker lifecycle events use `system`; finding events preserve the mutation's source; operator-initiated repository and scan-control events use `analyst`. Enqueue-failure recovery and automatic cancellations use `system`. |
+| payload | text | JSON metadata. Scan events include execution metadata and terminal metrics. Finding events include `repository_id`, `field`, `old_value`, and `new_value`; skill API events also include the authenticated `scan_id` and `skill_name`. Repository events include only `repository_id`, `name`, and `full_name`, not URLs, configuration or raw metadata. Reports, transcripts, and bearer tokens are not copied. |
 | created_at | datetime | |
+
+Finding status and severity events are written by `WriteFindingField`, with severity-cap changes also covered by `ReconcileFindingSeverityCap`. `SetFindingLabels` writes label events using sorted, distinct name arrays, including `[]` for an empty set. The mutation, existing field history where applicable, and event commit or roll back together. Unchanged values or label sets produce no event. Existing history rows are not backfilled into the event table. Direct SQL/import paths that bypass these helpers and other finding fields are outside this event surface.
+
+Repository creation events cover single/bulk additions, organization imports, dependent additions, operator-confirmed SBOM resolution and report imports (including the ingest-skill fallback). Existing repositories do not produce another creation event. Parsed report imports write the event inside the import transaction, so a failed import also rolls back the repository and its event. Browser and operator API deletions use the same transactional helper; rejected or failed deletions produce no deletion event. Repository rows and their events commit or roll back together, and deletion retains earlier audit events. Prefetch, scan enqueueing and filesystem cleanup remain outside the mutation transaction, so `repo.created` does not imply that a scan was queued and `repo.deleted` does not certify filesystem cleanup. Direct database writes that bypass these helpers are not covered; existing rows are not backfilled.
+
+Scan-control events cover single/bulk operator retries, resumes, queued pauses and cancellations. They leave `actor` empty because there is no authenticated operator identity. Payloads contain `repository_id`, `old_status` and `new_status`, plus retry lineage (`parent_scan_id` and, when present, `resumed_from_scan_id`). They do not copy session identifiers, feedback, transcripts, tokens or raw enqueue errors. Retry events belong to the newly created scan; an empty `old_status` means creation, not a transition of its parent.
+
+`scan.retry_requested` commits with the new retry row and `scan.resume_requested` with the paused-to-queued transition. Neither certifies delivery to the queue or execution. Queue writes remain outside these database transactions. If enqueueing fails, `scan.retry_enqueue_failed` commits with marking the new row failed, or `scan.resume_enqueue_failed` with restoring the existing row to paused. A failed recovery transaction leaves both the state and its event unchanged and returns an error; request events remain append-only. `scan.started` is still emitted only by the worker when it claims a scan. Automatic enqueues do not create operator retry events.
+
+Queued pauses and direct cancellations write `scan.paused` or `scan.cancelled` in the same transaction as the guarded state update, only for affected rows. The worker's own pauses of queued scans, after an account error or under the overage policy, write `scan.paused` the same way, and its automatic resume writes `scan.resume_requested`, or `scan.resume_enqueue_failed` when restoring the row to paused, with source `system`. `GET /api/v1/audit/queue-depth` replays these events to keep paused hours out of the queue depth once a resume has cleared them from the row. An in-flight cancellation instead records `scan.cancel_requested` before signalling the runner; it does not claim a terminal outcome. Repeated requests with the same reason for that in-flight attempt do not add another request event. The worker continues to record the eventual lifecycle outcome separately. Audit-write failures prevent the state change or cancellation signal. Bulk database updates and their events commit or roll back together; later per-scan queue operations and running-scan cancellation requests may succeed or fail independently.
+
+Disclosure events cover the actions around reporting a finding. All carry `repository_id` and none copy draft text, message bodies, contact names, attachment names or tokens.
+
+- `disclosure.requested` (subject `finding`) records a launch of an external-reporting skill: `disclose`, `report-upstream` or `public-issue`. It commits with the new scan row and carries `scan_id` and `skill_name`. A launch from the browser uses source `analyst` with an empty actor. A launch through the skill API, such as a skill chaining a disclosure, uses the same source as other skill API writes. Its actor names the calling scan. The payload records that scan as `caller_scan_id` and `caller_skill_name`, keeping `scan_id` and `skill_name` for the launched scan. Launches rejected before a scan exists (such as a pending federation claim) write nothing. Like retry events it does not certify queue delivery or that a draft was produced.
+- `disclosure.vince_submitted` (subject `finding`, source `analyst`) commits with the VINCE submission row, reference, communication and `reported` status write. The payload holds `submission_id`, `vrf_id` and a boolean `attachment`, not the attachment name.
+- `disclosure.akrites_submitted` (subject `finding`, source `analyst`) commits with the Akrites communication and `reported` status write once intake returns a receipt. The payload holds `submission_id` and the number of `attachments`, never the receipt, which grants access to intake status.
+- `disclosure.pvr_submitted` (subject `finding`) commits with the PVR submission row, `ghsa-upstream` reference, communication and `reported` status write that `report-upstream` records through the skill API, attributed like other skill API writes. The payload holds `submission_id`, `ghsa_id` and `url`.
+- `disclosure.draft_updated` (subject `finding`) is written by `WriteFindingField` for the `disclosure_draft` field, so analyst edits and skill-written drafts are both covered, with skill API writes attributed to the scan like other finding events. The payload holds `field` plus `old_length` and `new_length` in characters, never the draft. A save that leaves the draft unchanged writes nothing.
+- `disclosure.communication_recorded` (subject `finding`) is written by `AddFindingCommunication` in the same transaction as the communication row. The source is `analyst` for the form, `model_suggested` or `analyst` for the skill API (matching finding field writes) and `system` for the VINCE submission. The payload holds `communication_id`, `channel`, `direction` and a boolean `offered_help`, not the body or the free-text actor. Skill API calls identify the scan and skill from the bearer token.
+- `disclosure.channel_changed` (subject `repository`) records a changed disclosure channel, only when the trimmed value differs from the stored one. The payload holds `scope` (`repository` or `subproject`), `old_value` and `new_value`, plus `subproject_id` and `subproject_path` for a subproject. Channels are published security contacts rather than secrets, so both values are kept. Analyst edits use source `analyst` with an empty actor. The maintainers skill uses `model_suggested` with the skill name as actor. A channel imported from a federation feed uses source `system` with the feed as actor. The import only replaces a channel that still holds the value it read, so an address written in the meantime is kept and no event is written for it.
+
+Each disclosure event commits or rolls back with the write it describes. Direct SQL that bypasses these helpers is not covered and existing rows are not backfilled.
 
 ## package_alternatives
 
@@ -99,7 +155,7 @@ One row per skill execution or external import. `skill_name` / `skill_version` p
 | id | integer PK | |
 | repository_id | integer FK | References `repositories.id`. Cascade delete. |
 | kind | text | `skill` for native scans, `import` for findings ingested via `POST /api/v1/import`, `schedule` for the scheduler's skipped-run trace rows (never queued). |
-| status | text | `queued`, `paused`, `running`, `done`, `failed`, `skipped`, `cancelled`. Stale `running` rows are swept to `failed` on startup. `skipped` rows are written terminal by the scheduler when a due run decides not to enqueue (remote HEAD unchanged, scan in flight, ...); `error` carries the reason. |
+| status | text | `queued`, `paused`, `running`, `done`, `failed`, `skipped`, `cancelled`. Stale `running` rows are swept to `failed` on startup. `skipped` rows are written terminal by the scheduler when a due run decides not to enqueue (remote HEAD unchanged, scan in flight, ...) and by the worker for a queued scan whose group budget is already spent; `error` carries the reason. |
 | status_priority | integer | Denormalised sort key for the scans index: 0 running, 1 queued, 2 paused, 3 terminal. |
 | model | text | Claude model ID resolved from the explicit scan model, skill model preference, or skill default model tier at enqueue time. |
 | effort | text | Claude `--effort` level (`low`–`max`) snapshotted from the runtime setting at enqueue. Empty on legacy rows; the runner falls back to its configured default. |
@@ -121,40 +177,77 @@ One row per skill execution or external import. `skill_name` / `skill_version` p
 | diff_base_commit | text | Baseline commit used to generate `diff.patch` and `changed_files.json`. Empty for full scans. |
 | diff_threat_model_scan_id | integer FK | Prior `threat-model` scan staged as `old_threat_model.json` for a diff-aware run, when one is available. |
 | diff_stats | text | JSON metadata for the generated diff: base/head commits, changed-file count, patch size, file statuses, staged file names, and limits. |
-| coverage | text | JSON coverage metadata. Diff scans record requested versus actual mode and fallback reasons; threat-model scans also record whether the repository working model was updated or skipped for a small diff. |
-| scan_group | text | Groups a cohort of scans launched as one batch (Scan-all-subprojects, a single New-scan run, or a Diff rescan group). Each sibling streams a finding to `POST /repositories/{id}/findings` the moment it confirms it and reads `GET /repositories/{id}/findings?scan_group=...` before reporting, so an in-flight skill sees what a sibling has filed so far — not only after that sibling finishes — and can avoid re-filing it. Empty when not part of a batch. |
+| coverage | text | JSON coverage metadata. Diff scans record requested versus actual mode and fallback reasons; threat-model scans also record whether the repository working model was updated or skipped for a small diff. Runtime requirements record worker-owned `preflight` with static `status`, `missing`, `degraded`, and optional `error`. When enabled, `preflight.backend` includes sanitized cached live probe evidence and its `scan_preflight_receipts` ID. Blocked or degraded preflight keeps completeness partial. |
+| scan_group | text | Groups a cohort of scans launched as one batch (Scan-all-subprojects, a single New-scan run, or a Diff rescan group). Each sibling streams a finding to `POST /repositories/{id}/findings` the moment it confirms it and reads `GET /repositories/{id}/findings?scan_group=...` before reporting, so an in-flight skill sees what a sibling has filed so far — not only after that sibling finishes — and can avoid re-filing it. The endpoint refuses a streamed finding whose `trace`, `boundary` and `validation` are all missing or shorter than 20 characters. Empty when not part of a batch. |
 | focus_area | text | Normalized JSON snapshot of the input-processing focus area assigned to a split `security-deep-dive`. It keeps queued work reproducible if repository `scan_config` changes. Empty means the scan is unscoped and covers its normal repository or subproject scope. |
 | triage_scan_id | integer | Nullable ID of the triage scan that requested the pipeline child. Preserved through threat-model fan-out and retries; used to bound automatic exploration to one extra audit per triage invocation. |
-| exploration_mode | text | Empty for ordinary scans; `random-dig` for an independent source audit without threat-model context. Its callback token only permits validating its own report. Exploratory scans cannot serve as diff baselines. |
-| exploration_path | text | Repository-relative source directory chosen after path filtering, or `.` for root-level source. Persisted before the agent starts and preserved on retries. Empty until selection occurs. |
+| fallback_from_scan_id | integer | Nullable ID of the failed threat-model scan that triggered an unscoped audit. Preserved in retries and the scan recipe. A matching failed parent in the same group, repository, ref and subpath permits the audit to proceed past failed prerequisites; in-flight prerequisites still block. |
+| exploration_mode | text | Empty for ordinary scans; `random-dig` for an independent source audit or `adversarial-sweep` for an audit that challenges one threat-model exclusion. Its callback token only permits validating its own report. Exploratory scans cannot serve as diff baselines. |
+| exploration_path | text | Repository-relative source directory selected for an exploratory audit, or `.` for root-level random source. Persisted before the agent starts and preserved on retries. |
+| candidate_experiment | text | Name of the `candidate_experiments` entry a candidate scan trials. Empty on every production scan. Written once at insert by the enqueue path, from the operator config for a new candidate or from the parent row for a retry, and never updated afterwards. See [candidate-experiments.md](candidate-experiments.md). |
+| candidate_of_scan_id | integer | Nullable ID of the production scan a candidate trials. Non-null marks the row as a candidate: the worker refuses to write findings or repository state from it other than the remeasured `disk_bytes`, and the scheduler, the diff baseline pick, prerequisites, the repository's latest-scan rows, the repository report's deep dive and the skill API leave it out. Written once at insert like `candidate_experiment`. Distinct from `baseline_scan_id` (fix validation) and `diff_base_scan_id` (diff rescan). The partial unique index `idx_scans_candidate_root` on `(candidate_of_scan_id, candidate_experiment)`, limited to rows with `candidate_of_scan_id` set and `parent_scan_id` null, allows one root candidate per baseline and experiment while leaving retries free. |
+| candidate_config_sha256 | text | Fingerprint of the experiment's skill, model, effort, cost cap and prompt digest at enqueue, written once at insert. Dispatch cancels a queued candidate, and a retry is refused, when the live experiment no longer matches it. Empty on production scans. |
+| staged_threat_model_sha256 | text | SHA-256 of the `threat_model.json` bytes the worker staged into the workspace, after promotion filtering. Written by the worker for production and candidate scans alike. Empty when nothing was staged, including every sub_path scan and random digs. |
 | profile | text | Runner profile that ran the scan (e.g. `php`). Empty = the default runner image. Set explicitly via `?profile=` or auto-detected from the clone by `brief` before launch; persisted so retries reuse the choice. |
+| egress_policy | text | Name of the `scan_egress_policies` entry the operator picked for this scan in the Run skill menu. Empty when the scan has none. Set only from the operator UI and carried on retry; the skill API and automatic follow-up scans never set it. |
 | backend | text | Agent CLI (`-backend`) that ran the scan: `claude`, `codex`, `opencode`, or `copilot`. Stamped by the worker so a retry after switching `-backend` starts fresh instead of passing one harness's session id to another's resume command. Empty on rows predating the column or that never reached the runner. |
+| backend_version | text | Version the agent CLI reported for the run: `<binary> --version` inside the image the scan ran, the language profile's when one applies, probed once per image digest. Empty under `--no-container`, when it could not be read, when the scan failed before its profile was resolved, or on rows predating the column. The benchmark comparison lists it per configuration. |
 | provider | text | Provider prefix selected from an OpenCode model id, such as `groq` or `kiro`. Empty for other backends. |
-| runner_image | text | Provider base image selected for the scan, before the language profile is layered on it. |
-| runner_image_digest | text | Locally resolved registry digest, or immutable local image id when the provider image has no registry digest. |
+| runner_image | text | Base image the scan ran on, the OpenCode provider image or the runner image, before the language profile is layered on it. Empty under `--no-container`. |
+| runner_image_digest | text | Locally resolved registry digest, or immutable local image id when the image has no registry digest. The benchmark comparison lists it per configuration. |
 | commit | text | Git HEAD at scan time. |
 | started_at | datetime | |
 | finished_at | datetime | |
-| cost_usd | real | From claude's `total_cost_usd` in stream-json result. |
+| cost_usd | real | Cost charged to this scan. Repeated cumulative totals add nothing. Resumed sessions subtract previously recorded spend. Backends without reported costs use token-price estimates. Stays 0 for a model no price table knows; the UI shows a scan with tokens but no cost as "unpriced". |
+| session_cost_usd | real | Highest reported cumulative cost of the agent session. Retries reuse the immediate parent's value when the session matches; a fresh session starts at zero. Defaults to zero on older scans, whose historical costs remain unchanged. |
 | turns | integer | Number of claude turns. |
 | input_tokens | integer | Input tokens billed. |
 | output_tokens | integer | Output tokens billed. |
 | cache_read_tokens | integer | `cache_read_input_tokens` from the result event. |
 | cache_write_tokens | integer | `cache_creation_input_tokens` from the result event. |
 | max_turns_hit | boolean | True when the scan is `done` with partial output because Claude hit the configured max-turns cap. Such scans keep their session id so Retry can resume. |
+| max_cost_usd | real | Optional per-scan spend cap in USD. 0 means no cap. |
+| cost_capped | boolean | True when the scan is `done` with partial output because the running cost estimate reached `max_cost_usd`. Such scans keep their session id so Retry can resume with a fresh budget. |
 | prompt | text | Activation prompt sent to claude. The skill body lives in the Skill row, not here. |
 | report | text | The skill's primary output. JSON for parsed kinds, freeform for everything else. On a fix-validation anchor (`baseline_scan_id` set) it is replaced, once the scan finalises, by the JSON validation report: the resolved/surviving/new fingerprint diff against the baseline plus the finding-scoped verify verdicts. |
 | refusal_audit | text | Structured post-report `security-deep-dive` follow-up listing analysis the agent declined or skipped. Kept separate from the primary report. |
 | refusal_audit_warning | boolean | Denormalized flag set when `refusal_audit` reports a refusal or one or more skipped paths; used to flag incomplete coverage in scan lists. |
-| log | text | Line-by-line transcript of the scan. Streamed to the UI via SSE. |
-| error | text | Error message if the scan failed. |
+| log | text | Line-by-line transcript of the scan. Streamed to the UI via SSE. The scan's API token and model proxy tokens are replaced with `[redacted]`. So are environment values of at least 16 bytes in variables whose names end in `_API_KEY`, `_TOKEN`, `_AUTH_CONTENT`, `_SECRET`, `_ACCESS_KEY` or `_PASSWORD`. Other variables are not redacted. |
+| error | text | Error message if the scan failed. Redacted like `log`. |
 | findings_count | integer | Denormalised count of findings parsed from the report. |
 | created_at | datetime | |
 | updated_at | datetime | |
 
+## scan_group_budgets
+
+Optional shared spend cap for every scan in one `scan_group`, including scans
+that join the group later. There is no group row otherwise, so a group has a
+budget only when one was set where it was launched.
+
+| Column | Type | Notes |
+|---|---|---|
+| id | integer | Primary key. |
+| scan_group | text | Group id from `scans.scan_group`. Unique. |
+| repository_id | integer | Repository the group was launched on. |
+| max_cost_usd | real | Spend cap in USD shared by the group. |
+| created_at | datetime | |
+
+## scan_preflight_receipts
+
+Append-only runtime extensions of the immutable claim-time scan recipe. Created transactionally with coverage before a live-backend-preflight-gated skill starts. A unique `(scan_id, probe_id)` prevents duplicate receipts on retries that reuse the same cached result. Repository deletion removes its scans' receipts. The in-memory cache is not restored from this table after restart.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | Referenced by `coverage.preflight.backend.receipt_id`. |
+| scan_id | integer | Owning scan. |
+| probe_id | text | Random identity of the actual probe, shared across scans that reuse it. |
+| recipe_sha256 | text | Digest of the exact claim-time `scans.recipe` JSON; empty for legacy scans without a recipe. |
+| report | text | Sanitized probe JSON with configuration digest, status, timestamps, rate-limit/reset metadata, reuse flag and usage. Never contains raw CLI output or credentials. Probe usage is added once to the originating scan's totals in the receipt transaction; cached reuse is not charged again. |
+| created_at | datetime | Time the scan pinned this probe. |
+
 ## expected_findings
 
-Operator-supplied benchmark targets for a repository. Each row is a known file/CWE pair that model-backed scans should rediscover. Matching ignores line numbers, treats CWE case-insensitively, and currently compares Medium+ findings for benchmark metrics.
+Operator-supplied benchmark targets for a repository. Each row is a known file/CWE pair that model-backed scans should rediscover. Matching ignores line numbers, treats CWE case-insensitively, and currently compares Medium+ findings for benchmark metrics. Each scan is scored on its own `finding_observations` rows, so a rediscovery deduplicated into an earlier finding still counts for the later scan. A finding row its scan recorded no observation for, because the scan predates that table or the observation write failed, is scored from the row itself, on its primary location alone once a later scan has rewritten its locations.
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -183,12 +276,17 @@ One row per installed skill. Loaded from `skills/` directories on disk or the UI
 | body | text | Markdown body after the frontmatter. The prompt. |
 | schema_json | text | Optional schema.json contents. |
 | output_file | text | Relative path the skill writes to. Promoted from metadata. |
-| output_kind | text | Parser key: `findings`, `maintainers`, `packages`, `advisories`, `dependencies`, `finding_dedup`, `repo_metadata`, `repo_overview`, `subprojects`, `posture`, `verify`, `critic`, `patch`, `reattack`, `threat_model`, `exposure`, `freeform`. Promoted from metadata. |
+| output_kind | text | Parser key: `findings`, `maintainers`, `packages`, `advisories`, `dependencies`, `finding_dedup`, `repo_metadata`, `repo_overview`, `subprojects`, `posture`, `compliance`, `verify`, `critic`, `patch`, `reattack`, `threat_model`, `exposure`, `freeform`. Promoted from metadata. |
 | version | integer | Bumps on every save. |
 | active | boolean | |
 | requires_remote | boolean | When true, scrutineer refuses to enqueue this skill against a local-directory repository (file:// URL). Set via `scrutineer.requires_remote: true` in SKILL.md frontmatter. Use for skills that depend on a forge URL or remote-only data (advisories, exposure, fork, maintainers, metadata, packages, report-upstream). |
 | recurse_submodules | boolean | When true, remote scans initialize recursive depth-one Git submodules before the skill runs. Set via `scrutineer.recurse_submodules: true` in SKILL.md frontmatter. |
+| full_history | boolean | When true, remote scans clone full Git history into a separate cache before the skill runs. Set via `scrutineer.full_history: true` in SKILL.md frontmatter. |
 | requires_profile | text | Constrains the skill to a single registered runner profile (e.g. `php`). Empty means no constraint. Set via `scrutineer.requires_profile` in SKILL.md frontmatter. Enqueue returns 400 when the requested profile mismatches; the worker fails the scan when auto-detection resolves to a different profile. |
+| requires_commands | text | Newline-joined executable names checked on the runner's PATH before model execution. Empty means no command requirements. |
+| requires_features | text | Newline-joined runtime feature names checked before model execution: `network-egress`, `docker-in-docker`, or `fuse`. Requirements do not grant capabilities. |
+| degraded_mode | boolean | Allows missing declared capabilities to produce a degraded run with partial coverage instead of blocking. Defaults to false; probe execution failures always block. |
+| poc_field | text | `validation`, `reproducer`, or empty. Set via `scrutineer.poc_field`; names the report field whose PoC Markdown is validated before ingestion. |
 | paths | text | Newline-joined shell-glob allow-list from `scrutineer.paths`. When non-empty, the skill sees only matching files inside the workspace `src/` and the builtin skip list is bypassed. |
 | ignore_paths | text | Newline-joined shell-glob deny-list from `scrutineer.ignore_paths`. Always layered on top of the active include set. |
 | source | text | `bundled`, `local`, `remote`, or `ui`. |
@@ -199,7 +297,7 @@ One row per installed skill. Loaded from `skills/` directories on disk or the UI
 
 ## findings
 
-One row per vulnerability. Lifecycle columns are mutated through `db.WriteFindingField`, which logs every change to `finding_history`.
+One row per vulnerability. Lifecycle columns are mutated through `db.WriteFindingField`, which logs every change to `finding_history`. Report ingestion drops a finding whose `trace`, `boundary` and `validation` are all missing or shorter than 20 characters when the producing skill's schema requires those fields.
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -213,7 +311,7 @@ One row per vulnerability. Lifecycle columns are mutated through `db.WriteFindin
 | last_seen_scan_id | integer | Most recent scan that re-observed this fingerprint. |
 | last_seen_commit | text | Commit at re-observation. |
 | seen_count | integer | Total times re-observed across rescans. |
-| missed_count | integer | Consecutive same-skill full-repo rescans where the fingerprint did not reappear; reset on next re-observation. Focus-area scans never increment it — they only look at their own slice, so a miss there is not evidence of anything. Non-zero is a hint the issue may be fixed upstream. |
+| missed_count | integer | Consecutive same-skill full-repo rescans where the fingerprint did not reappear; reset on next re-observation. Focus-area scans and runs stopped by a cost cap or turn limit never increment it because their coverage is incomplete. Non-zero is a hint the issue may be fixed upstream. |
 | last_missed_scan_id | integer | Scan where it most recently went missing. |
 | finding_id | text | ID within the originating report, e.g. `F1`. |
 | sinks | text | Comma-joined sink IDs. Links to the threat model tab. |
@@ -222,13 +320,16 @@ One row per vulnerability. Lifecycle columns are mutated through `db.WriteFindin
 | severity_caps | text | Newline-delimited deterministic reasons that cap the current severity. Written from host-reconciled verification controls and typed, evidence-backed attacker prerequisites. |
 | severity_calibration_incomplete | boolean | True when an unknown severity, unknown or not-attempted prerequisite, unresolved control assessment, or unavailable control resolution prevented complete calibration. Unknown inputs never lower severity. |
 | confidence | text | `high`, `medium`, `low`; how certain the audit is. |
-| status | text | Lifecycle state: `new`, `enriched`, `triaged`, `ready`, `reported`, `acknowledged`, `fixed`, `published`, `rejected`, `duplicate`. |
+| status | text | Lifecycle state: `new`, `enriched`, `triaged`, `ready`, `reported`, `acknowledged`, `fixed`, `published`, `rejected`, `duplicate`, `not_security`. |
 | cwe | text | e.g. `CWE-352`. Tooltips come from the embedded MITRE catalogue. |
 | location | text | Primary `file:line` or `file:start-end`. |
 | locations | text | Newline-joined set of every `file:line` that hit the same fingerprint in this scan. `location` is the first; the rest render as a `+N` badge and an expandable list on the finding page. Empty on rows that predate the column until the next rescan. |
 | snippet | text | Source excerpt around `location` (a few lines either side), captured at ingest while the scanned checkout is still on disk. Renders as a fenced code block in the markdown report. Empty for rows written before the column, locations without a line, or paths that did not resolve to a readable file in the checkout; not backfilled. Refreshed on re-observation, never wiped when a later scan cannot recompute it. |
 | reachability | text | `reachable`, `harness_only`, `unclear`. `harness_only` is a real bug but not disclosable as a vulnerability on its own. |
 | quality_tier | text | `high` (heap overflow, UAF, type confusion, controllable write, shell/eval injection) or `low` (stack exhaustion, assertion failure, fixed-offset null deref, log injection). |
+| rule | text | Optional bug family the reporting skill gave, as a lowercase slug (`path-traversal`). Part of the finding's identity (#1335). Indexed. |
+| anchor | text | Optional short name for the broken root control, independent of file layout. Findings with the same `rule` and `anchor` describe one root cause. |
+| instance | text | Optional site label when one root cause is independently attackable at several sites. |
 | imported_from | text | Originating tool name when the finding came in via `POST /api/v1/import`; empty for native scans. |
 | affected | text | Version range, e.g. `>=0.2.0, <=4.0.5`. |
 | cve_id | text | e.g. `CVE-2026-12345`. |
@@ -248,6 +349,7 @@ One row per vulnerability. Lifecycle columns are mutated through `db.WriteFindin
 | federation_claim_contacts | text | Peers that answered the outbound claim-check with a match when this finding was about to be reported, comma-joined as `<peer> (<contact>)`. Non-empty means the attempt was refused so the analyst coordinates first, and is itself the acknowledgement: the next attempt goes through. Cleared by any status change, so a claim never outlives the transition it was recorded for. See [interchange.md](interchange.md). |
 | federation_claim_at | datetime | When that claim-check ran. Cleared with `federation_claim_contacts`. |
 | assignee | text | Free-text. |
+| duplicate_of_id | integer, indexed | The canonical finding that `finding-dedup` merged this one into. Only meaningful while `status` is `duplicate`. Used to gather the duplicate's observations onto the canonical finding; zero for findings never merged. When the report names a `better_evidence_id` and the canonical is `new`, `enriched` or `triaged`, `finding-dedup` also copies that duplicate's report prose (title, sinks, summary, trace, boundary, validation, reach and prior art, never the location) onto the canonical, logging each field to `finding_history` (analyst-edited fields are skipped). The summary moves only with the validation it describes, and is cleared when that duplicate has none. |
 | suggested_fix | text | Unified diff from the `patch` skill that passed the applicability gate. Empty when no patch run or the gate rejected it. |
 | suggested_fix_commit | text | Sha the suggested_fix applies cleanly against. |
 | breaking_change | text | `breaking`, `non_breaking`, or `unknown`; verdict of the `breaking-change` skill on the suggested fix. Empty when the skill has not run. |
@@ -256,11 +358,13 @@ One row per vulnerability. Lifecycle columns are mutated through `db.WriteFindin
 | exploited_in_wild_evidence | text | Free-text source note: researcher, ticket link, traffic observation. |
 | mitigation | text | Markdown body from the `mitigate` skill: workarounds consumers can apply before the fix ships, plus detection guidance. |
 | mitigation_semgrep | text | Optional YAML semgrep rule from the same skill that flags the vulnerable pattern. Empty when no rule was warranted. |
+| minimized_reproducer | text | Reduced reproduction from the `minimize` skill, as Markdown with each file in a fence named `language filename=path`. Stored beside `validation` and the captured PoC, which it never replaces. Empty until a minimize run confirms one. |
 | production_viability | text | Cached latest critic verdict: `VIABLE`, `NON_VIABLE`, `SAMPLE_OR_TEST`, or `CONDITIONAL_VIABLE`. Indexed for finding-list filters. Empty before the first critic assessment; the immutable source record lives in `finding_attack_paths`. |
 | last_revalidate_verdict | text | Cached latest verdict from the `revalidate` skill (`true_positive`, `false_positive`, `already_fixed`, `uncertain`). Indexed so the audit queue can filter without scanning `finding_notes`. Empty when revalidate has not run on this finding. |
 | novelty | text | Upstream novelty state from the bounded host-side history check and revalidate classification: `unfixed`, `fixed`, `unclear`, or `not_checked`. Indexed; empty before a novelty check has run. |
 | novelty_checked_commit | text | Repository HEAD compared with the finding's scanned commit by the latest novelty check. |
 | novelty_checked_at | datetime | When the latest novelty check ran. Null before the first check. |
+| summary | text | The audit agent's one-paragraph summary of four sentences: the affected package, version and entry point, the minimum conditions for a security bug, what the bug is, and the proof of concept result with the path it took and the operating system it ran on. Shown under the title on the finding page. Written by `security-deep-dive` and carried by a Scrutineer bundle import, empty for findings from other skills and other imports. |
 | trace | text | Step 1 prose. Markdown. |
 | boundary | text | Step 2. |
 | validation | text | Step 3: reproduction. |
@@ -293,7 +397,7 @@ Timestamped internal notes on a finding. Replaced the old `findings.notes` colum
 | id | integer PK | |
 | finding_id | integer FK | Cascade delete. |
 | body | text | |
-| by | text | Free-text author. |
+| by | text | Free-text author: the skill name for a note a skill writes, `analyst` for one added from the finding page. Empty when the writer gave none. |
 | created_at | datetime | |
 
 ## finding_reviews
@@ -309,9 +413,70 @@ findings that already have a row here.
 | id | integer PK | |
 | finding_id | integer FK | Cascade delete. |
 | verdict | text | `true_positive`, `false_positive`, `already_fixed`, `uncertain`. |
-| reason | text | Free-text justification. |
-| automated_outcome | text | Snapshot of the automation verdict (typically the latest revalidate verdict) at review time. Empty when no automation has spoken. |
+| reason | text | Free-text justification, at most 4096 characters (Unicode code points) after trimming whitespace on new reviews. Required for false-positive reviews and every browser rejection. |
+| automated_outcome | text | Snapshot of the automation verdict (typically the latest revalidate verdict) at review time. Empty when no automation has spoken or the decision is not an assessment of automation. Rejection-dialog decisions leave this empty and do not affect agreement metrics. |
 | reviewer | text | Optional free-text reviewer identity. |
+| source_scan_id | integer | Snapshot of the finding's most recent observation scan, falling back to its original scan. Zero on legacy reviews. |
+| source_commit | text | Commit of that observation. |
+| finding_fingerprint | text | Identity fingerprint at review time; not proof that two bugs are equivalent. |
+| finding_path | text, indexed | Repository-relative source path at review time, normalized using the finding's subproject path. |
+| cwe | text | CWE at review time. |
+| created_at | datetime | |
+
+Browser rejection records a review and the lifecycle change in one transaction. The analyst selects false positive, already fixed, or other/not actionable (`uncertain`); only the latest false-positive review on a still-rejected finding is eligible for skill feedback. Legacy reviews without observation snapshots are excluded rather than attributed retroactively. Reviewer names are operator-supplied labels, not authenticated identities.
+
+### Promotion
+
+The host can promote a surviving decision into the repository threat model's `known_non_findings`. A finalized `revalidate` scan with verdict `false_positive` that lists a review in its structured `analyst_feedback_ids` records a confirmation when that review is currently eligible for the finding's repository and file and belongs to a different finding. Other verdicts, IDs mentioned only in the free-text `reason` and ineligible IDs record nothing.
+
+A diff-mode `security-deep-dive` scan is the second confirmation source. A review ID in a `ruled_out` entry's structured `analyst_feedback_ids` records a confirmation at the scan's commit when the review is currently eligible and at least one of that entry's `sinks` resolves, through the report's inventory, to a `location` in the review's repository-relative file. IDs mentioned in `reason`, findings or anywhere else, full-mode deep dives, entries whose sinks are all in other files and ineligible or unknown IDs record nothing. A review is confirmed at most once per scan however many entries cite it. The confirmation uses the review's own finding as `finding_id`.
+
+A decision is promoted once its confirmations from both sources span at least 3 distinct commits, not counting the review's own `source_commit`, so a deep dive and a revalidate at the same commit count once. At least one of those confirmations must come from `revalidate` at a commit other than `source_commit`: deep-dive confirmations alone never promote however many commits they span. It must also still be eligible. The host merges one entry into the existing threat-model JSON object with `reported_as`, `why_safe` (the analyst's reason) and a host-owned `promoted_from` object (`review_id`, `finding_id`, `source_commit` and the confirming `scan_id`/`commit` pairs). A repository without a threat-model object is skipped silently and a later confirmation retries. Staging filters the contract against current eligibility before writing `threat_model.json`, so a reopened or superseded decision never suppresses anything. The `threat-model` skill itself is staged a contract with every promotion stripped, so it cannot re-emit one without `promoted_from` and launder it into a model-authored entry. A refresh carries over only the promotions whose decision is still eligible, so a retired one leaves the stored contract at the next refresh. A threat-model refresh strips any `promoted_from` the model wrote and carries the host's promoted entries over from the previous contract. It rejects a report whose `known_non_findings` is not an array but carries `promoted_from`, keeping the previous contract. Promotions live only in the repository contract: the copy of a raw threat-model scan report that skills read through `GET /scans/{id}` and the `old_threat_model.json` staged for diff threat-model runs both have every promoted entry stripped, so a stale copy cannot keep suppressing findings after retirement. Deleting a finding also deletes confirmations that relied on its reviews.
+
+## feedback_confirmations
+
+One row per revalidate or diff-mode deep-dive scan that relied on an analyst decision. Used only to count independent confirmations for promotion.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | |
+| review_id | integer, indexed | The `finding_reviews` row that was cited. Unique with `scan_id`, so retried scans never double-count. |
+| scan_id | integer | The confirming scan. |
+| finding_id | integer | The finding that scan revalidated or, for a deep dive, the finding the cited review belongs to. Rows are removed when that finding is deleted. |
+| commit | text | Commit the confirming scan audited. |
+| source | text | `revalidate` or `security-deep-dive`. Rows that predate the column read as `revalidate`. |
+| created_at | datetime | |
+
+## finding_pocs
+
+Stores the first successful PoC capture for each finding. Captures survive scan cleanup and are deleted with the finding; later observations and verification runs do not replace them.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | |
+| finding_id | integer FK, unique | References `findings.id`; cascade delete. |
+| scan_id | integer | ID of the scan that captured the files; no foreign key. |
+| commit | text | Source commit recorded by the capturing scan, or for an OSS-CRS import the finding's revision, and only PoVs a bug candidate at that revision names are captured. |
+| files | blob | JSON array of files, each with `path`, base64-encoded `data`, `sha256`, and optional `executable`. |
+| created_at | datetime | Capture time. |
+
+Each capture holds at most 64 regular files, with limits of 1 MiB per file and 2 MiB total. Capture rejects links, special files, unsafe paths and filename conflicts, plus files whose path or contents include the capturing scan's API token, a model proxy token, or a host credential of at least 16 bytes from an environment variable ending in `_API_KEY`, `_TOKEN`, `_AUTH_CONTENT`, `_SECRET`, `_ACCESS_KEY` or `_PASSWORD`. Disclosure bundles and verification workspaces receive the captured bytes with a provenance and checksum manifest.
+
+## import_artifacts
+
+Retains files an external producer shipped beside its findings, today the patches, report bundles and unassociated PoV inputs of an OSS-CRS run imported through `POST /api/v1/import/oss-crs`. An associated PoV goes to [`finding_pocs`](#finding_pocs) instead, and lands here only when that capture refuses it, an earlier capture of the finding does not hold its bytes, or only candidates at another revision than the finding's name it. A file associated with several findings has one row per finding, and a repeat import of the same bytes for the same finding adds no row.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | |
+| repository_id | integer | Repository the import targeted; rows are deleted with it. Part of the unique identity. |
+| finding_id | integer | Finding the producer associated the file with, or `0` when it did not; rows are deleted with that finding. Part of the unique identity. |
+| kind | text | `pov`, `patch` or `report`. Part of the unique identity. |
+| sha256 | text | Hex SHA-256 of `data`. Part of the unique identity. |
+| scan_id | integer | Import scan that first stored the file; no foreign key. |
+| path | text | Path of the file inside the imported archive. |
+| bytes | integer | Size of `data`. |
+| data | blob | Original file bytes, at most 1 MiB. |
 | created_at | datetime | |
 
 ## finding_verifications
@@ -323,7 +488,7 @@ Append-only grading records produced by finding-scoped `verify` scans. The compl
 | id | integer PK | |
 | finding_id | integer FK | References `findings.id`; cascade delete. Unique with `scan_id`. |
 | scan_id | integer | The verify scan that produced this record. Unique with `finding_id`. |
-| status | text | `confirmed`, `fixed`, `inconclusive`, `deferred`, or `not_attempted`. |
+| status | text | `confirmed`, `fixed`, `inconclusive`, `deferred`, or `not_attempted`. A `not_attempted` result rejects a new, enriched or triaged finding whose `trace`, `boundary` and `validation` are all missing or shorter than 20 characters, when the skill that produced it requires those fields in its schema, since a stub can never be reproduced. Scanner findings (semgrep, bandit, betterleaks) are not affected. |
 | score | real, nullable | Fraction of the five rubric criteria that passed, from `0.0` to `1.0`. Null for legacy pre-rubric reports and reports that remain internally inconsistent after repair. |
 | report | text | Complete structured JSON report, including the attack-tree goal, evidenced path nodes, reachability verdict, concrete blockers, typed severity prerequisites, three attempts, five scored criteria, and per-control bypass assessments. Reports written before attack-tree, control-bypass or prerequisite support remain readable. |
 | created_at | datetime | |
@@ -340,6 +505,34 @@ Append-only release-build assessments produced by finding-scoped `critic` scans.
 | production_viability | text | `VIABLE`, `NON_VIABLE`, `SAMPLE_OR_TEST`, or `CONDITIONAL_VIABLE`. Moved or missing source cannot by itself justify `NON_VIABLE`. |
 | report | text | Complete structured JSON report, including source state, reason, counterevidence, attacker position, preconditions, impact, likelihood, applied adjustments, and facts that would change the result. |
 | created_at | datetime | |
+
+## finding_observations
+
+Append-only record of each scan reporting a finding, findings imports included (one row per finding under the import scan). The `findings` row is the analyst's mutable case and keeps the first report's content when a later scan rediscovers the same fingerprint, so this table preserves what every scan itself said (severity, rating, evidence) alongside the model and backend that produced it. Nothing edits a row after its scan finishes. Agreement between rows is never treated as verification. The finding page and `GET /api/findings/{id}/observations` also include the observations of findings merged into this one as duplicates (via `findings.duplicate_of_id`), so merging never discards reviewer evidence. The page shows the newest 20 while the API returns all of them. The `evidence` and text columns are untrusted model output, stored and shown as data.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | |
+| finding_id | integer FK | References `findings.id`; deleted with the finding. Unique with `scan_id`. |
+| scan_id | integer | The scan that reported the finding. Unique with `finding_id`, so parser retries are idempotent. A rewrite from the same scan refreshes the row because the final report supersedes that scan's streamed preview. |
+| repository_id | integer | Denormalized from the scan. |
+| skill_name | text | Skill the scan ran. |
+| backend | text | Backend the scan ran on. |
+| model | text | Model id of the scan, or of the finding when an imported bundle carries its producing model. |
+| commit | text | Commit the scan inspected, or the finding's own revision when an import carries one (a bundle's per-finding commit, an OSS-CRS candidate's revision). |
+| report_finding_id | text | The finding's id inside the scan report, e.g. `F1`. |
+| fingerprint | text | Fingerprint the scan computed. |
+| title | text | Title as this scan reported it. |
+| severity | text | Severity as this scan reported it. |
+| confidence | text | `high`, `medium` or `low` as this scan reported it. |
+| cwe | text | CWE as this scan reported it. |
+| location | text | Primary `file:line` as this scan reported it. |
+| reachability | text | `reachable`, `harness_only` or `unclear` as this scan reported it. |
+| rule, anchor, instance | text | The identity this scan reported for the finding, kept per scan so its stability across runs can be checked. |
+| rating | text | The scan's rating prose. |
+| evidence | text | JSON object of the scan's other evidence fields (`locations`, `sinks`, `trace`, `boundary`, `validation`, `reach`, `affected`, `quality_tier`, `prior_art`, `dup_check`). Empty fields are omitted. |
+| created_at | datetime | |
+| updated_at | datetime | |
 
 ## remediation_attempts
 
@@ -387,6 +580,29 @@ External interactions about a finding: emails, GHSA submissions, issue replies, 
 | offered_help | text | `pr`, `funding`, `adoption`, or empty. |
 | at | datetime | When the interaction happened. |
 | created_at | datetime | When the row was inserted. |
+
+## disclosure_submissions
+
+Reports sent to outside recipients: VINCE, Akrites and GitHub PVR. A finding can have any number, on one channel or several; a second submission on the same channel needs the analyst to confirm it on the submission page, and the `report-upstream` skill checks for an earlier `ghsa-upstream` reference before filing. Rows are kept out of finding exports because an Akrites receipt grants access to intake status.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | |
+| finding_id | integer FK | Cascade delete. Indexed with `channel`. |
+| channel | text | `vince`, `akrites` or `pvr`. |
+| endpoint | text | Where the report was sent. |
+| external_id | text | The recipient's identifier: VINCE VRF ID, Akrites receipt or GHSA ID. Empty while a submission is uncertain. |
+| url | text | Where the recipient shows the report, when it has a page for it. |
+| status | text | `submitted` for VINCE and PVR. Akrites moves through `queued`, `processing` and `done` as intake reports, or `not_found` when intake answers 404 for the receipt. `uncertain` means the request may have been accepted and needs reconciling with the recipient. |
+| status_at | datetime | Last status change reported by the recipient. |
+| next_poll_at | datetime | When the Akrites poller next checks the status; null once polling has stopped. Indexed. |
+| poll_attempts | integer | Status polls so far, which set the backoff. |
+| last_error | text | The last submission or poll error. |
+| actor | text | `analyst` for the submission pages, the skill name for PVR. |
+| request | text | The payload exactly as sent, JSON-encoded: the Akrites report with its attachments, the VINCE form fields and attachment bytes (base64), or the PVR `/reports` body. |
+| response | text | The recipient's acceptance response where it carries more than the identifier. |
+| created_at | datetime | |
+| updated_at | datetime | |
 
 ## finding_references
 
@@ -539,18 +755,18 @@ Fix-audit verdicts from the `advisory-deep-dive` skill: for each published advis
 
 ## maintainers
 
-People who maintain repositories. Populated by the `maintainers` skill. Many-to-many with repositories via `repository_maintainers`.
+People who maintain repositories. Populated by the `maintainers` skill. Many-to-many with repositories via `repository_maintainers`. Reports fill missing profile fields; operators can correct them on the maintainer page. Repository activity is stored separately in `maintainer_activities`.
 
 | Column | Type | Notes |
 |--------|------|-------|
 | id | integer PK | |
 | login | text, unique | GitHub username or equivalent. |
 | name | text | |
-| email | text | Validated: must contain `@`, no noreply addresses. |
+| email | text | Report-supplied addresses must contain `@` and exclude noreply addresses. Operators can correct the contact address. |
 | company | text | |
 | avatar_url | text | |
-| status | text | `active`, `inactive`, `unknown`. |
-| notes | text | Role and evidence from the analysis. |
+| status | text | Shared profile status: `active`, `inactive`, `unknown`. Used for repository activity until a repository-scoped scan records its own status. |
+| notes | text | Role and evidence from reports, or operator notes. |
 | created_at | datetime | |
 | updated_at | datetime | |
 
@@ -563,9 +779,19 @@ Join table. No extra columns.
 | maintainer_id | integer FK | |
 | repository_id | integer FK | |
 
+## maintainer_activities
+
+Latest reported activity for each repository-maintainer pair. Repository pages, health assessments, API responses and reports use this status without changing the shared profile. New scans can refresh `active` and `inactive`; missing or unrecognized statuses record `unknown` when no activity exists and leave prior activity unchanged otherwise. Existing links keep the shared status until a scan records repository activity. Migration creates an empty table without backfilling records.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| repository_id | integer FK, composite PK | Deleting the repository removes its activity records. |
+| maintainer_id | integer FK, composite PK, indexed | Deleting the maintainer removes their activity records. |
+| status | text | `active`, `inactive` or `unknown`. |
+
 ## subprojects
 
-Monorepo sub-paths discovered by the `subprojects` skill.
+Monorepo subpaths discovered by the `subprojects` skill.
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -577,6 +803,22 @@ Monorepo sub-paths discovered by the `subprojects` skill.
 | description | text | |
 | created_at | datetime | |
 | updated_at | datetime | |
+
+## compliance_controls
+
+One row per OpenSSF Baseline control from the latest `compliance` run. The repository's set is replaced wholesale on each run, and `repositories.baseline_level` is derived from it in the same transaction.
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | |
+| repository_id | integer FK | |
+| scan_id | integer FK | The `compliance` scan that wrote the row. |
+| control_id | text, not null | Baseline identifier, e.g. `OSPS-AC-01.01`. The category is the second segment (`AC`, `BR`, `DO`, `GV`, `LE`, `QA`, `SA`, `VM`). |
+| level | integer | Baseline maturity level the control belongs to: 1, 2 or 3. |
+| status | text | `PASS`, `FAIL`, `WARN`, `NA`, `ERROR` or `PENDING_LLM`. `NA` is left out of the level computation; every other non-`PASS` status blocks the level. `PENDING_LLM` means darnit deferred the control to LLM analysis and the agent left it unresolved. |
+| details | text | The verdict's rationale, from darnit or from the agent. |
+| source | text | `darnit` when the verdict is the tool's own, `agent` when the scan's model resolved a control darnit had deferred or could not verify. |
+| created_at | datetime | |
 
 ## sbom_uploads
 
@@ -638,7 +880,7 @@ CVE Numbering Authorities from the public cve.org partner list. Used by the `cna
 
 ## conversations
 
-Persisted chat sessions. Each is a conversation with the agent about a repository or, when `finding_id` is set, one of its findings. The agent runs against a copy of the clone (taken from the shared per-URL cache on the first turn and reused afterwards, so the whole conversation reasons about one revision) plus a snapshot of the repository's findings. It is told to only read and search; on the claude harness that is also enforced with `--allowedTools Read,Grep,Glob`, on codex and opencode the container is the enforcement boundary, exactly as for scans. `session_id`/`backend` let a follow-up turn resume the harness conversation with full history via `--resume`; when that session is gone the turn restarts fresh with the transcript replayed into the prompt. Browser-only surface (chat tabs on the repository and finding pages); not exposed on the scan-token or `/v1` API.
+Persisted chat sessions. Each is a conversation with the agent about a repository or, when `finding_id` is set, one of its findings. The agent runs against a copy of the clone (taken from the shared per-URL cache on the first turn and reused afterwards, so the whole conversation reasons about one revision) plus a snapshot of the repository's findings. It is told to only read and search; on the claude harness that is also enforced with `--allowedTools Read,Grep,Glob`, on codex and opencode the container is the enforcement boundary, exactly as for scans. `session_id`/`backend` let a follow-up turn resume the harness conversation with full history via `--resume`; when that session is gone the turn restarts fresh with the transcript replayed into the prompt. Each turn also stages the analyst's message and the full transcript as `scrutineer-chat-message.md` and `scrutineer-chat-transcript.md` in the workspace root, beside the snapshot and outside `./src`. The prompt is one command-line argument, so a message over 8 KiB is passed as a pointer to its staged copy instead of being cut. Older turns left out of the inline replay stay readable in the transcript file. The prompt says when it leaves anything out. Browser-only surface (chat tabs on the repository and finding pages); not exposed on the scan-token or `/v1` API.
 
 A conversation is deleted from its own page (`POST /conversations/{id}/delete`) or with its repository. Either path drops the `chat_messages` rows explicitly and reclaims the on-disk workspace (the clone copy plus the harness state dir) after the commit. The per-conversation delete is refused while a turn is in flight, since the agent is still reading the clone it would remove.
 
@@ -668,7 +910,7 @@ One turn in a `conversations` row: a user prompt or the assistant's reply.
 
 ## interchange_records
 
-Federation records imported from peer feeds by the import job, stored verbatim so re-validating or re-applying one never depends on how the running version of scrutineer happened to interpret it. Unique per `(feed, predicate_type, subject_digest)`: a peer refreshing a record replaces its own row, while two peers publishing conflicting verdicts for the same subject each keep theirs instead of one silently winning. Nothing this instance publishes is stored here; the export job derives every outgoing record from `repositories` and `advisory_audits` on each run. See [interchange.md](interchange.md).
+Federation records imported from peer feeds by the import sync, stored verbatim so re-validating or re-applying one never depends on how the running version of scrutineer happened to interpret it. Unique per `(feed, predicate_type, subject_digest)`: a peer refreshing a record replaces its own row, while two peers publishing conflicting verdicts for the same subject each keep theirs instead of one silently winning. Nothing this instance publishes is stored here; the export sync derives every outgoing record from `repositories` and `advisory_audits` on each run. See [interchange.md](interchange.md).
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -679,7 +921,36 @@ Federation records imported from peer feeds by the import job, stored verbatim s
 | record | text | The raw in-toto statement as published. |
 | applied_at | datetime | When the import last acted on this record, or established there was nothing local to act on. Null re-opens it on the next pass, and a changed `record` clears it, so a peer's correction is re-applied and an `optout` published before its repository was imported here still lands once that repository exists. An unchanged record keeps its stamp, which is what stops the hourly pass reinstating what an operator deliberately cleared. |
 | applied_repository_id | integer | The `repositories` row `applied_at` was written against, 0 for the kinds that act on nothing local (`certificate`, `claim`). Deleting that repository clears both columns, so a still-standing `optout` lands again on the row a re-added repository gets instead of staying closed against a row that no longer exists. |
-| received_at | datetime | When the import job last read this record. |
+| received_at | datetime | When the import sync last read this record. |
+
+## candidate_assessments
+
+Operator verdicts, recorded from the comparison on a candidate scan's page (`POST /experiments/assessments`), on fingerprints a candidate scan reported that match no finding row of the repository, so a candidate-only result can count as confirmed or as a false positive when candidates are compared with their baselines. A fingerprint that matches a finding takes its verdict from that finding's `finding_reviews` and `finding_verifications` instead. Rows are unique per `(repository_id, fingerprint)`, so a later candidate or retry reporting the same fingerprint reuses the verdict. They never become `finding_reviews` rows and never feed skill feedback or its promotion into the threat model. Deleting the repository deletes them. See [candidate-experiments.md](candidate-experiments.md).
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | |
+| repository_id | integer | Repository the fingerprint belongs to, part of the unique key. |
+| fingerprint | text | Finding fingerprint parsed from the candidate's report, part of the unique key. |
+| verdict | text | `true_positive`, `false_positive` or `uncertain`. Only the first two count in comparisons. |
+| note | text | Optional free-text justification. |
+| by | text | Optional free-text operator label, not an authenticated identity. |
+| scan_id | integer | Candidate scan the verdict was made from. Informational only. |
+| created_at | datetime | |
+| updated_at | datetime | When the verdict was last replaced. |
+
+## candidate_decisions
+
+Append-only operator decisions on an experiment's configuration, recorded from the Experiments page (`POST /experiments/decisions`), so the latest row per configuration is the standing decision. Only the experiment's current configuration can be decided. Adopting an experiment that changed only the model sets that model on its skill (`skills.model`, bumping `skills.version`) in the same transaction as the row, and any other adopt changes nothing and records what is left to the operator. Rejecting changes nothing. They are not tied to a repository, so deleting one leaves them. See [candidate-experiments.md](candidate-experiments.md#adopting-a-configuration).
+
+| Column | Type | Notes |
+|--------|------|-------|
+| id | integer PK | |
+| experiment | text | Name of the `candidate_experiments` entry. |
+| config_sha256 | text | The experiment fingerprint decided on, as on the candidates' `candidate_config_sha256`. |
+| decision | text | `adopt` or `reject`. |
+| applied | text | What an adopt changed or left to the operator, e.g. `sets the security-deep-dive model to claude-opus-5`. Empty on a reject. |
+| created_at | datetime | |
 
 ## goqite
 

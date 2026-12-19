@@ -3,6 +3,8 @@ package web
 import (
 	"fmt"
 	"net/http/httptest"
+	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +45,42 @@ func getRepoPagePath(t *testing.T, s *Server, path string) string {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
 	return w.Body.String()
+}
+
+func TestRepoShow_scansTabListsEveryQueuedFocusArea(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo := db.Repository{URL: "https://github.com/laravel/pint", Name: "pint"}
+	s.DB.Create(&repo)
+	areas := []string{"Configuration File Loading", "Git-based Path Resolution", "Prettier Node Worker IPC"}
+	for _, name := range areas {
+		s.DB.Create(&db.Scan{
+			RepositoryID: repo.ID, Kind: "skill", SkillName: "security-deep-dive",
+			Status: db.ScanQueued, StatusPriority: db.StatusPriorityFor(db.ScanQueued),
+			ScanGroup: "focus-7",
+			FocusArea: fmt.Sprintf(`{"name":%q,"paths":["app/**"],"surface":"untrusted input"}`, name),
+		})
+	}
+	for i := 0; i < 2; i++ {
+		s.DB.Create(&db.Scan{
+			RepositoryID: repo.ID, Kind: "skill", SkillName: "recon",
+			Status: db.ScanDone, StatusPriority: db.StatusPriorityFor(db.ScanDone),
+		})
+	}
+
+	body := getRepoPage(t, s, repo.ID)
+	rows := strings.Count(body, `<tr id="scan-`)
+	if rows != len(areas)+1 {
+		t.Errorf("scans tab rendered %d rows, want %d (one per queued focus area + one recon)", rows, len(areas)+1)
+	}
+	for _, name := range areas {
+		if !strings.Contains(body, name) {
+			t.Errorf("scans tab should name queued focus area %q", name)
+		}
+	}
+	if !strings.Contains(body, `href="/scans?group=focus-7"`) {
+		t.Error("a fanned-out row should link to the rest of its batch")
+	}
 }
 
 func TestRepoShow_scanAllButton(t *testing.T) {
@@ -333,6 +371,7 @@ func TestRepoScansFragment_rowMatchesTheFullPage(t *testing.T) {
 		FindingsCount: 3, Model: "claude-opus-5", CostUSD: 1.25, Commit: "deadbeefcafe",
 		StartedAt: &startedAt, FinishedAt: &finishedAt,
 		Log: strings.Repeat("log line\n", 100), Report: `{"big":"report"}`,
+		FocusArea: `{"name":"API routes","paths":["pkg/api/**"]}`, ScanGroup: "batch-api",
 	}
 	s.DB.Create(&scan)
 	skill := db.Skill{Name: "audit", Body: "b", Active: true, Source: "ui", Version: 1}
@@ -402,5 +441,240 @@ func TestRepoScansFragment_plainVisitRedirectsToTheTab(t *testing.T) {
 	}
 	if cookies := w.Header().Values("Set-Cookie"); len(cookies) != 0 {
 		t.Errorf("a redirect must not touch the flash cookie: %v", cookies)
+	}
+}
+
+func TestRepoShow_findingLocationsLinkToCodeBrowser(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo := db.Repository{URL: "https://github.com/example/linked", Name: "linked"}
+	s.DB.Create(&repo)
+	deepDive := db.Scan{
+		RepositoryID: repo.ID, Kind: "skill", SkillName: deepDiveSkillName, Commit: "abc123",
+		Status: db.ScanDone, StatusPriority: db.StatusPriorityFor(db.ScanDone),
+	}
+	s.DB.Create(&deepDive)
+	scanner := db.Scan{
+		RepositoryID: repo.ID, Kind: "skill", SkillName: "semgrep", Commit: "def456",
+		Status: db.ScanDone, StatusPriority: db.StatusPriorityFor(db.ScanDone),
+	}
+	s.DB.Create(&scanner)
+	s.DB.Create(&db.Finding{RepositoryID: repo.ID, ScanID: deepDive.ID, Title: "deep", Severity: "High", Location: "lib/a.rb:7"})
+	s.DB.Create(&db.Finding{RepositoryID: repo.ID, ScanID: scanner.ID, Title: "tool", Severity: "Low", Location: "cmd/b.go:3"})
+
+	body := getRepoPage(t, s, repo.ID)
+	// The deep-dive finding renders on the Summary and Findings tabs, the
+	// scanner finding on the Scanners tab.
+	deepHref := fmt.Sprintf(`href="/repositories/%d/blob/abc123/lib/a.rb?line=7#L7"`, repo.ID)
+	if n := strings.Count(body, deepHref); n != 2 {
+		t.Errorf("deep-dive location links = %d, want 2 (Summary and Findings tabs)", n)
+	}
+	scannerHref := fmt.Sprintf(`href="/repositories/%d/blob/def456/cmd/b.go?line=3#L3"`, repo.ID)
+	if n := strings.Count(body, scannerHref); n != 1 {
+		t.Errorf("scanner location links = %d, want 1 (Scanners tab)", n)
+	}
+}
+
+// TestRepoShow_summaryCountsOpenFindingsBySeverity pins the Summary tally to
+// every open audit finding of the repository, most severe first, ignoring
+// closed and scanner findings.
+func TestRepoShow_summaryCountsOpenFindingsBySeverity(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{Name: "widget-server", URL: "https://example.com/acme/widget-server"}
+	s.DB.Create(&repo)
+	older := db.Scan{RepositoryID: repo.ID, SkillName: deepDiveSkillName, Status: db.ScanDone}
+	s.DB.Create(&older)
+	latest := db.Scan{RepositoryID: repo.ID, SkillName: deepDiveSkillName, Status: db.ScanDone}
+	s.DB.Create(&latest)
+	scanner := db.Scan{RepositoryID: repo.ID, SkillName: "semgrep", Status: db.ScanDone}
+	s.DB.Create(&scanner)
+	for _, f := range []db.Finding{
+		{ScanID: older.ID, Severity: "Low", Status: db.FindingNew},
+		{ScanID: older.ID, Severity: "High", Status: db.FindingTriaged},
+		{ScanID: latest.ID, Severity: "High", Status: db.FindingNew},
+		{ScanID: latest.ID, Severity: "Critical", Status: db.FindingRejected},
+		{ScanID: scanner.ID, Severity: "Critical", Status: db.FindingNew},
+	} {
+		f.RepositoryID = repo.ID
+		f.Title = "tally"
+		s.DB.Create(&f)
+	}
+
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, localReq("GET", fmt.Sprintf("/repositories/%d", repo.ID)))
+	body := w.Body.String()
+	start := strings.Index(body, " Open findings</h3>")
+	if w.Code != 200 || start < 0 {
+		t.Fatalf("status %d, no Open findings section", w.Code)
+	}
+	section, _, found := strings.Cut(body[start:], "Findings from the latest scan")
+	if !found {
+		t.Fatal("no latest scan section after Open findings")
+	}
+	section = strings.Join(strings.Fields(section), " ")
+	high := strings.Index(section, `>High</span> <span class="font-semibold">2</span>`)
+	low := strings.Index(section, `>Low</span> <span class="font-semibold">1</span>`)
+	if high < 0 || low < 0 || high > low {
+		t.Errorf("want High 2 before Low 1, got section:\n%s", section)
+	}
+	if strings.Contains(section, "Critical") {
+		t.Errorf("rejected and scanner findings must not be counted:\n%s", section)
+	}
+}
+
+// TestRepoShow_summaryWithoutOpenFindings pins the empty state.
+func TestRepoShow_summaryWithoutOpenFindings(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{Name: "clean", URL: "https://example.com/acme/clean"}
+	s.DB.Create(&repo)
+
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, localReq("GET", fmt.Sprintf("/repositories/%d", repo.ID)))
+	body := w.Body.String()
+	if w.Code != 200 || !strings.Contains(body, "No open audit findings.") {
+		t.Fatalf("status %d, empty state missing", w.Code)
+	}
+	if strings.Contains(body, "View in Findings") {
+		t.Error("empty state links to the Findings tab")
+	}
+}
+
+// TestRepoShow_viewInFindingsTargetsTheFindingsTab pins the Summary link to the
+// Findings tab, selected by app.js when the link is followed from Summary and
+// left again for Summary when Back clears the hash.
+func TestRepoShow_viewInFindingsTargetsTheFindingsTab(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{Name: "widget-server", URL: "https://example.com/acme/widget-server"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, SkillName: deepDiveSkillName, Status: db.ScanDone}
+	s.DB.Create(&scan)
+	s.DB.Create(&db.Finding{RepositoryID: repo.ID, ScanID: scan.ID, Title: "open", Severity: "High", Status: db.FindingNew})
+
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, localReq("GET", fmt.Sprintf("/repositories/%d", repo.ID)))
+	body := strings.Join(strings.Fields(w.Body.String()), " ")
+	link := fmt.Sprintf(`<a href="/repositories/%d#rt4" class="text-muted-foreground hover:text-foreground hover:underline">View in Findings</a>`, repo.ID)
+	if w.Code != 200 || !strings.Contains(body, link) {
+		t.Fatalf("status %d, no View in Findings link to #rt4", w.Code)
+	}
+	if !strings.Contains(body, `role="tab" id="rt4" aria-controls="rp4" aria-selected="false"> Findings `) {
+		t.Error("#rt4 is not the Findings tab button")
+	}
+
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is required to run app.js")
+	}
+	cmd := exec.CommandContext(t.Context(), node, "testdata/repo_tabs.cjs")
+	cmd.Stdin = strings.NewReader(w.Body.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("repo tabs script: %v\n%s", err, out)
+	}
+}
+
+// TestRepoShow_tabIDsAreUnique pins one id per tab, so a hash names one tab.
+func TestRepoShow_tabIDsAreUnique(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://example.com/zombie", Name: "zombie", Health: db.RepositoryHealthZombie}
+	s.DB.Create(&repo)
+
+	body := getRepoPage(t, s, repo.ID)
+	if !strings.Contains(body, "Alternatives") || !strings.Contains(body, "Chat") {
+		t.Fatal("the Alternatives and Chat tabs are not both rendered")
+	}
+	seen := map[string]bool{}
+	for _, m := range regexp.MustCompile(`role="tab" id="([^"]+)"`).FindAllStringSubmatch(body, -1) {
+		if seen[m[1]] {
+			t.Errorf("tab id %q is used twice", m[1])
+		}
+		seen[m[1]] = true
+	}
+}
+
+// repoHeader splits the repository page header into the More menu and what
+// sits beside it.
+func repoHeader(t *testing.T, body string) (actions, more string) {
+	t.Helper()
+	actions, more, found := strings.Cut(body, `id="repo-more-menu"`)
+	if !found {
+		t.Fatal("no More menu in the header")
+	}
+	more, _, _ = strings.Cut(more, "</div>")
+	return actions, more
+}
+
+// TestRepoShow_headerGroupsSecondaryActions pins the scan actions beside the
+// More menu and the exports and delete inside it, delete rendered once.
+func TestRepoShow_headerGroupsSecondaryActions(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo := db.Repository{URL: "https://example.com/r", Name: "r"}
+	s.DB.Create(&repo)
+	s.DB.Create(&db.Skill{Name: "header-skill", Active: true})
+
+	body := getRepoPage(t, s, repo.ID)
+	actions, more := repoHeader(t, body)
+	for _, want := range []string{"New scan", "Diff rescan", "Run skill"} {
+		if !strings.Contains(actions, want) {
+			t.Errorf("header is missing %q beside the More menu", want)
+		}
+	}
+	for _, want := range []string{"Export report", "Export for upstream", fmt.Sprintf(`action="/repositories/%d/delete"`, repo.ID), "Delete repository"} {
+		if !strings.Contains(more, want) {
+			t.Errorf("More menu is missing %q", want)
+		}
+	}
+	if strings.Count(body, fmt.Sprintf(`action="/repositories/%d/delete"`, repo.ID)) != 1 {
+		t.Error("delete is rendered outside the More menu as well")
+	}
+}
+
+// TestRepoShow_headerMoreMenuWithoutSkills pins the More menu on a page with
+// no active skill, where the Run skill form is absent.
+func TestRepoShow_headerMoreMenuWithoutSkills(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo := db.Repository{URL: "https://example.com/r", Name: "r"}
+	s.DB.Create(&repo)
+
+	body := getRepoPage(t, s, repo.ID)
+	if strings.Contains(body, fmt.Sprintf(`action="/repositories/%d/skill-scan"`, repo.ID)) {
+		t.Error("Run skill form rendered with no active skill")
+	}
+	actions, more := repoHeader(t, body)
+	if !strings.Contains(actions, "New scan") || !strings.Contains(actions, "Diff rescan") {
+		t.Error("header is missing its scan actions without skills")
+	}
+	if !strings.Contains(more, "Export report") || !strings.Contains(more, "Delete repository") {
+		t.Error("More menu is missing its actions without skills")
+	}
+}
+
+// TestRepoShow_summarySettingsAreLabelledValues pins the Summary settings as a
+// description list with one label per setting.
+func TestRepoShow_summarySettingsAreLabelledValues(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	repo := db.Repository{URL: "https://example.com/r", Name: "r", DisclosureChannel: "security@example.org"}
+	s.DB.Create(&repo)
+
+	body := getRepoPage(t, s, repo.ID)
+	_, list, found := strings.Cut(body, "<dl")
+	if !found {
+		t.Fatal("no settings list on the Summary tab")
+	}
+	list, _, _ = strings.Cut(list, "</dl>")
+	for _, want := range []string{" Disclosure channel</dt>", "security@example.org</p>", " Federation opt-out</dt>", "not requested", " Scheduled scans</dt>", "not scheduled"} {
+		if !strings.Contains(list, want) {
+			t.Errorf("settings list is missing %q", want)
+		}
 	}
 }

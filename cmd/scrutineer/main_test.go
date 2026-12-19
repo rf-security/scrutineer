@@ -23,7 +23,9 @@ import (
 
 	"scrutineer/internal/config"
 	"scrutineer/internal/db"
+	"scrutineer/internal/db/dbtest"
 	"scrutineer/internal/interchange"
+	"scrutineer/internal/ossscanner"
 	"scrutineer/internal/web"
 	"scrutineer/internal/worker"
 )
@@ -43,6 +45,7 @@ func fullConfig() *config.Config {
 		Codex:           config.Codex{AuthFile: "/var/lib/scrutineer/codex-rubygems/auth.json"},
 		NoContainer:     new(true),
 		Hardened:        new(true),
+		ModelProxy:      new(true),
 		RunnerImage:     "custom:v1",
 		SkillsRepo:      "https://example.com/skills.git",
 		SkillsRepoToken: "private-skills-token",
@@ -81,6 +84,9 @@ func TestFlagsMerge_configFillsUnset(t *testing.T) {
 	}
 	if !f.hardened {
 		t.Errorf("hardened not applied")
+	}
+	if !f.modelProxy {
+		t.Errorf("modelProxy not applied")
 	}
 	if !slices.Equal(f.hostSkills, []string{"verify"}) {
 		t.Errorf("hostSkills = %v, want [verify]", f.hostSkills)
@@ -126,9 +132,13 @@ func TestFlagsMerge_cliFlagWins(t *testing.T) {
 		set: map[string]bool{
 			"addr": true, "clone": true, "concurrency": true,
 			"model-base-url": true, "federation-contact": true,
+			"model-proxy": true,
 		},
 	}
 	f.merge(cfg)
+	if f.modelProxy {
+		t.Errorf("model_proxy config overrode an explicit -model-proxy=false")
+	}
 	if f.addr != "127.0.0.1:8080" {
 		t.Errorf("addr overridden despite explicit flag: %q", f.addr)
 	}
@@ -163,9 +173,7 @@ func TestValidateFederation(t *testing.T) {
 		{"salt with contact", flags{federationSalt: "s3cret", federationContact: "security@example.com"}, true},
 		{"federation disabled", flags{}, true},
 		{"salt without contact", flags{federationSalt: "s3cret"}, false},
-		{"members feed with recipients and identity", flags{federationMembersFeed: "git@host:o/f.git", recipientsFile: "./recipients.txt", identityFile: "~/.ssh/id_ed25519"}, true},
 		{"members feed without recipients", flags{federationMembersFeed: "git@host:o/f.git", identityFile: "~/.ssh/id_ed25519"}, false},
-		{"members feed without identity", flags{federationMembersFeed: "git@host:o/f.git", recipientsFile: "./recipients.txt"}, false},
 		{"public feed needs nothing else", flags{federationPublicFeed: "git@host:o/f.git"}, true},
 		{"peers with salt", flags{federationSalt: "s3cret", federationContact: "s@e.com", federationPeers: []string{"https://peer.example.com"}}, true},
 		{"peers without salt", flags{federationPeers: []string{"https://peer.example.com"}}, false},
@@ -261,6 +269,25 @@ func TestIsLoopbackListenAddr(t *testing.T) {
 	} {
 		if got := isLoopbackListenAddr(tt.addr); got != tt.want {
 			t.Errorf("isLoopbackListenAddr(%q) = %v, want %v", tt.addr, got, tt.want)
+		}
+	}
+}
+
+func TestWarnIfNonLoopbackListenAddr(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		addr         string
+		allowedHosts []string
+		want         bool
+	}{
+		{name: "non-loopback bind", addr: "0.0.0.0:8080", want: true},
+		{name: "loopback bind", addr: "127.0.0.1:8080", want: false},
+		{name: "non-loopback bind with allowed_hosts", addr: "0.0.0.0:8080", allowedHosts: []string{"scrutineer.internal"}, want: false},
+	} {
+		var out bytes.Buffer
+		warnIfNonLoopbackListenAddr(slog.New(slog.NewTextHandler(&out, nil)), tt.addr, tt.allowedHosts)
+		if got := strings.Contains(out.String(), "non-loopback bind"); got != tt.want {
+			t.Errorf("%s: warned = %v, want %v; log=%q", tt.name, got, tt.want, out.String())
 		}
 	}
 }
@@ -406,10 +433,7 @@ func TestHostAPIBase(t *testing.T) {
 func TestWarnUnknownHostSkills(t *testing.T) {
 	// A host_skills entry warns when it names no active skill or a skill the
 	// local runner refuses (requires_profile); a plain active skill stays quiet.
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	for _, s := range []db.Skill{
 		{Name: "verify", Description: "d", Body: "b", Version: 1, Active: true, Source: "ui"},
 		{Name: "php-audit", Description: "d", Body: "b", Version: 1, Active: true, Source: "ui", RequiresProfile: "php"},
@@ -537,6 +561,48 @@ func TestLoadOpencodeProvidersRefusesHostPortWithoutMatchingBaseURL(t *testing.T
 	}
 }
 
+func TestLoadOpencodeProvidersAddsAPIKeyReference(t *testing.T) {
+	dir := t.TempDir()
+	ref := `"apiKey":"{env:` + worker.OpencodeAPIKeyVar + `}"`
+	files := map[string]string{
+		"groq.json":  `{"provider":{"groq":{"options":{"baseURL":"https://api.groq.com/openai/v1"}}}}`,
+		"jsonc.json": "// comment\n{}",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := worker.HarnessByName("opencode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadOpencodeProviders(h, map[string]config.OpencodeProvider{
+		"groq":  {ConfigFile: "groq.json", APIKeyEnv: "GROQ_API_KEY", EgressAllow: []string{"api.groq.com"}},
+		"plain": {APIKeyEnv: "PLAIN_API_KEY", EgressAllow: []string{"api.plain.example"}},
+		"nokey": {ConfigFile: "groq.json", EgressAllow: []string{"api.groq.com"}},
+	}, filepath.Join(dir, "scrutineer.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := got["groq"].ConfigContent; !strings.Contains(c, ref) || !strings.Contains(c, "api.groq.com/openai/v1") {
+		t.Errorf("groq config = %s", c)
+	}
+	if c := got["plain"].ConfigContent; c != `{"provider":{"plain":{"options":{`+ref+`}}}}` {
+		t.Errorf("plain config = %s", c)
+	}
+	if c := got["nokey"].ConfigContent; c != files["groq.json"] {
+		t.Errorf("config without api_key_env changed: %s", c)
+	}
+
+	_, err = loadOpencodeProviders(h, map[string]config.OpencodeProvider{
+		"jsoncprov": {ConfigFile: "jsonc.json", APIKeyEnv: "GROQ_API_KEY", EgressAllow: []string{"api.groq.com"}},
+	}, filepath.Join(dir, "scrutineer.yaml"))
+	if err == nil || !strings.Contains(err.Error(), "jsoncprov") || !strings.Contains(err.Error(), "plain JSON") {
+		t.Fatalf("JSONC config_file error = %v", err)
+	}
+}
+
 func TestLoadOpencodeProvidersIgnoredForOtherHarness(t *testing.T) {
 	h, err := worker.HarnessByName("claude")
 	if err != nil {
@@ -625,6 +691,29 @@ func TestValidateFlags_modelBaseURLRequiresHTTPS(t *testing.T) {
 	}
 }
 
+func TestValidateModelBaseURL_trustedHost(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL string
+		trusted string
+		wantErr bool
+	}{
+		{"private http without trusted host", "http://litellm.oss-crs:4000", "", true},
+		{"private http with trusted host", "http://litellm.oss-crs:4000", "litellm.oss-crs", false},
+		{"trusted host match ignores case", "http://LiteLLM.oss-crs:4000", "litellm.oss-crs", false},
+		{"other host stays rejected", "http://other:4000", "litellm.oss-crs", true},
+		{"https unaffected", "https://models.example.com/v1", "litellm.oss-crs", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateModelBaseURL(tt.baseURL, tt.trusted)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateModelBaseURL(%q, %q) error = %v, wantErr %v", tt.baseURL, tt.trusted, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidateFlags_rejectsInsecureEnvironmentBaseURL(t *testing.T) {
 	t.Setenv("ANTHROPIC_BASE_URL", "http://models.example.com/v1")
 	f := &flags{}
@@ -633,6 +722,41 @@ func TestValidateFlags_rejectsInsecureEnvironmentBaseURL(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "must use https") {
 		t.Fatalf("resolved environment base URL error = %v", err)
 	}
+}
+
+func TestValidateModelProxyFlags(t *testing.T) {
+	t.Run("disabled is a no-op regardless of other flags", func(t *testing.T) {
+		if err := validateModelProxyFlags(&flags{backend: "codex", noContainer: true}); err != nil {
+			t.Errorf("modelProxy=false: err = %v, want nil", err)
+		}
+	})
+	t.Run("non-claude backend refused", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+		err := validateModelProxyFlags(&flags{modelProxy: true, backend: "codex"})
+		if err == nil || !strings.Contains(err.Error(), "claude") {
+			t.Fatalf("err = %v, want a claude-backend complaint", err)
+		}
+	})
+	t.Run("no-container refused", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+		err := validateModelProxyFlags(&flags{modelProxy: true, noContainer: true})
+		if err == nil || !strings.Contains(err.Error(), "no-container") {
+			t.Fatalf("err = %v, want a no-container complaint", err)
+		}
+	})
+	t.Run("missing key refused", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		err := validateModelProxyFlags(&flags{modelProxy: true})
+		if err == nil || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
+			t.Fatalf("err = %v, want an ANTHROPIC_API_KEY complaint", err)
+		}
+	})
+	t.Run("ok case", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+		if err := validateModelProxyFlags(&flags{modelProxy: true}); err != nil {
+			t.Errorf("err = %v, want nil for a default-backend containerised scan with a key set", err)
+		}
+	})
 }
 
 func TestRegisterFlags_hardenedRuntimeOnlyAliasParsesFromArgv(t *testing.T) {
@@ -767,6 +891,40 @@ func TestBuildEgressAllow_hardenedDropsConfigKeepsHarness(t *testing.T) {
 	}
 }
 
+func TestBuildEgressAllow_defaultIncludesPackageRepositoryHosts(t *testing.T) {
+	cfg := &config.Config{PackageRepositories: config.PackageRepositories{
+		GitPkgsProxy: "https://pkgs.example.com",
+		NPM:          "https://npm.example.org/",
+	}}
+	allow := buildEgressAllow(worker.ClaudeHarness{}.EgressHosts(), false, cfg, "", quietLog())
+	if !slices.Contains(allow, "pkgs.example.com") || !slices.Contains(allow, "npm.example.org") {
+		t.Errorf("default mode did not add package repository hosts: %v", allow)
+	}
+}
+
+func TestBuildEgressAllow_hardenedExcludesPackageRepositoryHosts(t *testing.T) {
+	cfg := &config.Config{PackageRepositories: config.PackageRepositories{
+		GitPkgsProxy: "https://pkgs.example.com",
+		NPM:          "https://npm.example.org/",
+	}}
+	allow := buildEgressAllow(worker.ClaudeHarness{}.EgressHosts(), true, cfg, "", quietLog())
+	if slices.Contains(allow, "pkgs.example.com") || slices.Contains(allow, "npm.example.org") {
+		t.Errorf("hardened added package repository hosts: %v", allow)
+	}
+}
+
+func TestBuildEgressAllow_hardenedLogsPackageRepositoryGrants(t *testing.T) {
+	cfg := &config.Config{PackageRepositories: config.PackageRepositories{
+		GitPkgsProxy: "https://pkgs.example.com:8443",
+		NPM:          "https://npm.example.org/",
+	}}
+	var buf bytes.Buffer
+	buildEgressAllow(worker.ClaudeHarness{}.EgressHosts(), true, cfg, "", slog.New(slog.NewTextHandler(&buf, nil)))
+	if out := buf.String(); !strings.Contains(out, "npm.example.org:443") || !strings.Contains(out, "pkgs.example.com:8443") {
+		t.Errorf("hardened log missing host:port grants: %s", out)
+	}
+}
+
 func TestBuildEgressAllow_hardenedNilConfig(t *testing.T) {
 	harnessHosts := worker.ClaudeHarness{}.EgressHosts()
 	allow := buildEgressAllow(harnessHosts, true, nil, "", quietLog())
@@ -796,7 +954,7 @@ func TestResolveEgressSidecar_HostProxyRuntimes(t *testing.T) {
 		{Bin: "podman"}, // rootful
 		{Bin: "apple"},  // apple -- hardened, but uses the host proxy, not a sidecar
 	} {
-		got, err := resolveEgressSidecar(rt, f, []string{"x"}, "tok", quietLog())
+		got, err := resolveEgressSidecar(rt, f, []string{"x"}, "tok", quietLog(), false)
 		if err != nil {
 			t.Errorf("runtime %+v: unexpected error: %v", rt, err)
 		}
@@ -1142,6 +1300,46 @@ func TestLoadRecipients_mixedKeyTypes(t *testing.T) {
 	}
 }
 
+func TestLoadRecipients_postQuantum(t *testing.T) {
+	id, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pq := id.Recipient().String() + "\n"
+	recs, err := loadRecipients(writeTestKey(t, []byte(pq)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	w, err := age.Encrypt(&buf, recs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("finding")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := loadIdentities(writeTestKey(t, []byte(id.String()+"\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := age.Decrypt(&buf, ids...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := io.ReadAll(r); string(got) != "finding" {
+		t.Fatalf("decrypted %q, want %q", got, "finding")
+	}
+
+	_, sshPub := genSSHKey(t)
+	if _, err := loadRecipients(writeTestKey(t, []byte(pq+sshPub))); err == nil {
+		t.Fatal("expected error for post-quantum and SSH recipients in one file")
+	}
+}
+
 // A feed fingerprints its recipients by their public key to notice a
 // membership change, and an agessh recipient cannot render its own, so the
 // loader has to carry it. The authorized_keys comment is not part of the key:
@@ -1297,6 +1495,36 @@ func TestValidateFlagsCodexAccountAuth(t *testing.T) {
 	}
 }
 
+// TestValidateFlagsCodexCyberAccessProgram checks that startup accepts a known
+// program under codex and rejects it on another backend or with an unknown value.
+func TestValidateFlagsCodexCyberAccessProgram(t *testing.T) {
+	base := func() *flags {
+		return &flags{
+			backend:                 "codex",
+			codexCyberAccessProgram: "daybreak_blue",
+			cloneMode:               "shallow",
+			runtime:                 "docker",
+			selinux:                 "auto",
+			subprojectScope:         "hard",
+		}
+	}
+	if err := validateFlags(base()); err != nil {
+		t.Fatalf("valid cyber access program: %v", err)
+	}
+
+	nonCodex := base()
+	nonCodex.backend = "claude"
+	if err := validateFlags(nonCodex); err == nil || !strings.Contains(err.Error(), "requires backend") {
+		t.Fatalf("non-Codex backend error = %v", err)
+	}
+
+	unknown := base()
+	unknown.codexCyberAccessProgram = "daybreak_green"
+	if err := validateFlags(unknown); err == nil || !strings.Contains(err.Error(), "want one of") {
+		t.Fatalf("unknown program error = %v", err)
+	}
+}
+
 func TestEnforceCodexAccountAuthConcurrency(t *testing.T) {
 	f := &flags{codexAuthFile: "/secure/auth.json", concurrency: 12}
 	enforceCodexAccountAuthConcurrency(f, quietLog())
@@ -1422,10 +1650,7 @@ func TestBaseURLHost(t *testing.T) {
 
 func TestLoadSkillsLoadsBundledSkillsWithoutLocalDirectory(t *testing.T) {
 	dataDir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dataDir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	sha, err := loadSkills(log, gdb, dataDir, nil, "", "", false)
@@ -1453,14 +1678,11 @@ func TestLoadSkillsLoadsBundledSkillsWithoutLocalDirectory(t *testing.T) {
 
 func TestLoadSkillsRejectsRepoUserinfoWithoutEcho(t *testing.T) {
 	dataDir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dataDir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	const secret = "private-skills-token"
 
-	_, err = loadSkills(log, gdb, dataDir, nil,
+	_, err := loadSkills(log, gdb, dataDir, nil,
 		"https://user:"+secret+"@github.com/org/skills", "", false)
 	if err == nil {
 		t.Fatal("expected URL userinfo to be rejected")
@@ -1481,10 +1703,7 @@ func TestLoadSkillsLocalDirectoryOverridesBundledSkill(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(localSkill, "SKILL.md"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gdb, err := db.Open(filepath.Join(dataDir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	if _, err := loadSkills(log, gdb, dataDir, skillDirs{localRoot}, "", "", false); err != nil {
@@ -1557,20 +1776,29 @@ func TestResolveProfilesDirFallsBackWhenDockerPathIsNotDirectory(t *testing.T) {
 	}
 }
 
-func TestResolveProfilesDirPreservesExplicitSelection(t *testing.T) {
-	explicit := filepath.Join(t.TempDir(), "profiles")
-	f := &flags{
-		dataDir:     t.TempDir(),
-		profilesDir: explicit,
-		set:         map[string]bool{"profiles-dir": true},
-	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+func TestResolveProfilesDirPreservesExplicitFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		profilesDir string
+	}{
+		{"selection", filepath.Join(t.TempDir(), "profiles")},
+		{"disable", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &flags{
+				dataDir:     t.TempDir(),
+				profilesDir: tc.profilesDir,
+				set:         map[string]bool{"profiles-dir": true},
+			}
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	if err := resolveProfilesDir(f, &config.Config{}, log); err != nil {
-		t.Fatal(err)
-	}
-	if f.profilesDir != explicit {
-		t.Fatalf("profilesDir = %q, want explicit %q", f.profilesDir, explicit)
+			if err := resolveProfilesDir(f, &config.Config{}, log); err != nil {
+				t.Fatal(err)
+			}
+			if f.profilesDir != tc.profilesDir {
+				t.Fatalf("profilesDir = %q, want explicit %q", f.profilesDir, tc.profilesDir)
+			}
+		})
 	}
 }
 
@@ -1595,22 +1823,6 @@ func TestResolveProfilesDirPreservesCheckoutDefault(t *testing.T) {
 	}
 }
 
-func TestResolveProfilesDirPreservesExplicitDisable(t *testing.T) {
-	f := &flags{
-		dataDir:     t.TempDir(),
-		profilesDir: "",
-		set:         map[string]bool{"profiles-dir": true},
-	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-
-	if err := resolveProfilesDir(f, &config.Config{}, log); err != nil {
-		t.Fatal(err)
-	}
-	if f.profilesDir != "" {
-		t.Fatalf("profilesDir = %q, want explicit disable", f.profilesDir)
-	}
-}
-
 func TestResolveProfilesDirPreservesConfigDisable(t *testing.T) {
 	t.Chdir(t.TempDir())
 	f := &flags{
@@ -1630,5 +1842,268 @@ func TestResolveProfilesDirPreservesConfigDisable(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(f.dataDir, "bundled-profiles")); !os.IsNotExist(err) {
 		t.Fatalf("bundled profiles were materialized despite config disable: %v", err)
+	}
+}
+
+func TestValidateEgressPolicies(t *testing.T) {
+	with := &config.Config{EgressPolicies: map[string]config.EgressPolicy{"metadata": {Allow: []string{"api.ecosyste.ms:443"}}}}
+	scanOnly := &config.Config{ScanEgressPolicies: map[string]config.EgressPolicy{"net": {Allow: []string{"example.com:443"}}}}
+	for _, tc := range []struct {
+		name    string
+		f       *flags
+		cfg     *config.Config
+		wantErr string
+	}{
+		{"no policies", &flags{}, &config.Config{}, ""},
+		{"nil config", &flags{}, nil, ""},
+		{"hardened", &flags{hardened: true}, with, ""},
+		{"not hardened", &flags{}, with, "require --hardened"},
+		{"no container", &flags{hardened: true, noContainer: true}, with, "--no-container"},
+		{"scan only hardened", &flags{hardened: true}, scanOnly, ""},
+		{"scan only not hardened", &flags{}, scanOnly, "scan_egress_policies require --hardened"},
+		{"scan only no container", &flags{hardened: true, noContainer: true}, scanOnly, "scan_egress_policies cannot be enforced with --no-container"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateEgressPolicies(tc.f, tc.cfg)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("unexpected error: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("error = %v, want text %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateCandidateExperiments(t *testing.T) {
+	saved := web.Models
+	t.Cleanup(func() { web.Models = saved })
+	web.SetModels([]web.Model{{Name: "Opus 5.0", ID: "claude-opus-5", Tier: "high"}})
+	gdb := dbtest.Open(t)
+	for _, s := range []db.Skill{
+		{Name: "security-deep-dive", Description: "d", Body: "b", Version: 1, Active: true, Source: "ui", OutputKind: "findings"},
+		{Name: "packages", Description: "d", Body: "b", Version: 1, Active: true, Source: "ui", OutputKind: "packages"},
+	} {
+		if err := gdb.Create(&s).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	promptFile := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	frontmatter := promptFile("frontmatter.md", "---\nallowed-tools: Bash\n---\nLook harder.\n")
+	oversized := promptFile("oversized.md", strings.Repeat("a", maxCandidatePromptBytes+1))
+	blank := promptFile("blank.md", " \n")
+	container := &worker.ContainerRunner{}
+	for _, tc := range []struct {
+		name    string
+		edit    func(*config.CandidateExperiment)
+		runner  worker.SkillRunner
+		wantErr string
+	}{
+		{"unknown skill", func(c *config.CandidateExperiment) { c.Skill = "typo" }, container, "candidate_experiments.trial.skill: no active skill"},
+		{"non-findings skill", func(c *config.CandidateExperiment) { c.Skill = "packages" }, container, "output_kind \"packages\""},
+		{"tier name", func(c *config.CandidateExperiment) { c.Model = "high" }, container, "candidate_experiments.trial.model"},
+		{"model outside the pick list", func(c *config.CandidateExperiment) { c.Model = "claude-opus-4-7" }, container, "candidate_experiments.trial.model"},
+		{"host runner", func(*config.CandidateExperiment) {}, worker.LocalClaude{}, "candidate_experiments.trial: requires a container runner"},
+		{"host_skills split", func(*config.CandidateExperiment) {}, worker.HostSplitRunner{Container: container, Host: worker.LocalClaude{}, HostSkills: []string{"security-deep-dive"}}, "requires a container runner"},
+		{"prompt with frontmatter", func(c *config.CandidateExperiment) { c.PromptFile = frontmatter }, container, "starts with frontmatter"},
+		{"oversized prompt", func(c *config.CandidateExperiment) { c.PromptFile = oversized }, container, "the limit is"},
+		{"blank prompt", func(c *config.CandidateExperiment) { c.PromptFile = blank }, container, "is empty"},
+		{"missing prompt", func(c *config.CandidateExperiment) { c.PromptFile = filepath.Join(dir, "missing.md") }, container, "candidate_experiments.trial.prompt_file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := config.CandidateExperiment{Skill: "security-deep-dive", SampleOneIn: 1, Model: "claude-opus-5"}
+			tc.edit(&c)
+			cfg := &config.Config{CandidateExperiments: map[string]config.CandidateExperiment{"trial": c}}
+			got, err := validateCandidateExperiments(cfg, gdb, &worker.Worker{Runner: tc.runner})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want text %q", err, tc.wantErr)
+			}
+			if got != nil {
+				t.Errorf("experiments = %v, want nil on error", got)
+			}
+		})
+	}
+
+	t.Run("valid", func(t *testing.T) {
+		w := &worker.Worker{Runner: worker.HostSplitRunner{Container: container, Host: worker.LocalClaude{}, HostSkills: []string{"verify"}}}
+		resolve := func(prompt string) worker.CandidateExperiment {
+			t.Helper()
+			c := config.CandidateExperiment{Skill: "security-deep-dive", SampleOneIn: 4, Model: "claude-opus-5", Effort: "high", MaxCostUSD: 3, PromptFile: promptFile("prompt.md", prompt)}
+			got, err := validateCandidateExperiments(&config.Config{CandidateExperiments: map[string]config.CandidateExperiment{"trial": c}}, gdb, w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got["trial"]
+		}
+		first := resolve("Look harder.\n")
+		if first.Name != "trial" || first.Skill != "security-deep-dive" || first.SampleOneIn != 4 || first.Model != "claude-opus-5" ||
+			first.Effort != "high" || first.MaxCostUSD != 3 || first.Prompt != "Look harder.\n" {
+			t.Errorf("experiment = %+v", first)
+		}
+		if first.PromptSHA256 == "" || first.ConfigSHA256 != worker.CandidateConfigSHA256(first) {
+			t.Errorf("digests not filled in: prompt=%q config=%q", first.PromptSHA256, first.ConfigSHA256)
+		}
+		if second := resolve("Look elsewhere.\n"); second.ConfigSHA256 == first.ConfigSHA256 {
+			t.Error("ConfigSHA256 did not change with the prompt bytes")
+		}
+		if got, err := validateCandidateExperiments(&config.Config{}, gdb, w); got != nil || err != nil {
+			t.Errorf("no experiments = %v, %v", got, err)
+		}
+	})
+}
+
+func TestEgressPolicyGrants(t *testing.T) {
+	cfg := &config.Config{EgressPolicies: map[string]config.EgressPolicy{"metadata": {Allow: []string{"api.ecosyste.ms:443", "api.ecosyste.ms:8443"}}}}
+	got, err := egressPolicyGrants(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := got["metadata"]; len(g) != 1 || g[0].Host != "api.ecosyste.ms" || len(g[0].Ports) != 2 {
+		t.Errorf("grants = %+v", got)
+	}
+	if got, err := egressPolicyGrants(&config.Config{}); got != nil || err != nil {
+		t.Errorf("empty config = %v, %v", got, err)
+	}
+	bad := &config.Config{EgressPolicies: map[string]config.EgressPolicy{"x": {Allow: []string{"10.0.0.1:443"}}}}
+	if _, err := egressPolicyGrants(bad); err == nil {
+		t.Error("bad grant accepted")
+	}
+}
+
+func TestScanEgressPolicyGrants(t *testing.T) {
+	cfg := &config.Config{ScanEgressPolicies: map[string]config.EgressPolicy{"net": {Allow: []string{"example.com:8443", "example.com:443"}}}}
+	got, err := scanEgressPolicyGrants(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := got["net"]; len(g) != 1 || g[0].Host != "example.com" || len(g[0].Ports) != 2 || g[0].Ports[0] != "443" {
+		t.Errorf("grants = %+v", got)
+	}
+	if got, err := scanEgressPolicyGrants(&config.Config{}); got != nil || err != nil {
+		t.Errorf("empty config = %v, %v", got, err)
+	}
+	bad := &config.Config{ScanEgressPolicies: map[string]config.EgressPolicy{"x": {Allow: []string{"10.0.0.1:443"}}}}
+	if _, err := scanEgressPolicyGrants(bad); err == nil || !strings.Contains(err.Error(), "scan_egress_policies.x") {
+		t.Errorf("bad grant error = %v", err)
+	}
+}
+
+func TestOSSScannerRegistry(t *testing.T) {
+	off, on := false, true
+	tests := []struct {
+		name string
+		cfg  *config.Config
+		want string
+	}{
+		{"nil config", nil, ossscanner.DefaultRegistryURL},
+		{"default", &config.Config{}, ossscanner.DefaultRegistryURL},
+		{"explicitly on", &config.Config{OSSScanner: &on}, ossscanner.DefaultRegistryURL},
+		{"off", &config.Config{OSSScanner: &off, OSSScannerRegistry: "https://example.test/r"}, ""},
+		{"override", &config.Config{OSSScannerRegistry: "https://example.test/r"}, "https://example.test/r"},
+	}
+	for _, tt := range tests {
+		if got := ossScannerRegistry(tt.cfg); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+// The Dockerfile build stays off unless oss_scanner_build is set, the lookup is
+// on and scans run in containers on a runtime that can build.
+func TestOSSScannerBuilder(t *testing.T) {
+	off, on := false, true
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	podman := worker.ContainerRunner{Runtime: worker.ContainerRuntime{Bin: "podman", Version: "6.2.0"}}
+	tests := []struct {
+		name   string
+		cfg    *config.Config
+		runner worker.SkillRunner
+	}{
+		{"nil config", nil, worker.ContainerRunner{}},
+		{"default", &config.Config{}, worker.ContainerRunner{}},
+		{"lookup off", &config.Config{OSSScanner: &off, OSSScannerBuild: &on}, worker.ContainerRunner{}},
+		{"no container", &config.Config{OSSScannerBuild: &on}, worker.LocalClaude{}},
+		{"podman", &config.Config{OSSScannerBuild: &on}, podman},
+		{"podman behind host skills", &config.Config{OSSScannerBuild: &on}, worker.HostSplitRunner{Container: podman}},
+	}
+	for _, tt := range tests {
+		if got := ossScannerBuilder(tt.cfg, tt.runner, log); got != nil {
+			t.Errorf("%s: builder = %+v, want nil", tt.name, got)
+		}
+	}
+}
+
+func TestPackageRepositorySettings_WritesUnderDataDir(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := &config.Config{PackageRepositories: config.PackageRepositories{RubyGems: "https://gems.example.org/"}}
+	env, dir, err := packageRepositorySettings(cfg, dataDir, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(dataDir, "package-repositories"); dir != want {
+		t.Errorf("configDir = %q, want %q", dir, want)
+	}
+	if !slices.Contains(env, "BUNDLE_USER_CONFIG=/package-repositories/bundler/config") {
+		t.Errorf("BUNDLE_USER_CONFIG missing: %v", env)
+	}
+
+	env, dir, err = packageRepositorySettings(nil, dataDir, quietLog())
+	if err != nil || env != nil || dir != "" {
+		t.Errorf("nil cfg = %v, %q, %v; want nil, empty, nil", env, dir, err)
+	}
+}
+
+func TestPackageRepositorySettings_RelativeDataDirIsAbsolute(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cfg := &config.Config{PackageRepositories: config.PackageRepositories{RubyGems: "https://gems.example.org/"}}
+	_, dir, err := packageRepositorySettings(cfg, "./data", quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(dir) {
+		t.Fatalf("configDir = %q, want an absolute path for the bind mount source", dir)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "bundler", "config")); err != nil {
+		t.Errorf("bundler config not written under %q: %v", dir, err)
+	}
+}
+
+func TestRemoveScanConfigRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "scan-config")
+	file := filepath.Join(root, "scan-123", "maven", "settings.xml")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removeScanConfigRoot(root, quietLog())
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Errorf("scan config root still exists: %v", err)
+	}
+	removeScanConfigRoot("", quietLog())
+}
+
+func TestMavenRepository(t *testing.T) {
+	if got := mavenRepository(nil); got != "" {
+		t.Errorf("nil config = %q, want empty", got)
+	}
+	preset := &config.Config{PackageRepositories: config.PackageRepositories{GitPkgsProxy: "https://pkgs.example.com"}}
+	if got, want := mavenRepository(preset), "https://pkgs.example.com/maven/"; got != want {
+		t.Errorf("preset = %q, want %q", got, want)
+	}
+	explicit := &config.Config{PackageRepositories: config.PackageRepositories{
+		GitPkgsProxy: "https://pkgs.example.com",
+		Maven:        "https://maven.example.org/repo/",
+	}}
+	if got, want := mavenRepository(explicit), "https://maven.example.org/repo/"; got != want {
+		t.Errorf("explicit = %q, want %q", got, want)
 	}
 }

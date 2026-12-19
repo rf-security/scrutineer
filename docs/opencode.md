@@ -40,7 +40,12 @@ the provider prefix in the model id.
 `api_key_env` names a variable in Scrutineer's host environment. For each
 scan, Scrutineer generates `OPENCODE_AUTH_CONTENT` containing only the selected
 provider and gives the container the variable name rather than putting its
-value in the runtime argv. A configured provider does not inherit
+value in the runtime argv. Scrutineer also passes `SCRUTINEER_OPENCODE_API_KEY`
+and sets the provider's `options.apiKey` to `{env:SCRUTINEER_OPENCODE_API_KEY}`,
+unless `config_file` already sets one. When `config_file` declares the provider
+under OpenCode 2's native `providers` key, the reference goes in its
+`settings.apiKey` instead. With `api_key_env`, `config_file` must be plain
+JSON, and `pass_env` cannot name `SCRUTINEER_OPENCODE_API_KEY`. A configured provider does not inherit
 `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or a host-wide OpenCode auth document.
 
 Use `auth_metadata` for provider auth fields that accompany an API key:
@@ -185,7 +190,7 @@ contains `kiro/auto`, so the image and config must supply a pinned adapter and
 that image.
 
 Before running the skill, Scrutineer checks each concrete provider egress host,
-then runs `opencode models <provider>` from `/tmp` in the selected
+then runs `opencode models` from `/tmp` in the selected
 language-profile image. This keeps repository OpenCode files out of the check.
 The selected `provider/model` must appear exactly in the output. Missing
 OpenCode binaries, adapter packages, supporting binaries, egress, and catalog
@@ -212,7 +217,9 @@ The corresponding auth file is
 `<state_dir>/opencode/auth.json`. It may contain only the provider named by the
 configuration block. Scrutineer checks this before mounting it and refuses to
 expose a file containing another provider's credential. The state directory
-must have owner-only permissions such as `0700`. When `state_dir` is the only
+must have owner-only permissions such as `0700`. On Windows that check is
+skipped, since Go file modes carry no ACL there, and `auth.json` inherits the
+ACL of its parent directory. When `state_dir` is the only
 credential source, its auth file must already contain the selected provider. A
 provider using `pass_env` may initialise the file on first use.
 `state_dir` and `api_key_env` cannot be combined because
@@ -226,7 +233,7 @@ is deleted after that scan lineage completes. Logs, repository data, and
 session data remain under the ordinary per-scan harness-state mount in both
 cases.
 
-## Harness behaviour
+## Backend behaviour
 
 OpenCode receives `opencode run --format json --auto --model
 provider/model`. Skills are staged at `./.opencode/skill/{name}/SKILL.md`, and a
@@ -244,6 +251,6 @@ visible as raw text.
 
 ## See also
 
-- [Runner setup](../README.md#setup)
+- [Runner setup](running.md#container-runner)
 - [Hardened egress](egress-sidecar.md)
 - [Codex backend](codex.md)

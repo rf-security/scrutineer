@@ -445,6 +445,14 @@ func TestBundledSchemas_compileAndAcceptSamples(t *testing.T) {
 			`{"findings":[]}`,
 		},
 		{
+			"../../skills/poc/schema.json",
+			`{"finding_id":42,"status":"posted","note_id":7,"files":["poc.rs","Cargo.toml"],"commit":"abc123","reason":""}`,
+		},
+		{
+			"../../skills/poc/schema.json",
+			`{"finding_id":42,"status":"not_constructible","note_id":null,"reason":"a length guard blocks the trace"}`,
+		},
+		{
 			"../../skills/variants/schema.json",
 			`{"findings":[{"id":"F1","title":"Variant of finding #42: archive extraction escapes destination",
 			  "severity":"High","confidence":"high","cwe":"CWE-22","location":"pkg/archive/legacy.go:88",
@@ -881,6 +889,9 @@ func TestBundledSchemas_rejectBadShapes(t *testing.T) {
 			  "validation":"checked","prior_art":"Related archive extraction review.",
 			  "discovered_via":"source","rating":"x"}]}`,
 			"/findings/0/prior_art"},
+		{"../../skills/poc/schema.json",
+			`{"finding_id":42,"status":"compiled","reason":""}`,
+			"/status"},
 		{"../../skills/vuln-scan/schema.json",
 			`{"findings":[{"id":"F001","title":"Bad confidence","severity":"High",
 			  "confidence":"maybe","cwe":"CWE-22","location":"pkg/archive/extract.go:88","reachability":"reachable",

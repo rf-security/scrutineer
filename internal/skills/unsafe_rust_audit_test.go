@@ -40,8 +40,8 @@ func TestBundledAuditUnsafeRustMetadata(t *testing.T) {
 	}
 	// The prompt points at $RUST_STD_SRC for std contracts, so every image
 	// that runs the agent must set it.
-	for _, name := range []string{"Dockerfile", "Dockerfile.runner"} {
-		image, err := os.ReadFile(filepath.Join("..", "..", name))
+	for _, name := range []string{"docker/cmd/Dockerfile", "docker/runner/Dockerfile.runner"} {
+		image, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(name)))
 		if err != nil {
 			t.Fatal(err)
 		}

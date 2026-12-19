@@ -64,12 +64,12 @@ The analysis tools (semgrep, bandit, zizmor, betterleaks, darnit, git-pkgs and b
 
 Use `--runtime podman` to run scans under podman instead of docker (see [Podman setup](podman.md#setup)), `--runtime apple` to run scans under Apple's `container` runtime on macOS (see [Apple container setup](apple.md#setup)), `--no-container` to disable containerised execution entirely, or `--runner-image` to specify a different image. To build the runner locally instead of pulling from GHCR (use `podman build` or `container build` instead if you run scans under those runtimes):
 
-    docker build -t scrutineer-runner -f Dockerfile.runner .
+    docker build -t scrutineer-runner -f docker/runner/Dockerfile.runner .
     go run -buildvcs=true ./cmd/scrutineer -skills ./skills --runner-image scrutineer-runner
 
 The runner's bundled Claude Code only moves when a maintainer merges Renovate's update, and Renovate waits until a Claude Code release is seven days old, so a model that needs a newer CLI takes at least a week to become usable. It takes longer on a release binary, whose default runner image only changes with the next scrutineer release. To run a newer Claude Code without falling back to `--no-container`, build the runner from a checkout of the scrutineer version you run and override the `CLAUDE_*_LOCK` build arguments with the Claude Code tag and the SHA-256 of `claude-linux-x64.tar.gz` and `claude-linux-arm64.tar.gz` from that Claude Code release's `SHASUMS256.txt`. Per-ecosystem profile images are cached by a locally built runner's tag alone, so give each version its own tag to have them rebuilt on top of it:
 
-    docker build -t scrutineer-runner:claude-2.1.284 -f Dockerfile.runner --build-arg CLAUDE_AMD64_LOCK=v2.1.284@sha256:<x64 digest> --build-arg CLAUDE_ARM64_LOCK=v2.1.284@sha256:<arm64 digest> .
+    docker build -t scrutineer-runner:claude-2.1.284 -f docker/runner/Dockerfile.runner --build-arg CLAUDE_AMD64_LOCK=v2.1.284@sha256:<x64 digest> --build-arg CLAUDE_ARM64_LOCK=v2.1.284@sha256:<arm64 digest> .
     go run -buildvcs=true ./cmd/scrutineer -skills ./skills --runner-image scrutineer-runner:claude-2.1.284
 
 The staleness check below never flags a locally built runner, so drop `--runner-image` once the published runner carries the Claude Code release you need.

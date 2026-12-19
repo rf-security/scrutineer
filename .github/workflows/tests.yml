@@ -97,7 +97,7 @@ jobs:
         env:
           SCRUTINEER_REQUIRE_BETTERLEAKS: "1"
         run: |
-          betterleaks_version=$(sed -n 's/^ARG BETTERLEAKS_VERSION=//p' Dockerfile.runner)
+          betterleaks_version=$(sed -n 's/^ARG BETTERLEAKS_VERSION=//p' docker/runner/Dockerfile.runner)
           test -n "$betterleaks_version"
           go install -ldflags "-X=github.com/betterleaks/betterleaks/version.Version=$betterleaks_version" "github.com/betterleaks/betterleaks@$betterleaks_version"
           go test ./internal/worker -run '^TestBetterleaksScriptGitFixtureSeverity$' -count=1 -v

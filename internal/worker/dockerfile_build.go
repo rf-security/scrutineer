@@ -26,7 +26,7 @@ import (
 
 // BuildKitImage is the rootless BuildKit image that builds OSS Scanner
 // Dockerfiles. It is pinned by digest like the base images in
-// Dockerfile.runner.
+// docker/runner/Dockerfile.runner.
 const BuildKitImage = "moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585"
 
 const (

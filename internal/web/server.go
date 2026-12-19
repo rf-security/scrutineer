@@ -208,6 +208,11 @@ type Server struct {
 	// The POST same-site and Origin checks still run. Set from
 	// config.AllowRemote.
 	AllowRemote bool
+	// DisableOperatorToken, when true, makes requireOperator pass every
+	// request through without checking the operator token. Defaults to false
+	// (token required). Set from config.RequireOperatorToken: false, for
+	// deployments where a trusted front end already authenticates users.
+	DisableOperatorToken bool
 
 	// resolvePURL and resolvePURLs map Package URLs to source repository URLs
 	// via packages.ecosyste.ms. Field rather than direct call so tests can

@@ -3,18 +3,22 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,36 +37,15 @@ import (
 	"scrutineer/internal/bundledassets"
 	"scrutineer/internal/config"
 	"scrutineer/internal/db"
+	"scrutineer/internal/egressgrant"
 	"scrutineer/internal/interchange"
+	"scrutineer/internal/ossscanner"
 	"scrutineer/internal/queue"
 	"scrutineer/internal/skills"
 	"scrutineer/internal/web"
 	"scrutineer/internal/worker"
 	bundledskills "scrutineer/skills"
 )
-
-// commit is the git SHA scrutineer was built from, injected at build time
-// via -ldflags "-X main.commit=...". Empty in a plain `go build`/`go run`,
-// where buildCommit falls back to the VCS revision in the build info.
-var commit string
-
-// buildCommit reports the commit scrutineer was built from. It prefers the
-// ldflags-injected value (set in the container image build, where .git is excluded
-// from the context so the VCS stamp is unavailable) and otherwise reads the
-// vcs.revision the Go toolchain records during a normal local build.
-func buildCommit() string {
-	if commit != "" {
-		return commit
-	}
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range info.Settings {
-			if s.Key == "vcs.revision" {
-				return s.Value
-			}
-		}
-	}
-	return ""
-}
 
 // skillDirs collects repeated -skills flags.
 type skillDirs []string
@@ -88,7 +71,7 @@ func main() {
 	if handled, err := dispatch(os.Args[1:], os.Stdout); handled {
 		if err != nil {
 			log.Error("command failed", "err", err)
-			os.Exit(1)
+			os.Exit(exitCodeFor(err))
 		}
 		return
 	}
@@ -96,6 +79,16 @@ func main() {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
+}
+
+// exitCodeFor maps a subcommand error to the process exit status. Only the
+// audit's own incomplete result gets a distinct code: a wrapped *exec.ExitError
+// also has an ExitCode method and must not turn a child's status into ours.
+func exitCodeFor(err error) int {
+	if incomplete, ok := errors.AsType[*auditIncompleteError](err); ok {
+		return incomplete.ExitCode()
+	}
+	return 1
 }
 
 // flags holds the merged result of CLI flags and the YAML config file.
@@ -110,6 +103,7 @@ type flags struct {
 	backend               string
 	codexAuthFile         string
 	noContainer           bool
+	modelProxy            bool
 	hostSkills            []string
 	runtime               string
 	selinux               string
@@ -122,6 +116,7 @@ type flags struct {
 	concurrency           int
 	cloneMode             string
 	scanTimeout           time.Duration
+	backendPreflightTTL   time.Duration
 	smokeTimeout          time.Duration
 	maxTurns              int
 	modelBaseURL          string
@@ -129,6 +124,7 @@ type flags struct {
 	metadataDir           string
 	schemaStrict          bool
 	downgradeOnOverage    bool
+	pauseOnOverage        bool
 	recipientsFile        string
 	identityFile          string
 	identityPlugins       pluginNames
@@ -143,10 +139,20 @@ type flags struct {
 	subprojectScope       string
 	monorepoAttribution   bool
 	skillLocal            skillDirs
+	// Keep connection credentials out of command-line arguments.
+	dbDriver string
+	dbDSN    string
+
+	// trustedModelHost is set only by `scrutineer audit`, never by the
+	// server flags or the config file.
+	trustedModelHost string
 
 	// set records which flags were passed on the command line so merge
 	// knows not to let the config file override them.
 	set map[string]bool
+
+	// codexCyberAccessProgram is codex.cyber_access_program (config-only).
+	codexCyberAccessProgram string
 }
 
 // validateFederation refuses a federation salt without a contact:
@@ -271,15 +277,18 @@ func registerFlags(fs *flag.FlagSet, f *flags) {
 	fs.IntVar(&f.concurrency, "concurrency", queue.DefaultWorkerConcurrency, "number of scans to run in parallel")
 	fs.StringVar(&f.cloneMode, "clone", "shallow", "clone depth: shallow (--depth 1) or full")
 	fs.DurationVar(&f.scanTimeout, "scan-timeout", worker.DefaultScanTimeout, "wall-clock limit per scan")
+	fs.DurationVar(&f.backendPreflightTTL, "backend-preflight-ttl", 0, "cache lifetime for live backend probes (0 disables; probes consume model tokens)")
 	fs.DurationVar(&f.smokeTimeout, "runtime-smoke-timeout", defaultRuntimeSmokeTimeout, "timeout for each rootless-podman startup container check (keep-id image remap, SELinux mount probe); raise if first-run image remapping is slow, lower if the image is pre-warmed")
 	fs.IntVar(&f.maxTurns, "max-turns", 0, "claude --max-turns limit (0 = unlimited)")
 	fs.StringVar(&f.modelBaseURL, "model-base-url", "", "custom HTTPS model API base URL for the active backend (HTTP allowed for local development; env fallback: ANTHROPIC_BASE_URL for claude)")
 	fs.StringVar(&f.modelBaseURL, "anthropic-base-url", "", "deprecated alias for -model-base-url")
+	fs.BoolVar(&f.modelProxy, "model-proxy", false, "keep ANTHROPIC_API_KEY on the host: container scans get a per-scan token for a host-side Anthropic API proxy (claude backend with API-key auth only)")
 	fs.StringVar(&f.forkOrg, "fork-org", "", "GitHub org the fork skill forks into and files draft advisories against")
 	fs.StringVar(&f.subprojectScope, "subproject-scope", "hard", "how a subproject-scoped scan stages its workspace: \"hard\" (copy only the sub-folder so build+findings are confined to the sub-package) or \"soft\" (stage the whole clone, sub-path is an advisory hint)")
 	fs.BoolVar(&f.monorepoAttribution, "monorepo-attribution", true, "link packages, advisories, maintainers and disclosure channel to the sub-package they belong to (matched by manifest name) instead of rolling up flat under the repository")
 	fs.BoolVar(&f.schemaStrict, "schema-strict", false, "fail scans whose report.json does not validate against the skill's schema (default: warn and continue)")
 	fs.BoolVar(&f.downgradeOnOverage, "downgrade-on-overage", false, "on a subscription token, fall the model tier back from max/high to the mid tier for new scans while the account is on overage; restores when the window resets")
+	fs.BoolVar(&f.pauseOnOverage, "pause-on-overage", false, "pause model scans when subscription overage is reported; takes precedence over downgrade-on-overage")
 	fs.StringVar(&f.recipientsFile, "recipients-file", "", "age recipients file (public keys) for encrypted export")
 	fs.StringVar(&f.identityFile, "identity-file", "", "age identity file or SSH private key for decrypting imports and federation feeds")
 	fs.Var(&f.identityPlugins, "identity-plugin", "data-less age identity plugin name for decrypting imports and federation feeds (repeatable)")
@@ -323,6 +332,7 @@ func (f *flags) merge(cfg *config.Config) {
 	if cfg.Codex.AuthFile != "" {
 		f.codexAuthFile = cfg.Codex.AuthFile
 	}
+	f.codexCyberAccessProgram = cfg.Codex.CyberAccessProgram
 	if cfg.Runtime != "" && !f.set["runtime"] {
 		f.runtime = cfg.Runtime
 	}
@@ -331,6 +341,9 @@ func (f *flags) merge(cfg *config.Config) {
 	}
 	if cfg.Hardened != nil && !f.set["hardened"] {
 		f.hardened = *cfg.Hardened
+	}
+	if cfg.ModelProxy != nil && !f.set["model-proxy"] {
+		f.modelProxy = *cfg.ModelProxy
 	}
 	// hardened_runtime_only, with the deprecated hardened_rootless_runtime alias.
 	cfgRuntimeOnly := cfg.HardenedRuntimeOnly
@@ -365,6 +378,9 @@ func (f *flags) merge(cfg *config.Config) {
 	if d, _ := config.ParseScanTimeout(cfg.ScanTimeout); d > 0 && !f.set["scan-timeout"] {
 		f.scanTimeout = d
 	}
+	if !f.set["backend-preflight-ttl"] {
+		f.backendPreflightTTL, _ = config.ParseBackendPreflightTTL(cfg.BackendPreflightTTL)
+	}
 	if cfg.MaxTurns > 0 && !f.set["max-turns"] {
 		f.maxTurns = cfg.MaxTurns
 	}
@@ -389,6 +405,9 @@ func (f *flags) merge(cfg *config.Config) {
 	if cfg.DowngradeOnOverage != nil && !f.set["downgrade-on-overage"] {
 		f.downgradeOnOverage = *cfg.DowngradeOnOverage
 	}
+	if cfg.PauseOnOverage != nil && !f.set["pause-on-overage"] {
+		f.pauseOnOverage = *cfg.PauseOnOverage
+	}
 	if cfg.RecipientsFile != "" && !f.set["recipients-file"] {
 		f.recipientsFile = cfg.RecipientsFile
 	}
@@ -404,6 +423,10 @@ func (f *flags) merge(cfg *config.Config) {
 	if cfg.EcosystemsEnrichment != nil && !f.set["ecosystems-enrichment"] {
 		f.ecosystemsEnrichment = *cfg.EcosystemsEnrichment
 	}
+	// Database backend is config-only, so no f.set guard.
+	f.dbDriver = cfg.Database.Driver
+	f.dbDSN = cfg.Database.DSN
+
 	f.mergeFederation(cfg)
 
 	// Seed the model pick list from the active harness's own defaults,
@@ -445,6 +468,26 @@ func applyServerDefaults(srv *web.Server, f *flags, log *slog.Logger) {
 	}
 	srv.SetDefaultModel(f.defaultModel)
 	srv.SetDefaultEffort(f.effort)
+}
+
+// databaseOptions maps the merged config onto db.OpenBackend's Options. For
+// postgres the DSN comes from config verbatim; for sqlite (the default) the
+// DSN is the database file inside the data directory, matching the historical
+// db.Open(dataDir/scrutineer.db) call.
+func (f *flags) databaseOptions() db.Options {
+	if f.dbDriver == "postgres" {
+		return db.Options{Dialect: db.DialectPostgres, DSN: f.dbDSN}
+	}
+	return db.Options{Dialect: db.DialectSQLite, DSN: filepath.Join(f.dataDir, dbFileName)}
+}
+
+// queueDialect selects the goqite backend to match databaseOptions so the
+// queue table lives in the same database as everything else.
+func (f *flags) queueDialect() queue.Dialect {
+	if f.dbDriver == "postgres" {
+		return queue.Postgres
+	}
+	return queue.SQLite
 }
 
 func (f *flags) fullClone() bool { return f.cloneMode == "full" }
@@ -509,16 +552,8 @@ func validateFlags(f *flags) error {
 	if _, err := worker.HarnessByName(f.backend); err != nil {
 		return err
 	}
-	if f.codexAuthFile != "" {
-		if f.backend != "codex" {
-			return fmt.Errorf("codex.auth_file requires backend %q", "codex")
-		}
-		if os.Getenv("CODEX_API_KEY") != "" || os.Getenv("OPENAI_API_KEY") != "" {
-			return errors.New("codex.auth_file cannot be combined with CODEX_API_KEY or OPENAI_API_KEY; unset API keys to prevent accidental credit usage")
-		}
-		if err := worker.ValidateCodexAuthFile(f.codexAuthFile); err != nil {
-			return err
-		}
+	if err := validateCodexFlags(f); err != nil {
+		return err
 	}
 	if err := config.ValidateRuntime(f.runtime); err != nil {
 		return err
@@ -538,7 +573,58 @@ func validateFlags(f *flags) error {
 	if err := validateFederation(f); err != nil {
 		return err
 	}
-	return validateModelBaseURL(f.modelBaseURL)
+	if err := validateModelProxyFlags(f); err != nil {
+		return err
+	}
+	return validateModelBaseURL(f.modelBaseURL, f.trustedModelHost)
+}
+
+// validateCodexFlags checks the config-only codex block: both settings are
+// codex-specific, and the account credential must not be mixed with API keys.
+func validateCodexFlags(f *flags) error {
+	if f.codexCyberAccessProgram != "" {
+		if f.backend != "codex" {
+			return fmt.Errorf("codex.cyber_access_program requires backend %q", "codex")
+		}
+		if err := worker.ValidateCodexCyberAccessProgram(f.codexCyberAccessProgram); err != nil {
+			return err
+		}
+	}
+	if f.codexAuthFile == "" {
+		return nil
+	}
+	if f.backend != "codex" {
+		return fmt.Errorf("codex.auth_file requires backend %q", "codex")
+	}
+	if os.Getenv("CODEX_API_KEY") != "" || os.Getenv("OPENAI_API_KEY") != "" {
+		return errors.New("codex.auth_file cannot be combined with CODEX_API_KEY or OPENAI_API_KEY; unset API keys to prevent accidental credit usage")
+	}
+	return worker.ValidateCodexAuthFile(f.codexAuthFile)
+}
+
+// validateModelProxyFlags refuses a -model-proxy configuration this narrow
+// scope does not support. Only the claude backend with a plain
+// ANTHROPIC_API_KEY is covered: account/OAuth login is out of scope. The
+// containerised runner is also required, since a bare-metal scan has no
+// container to keep the key out of.
+func validateModelProxyFlags(f *flags) error {
+	if !f.modelProxy {
+		return nil
+	}
+	h, err := worker.HarnessByName(f.backend)
+	if err != nil {
+		return err
+	}
+	if _, ok := h.(worker.ClaudeHarness); !ok {
+		return fmt.Errorf("-model-proxy requires the claude backend, got %q", worker.HarnessName(h))
+	}
+	if f.noContainer {
+		return errors.New("-model-proxy requires the containerised runner; remove -no-container")
+	}
+	if os.Getenv("ANTHROPIC_API_KEY") == "" {
+		return errors.New("-model-proxy requires ANTHROPIC_API_KEY; account login via CLAUDE_CODE_OAUTH_TOKEN is not supported by -model-proxy")
+	}
+	return nil
 }
 
 func isLoopbackListenAddr(addr string) bool {
@@ -554,10 +640,13 @@ func isLoopbackListenAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func warnIfNonLoopbackListenAddr(log *slog.Logger, addr string) {
-	if !isLoopbackListenAddr(addr) {
-		log.Warn("scrutineer has no authentication; a non-loopback bind exposes the UI and API to the network", "addr", addr)
+// warnIfNonLoopbackListenAddr stays quiet once allowed_hosts is set, since
+// listing a non-loopback Host is the operator opting in to remote access.
+func warnIfNonLoopbackListenAddr(log *slog.Logger, addr string, allowedHosts []string) {
+	if len(allowedHosts) > 0 || isLoopbackListenAddr(addr) {
+		return
 	}
+	log.Warn("a non-loopback bind exposes the UI and API to the network with the operator token as their only credential", "addr", addr)
 }
 
 func configureBackendEnvironment(f *flags, log *slog.Logger) {
@@ -593,141 +682,92 @@ func configureBackendEnvironment(f *flags, log *slog.Logger) {
 	}
 }
 
-func run(log *slog.Logger) error {
-	f := parseFlags()
+// runnerSetup builds the skill runner and the API base URL skills call back
+// to. run uses setupRunner; tests of the audit command inject a fake.
+type runnerSetup func(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRunner, string, error)
 
-	cfg, err := config.Load(f.configPath)
-	if err != nil {
-		return err
-	}
-	if cfg != nil {
-		log.Info("loaded config", "path", cfgPath(f.configPath))
-	} else {
-		// merge seeds the model pick list from the active harness even
-		// when there is no config file to overlay, so a fresh install has
-		// a working model dropdown; every field-merge below is a no-op on
-		// the zero-value config.
-		cfg = &config.Config{}
-	}
-	f.merge(cfg)
-	if err := f.normalizePaths(); err != nil {
-		return err
-	}
-	// Resolve the Claude environment fallback before validation so flags,
-	// config, and ANTHROPIC_BASE_URL all pass through the same URL policy.
-	configureBackendEnvironment(f, log)
-	if err := validateFlags(f); err != nil {
-		return err
-	}
-	warnIfNonLoopbackListenAddr(log, f.addr)
-	// When --selinux is given explicitly, surface the host's SELinux mode at
-	// startup so the operator can confirm what scrutineer detected (e.g. that an
-	// enforcing host will get the :z relabel, or that --selinux=off on an
-	// enforcing host is about to break file passing).
-	if f.set["selinux"] {
-		log.Info("selinux", "flag", f.selinux, "state", container.HostSELinuxState())
-	}
-	if err := os.MkdirAll(f.dataDir, dataPermSecure); err != nil {
-		return err
-	}
-	_ = os.Chmod(f.dataDir, dataPermSecure)
-	if err := resolveProfilesDir(f, cfg, log); err != nil {
-		return err
-	}
-	// Module-boundary sentinel so go tooling on the parent repo never
-	// walks into cloned scan workspaces under data/work/.
-	_ = os.WriteFile(filepath.Join(f.dataDir, "go.mod"), []byte("module scrutineer/data\n"), dataPermSecure)
+// app is the wired set of components shared by the server and the audit
+// command. newApp builds it without starting anything.
+type app struct {
+	db     *gorm.DB
+	queue  *queue.Queue
+	worker *worker.Worker
+	server *web.Server
+	runner worker.SkillRunner
+}
 
-	gdb, err := db.Open(filepath.Join(f.dataDir, "scrutineer.db"))
+//nolint:maintidx // flat: startup wiring, one guarded step per subsystem
+func newApp(f *flags, cfg *config.Config, log *slog.Logger, setup runnerSetup) (*app, error) {
+	gdb, q, err := openRunQueue(f, cfg, log)
 	if err != nil {
-		return fmt.Errorf("open db: %w", err)
-	}
-	db.BackfillFindings(gdb)
-	db.BackfillFindingRepository(gdb)
-	if err := db.BackfillFindingFingerprints(gdb); err != nil {
-		return fmt.Errorf("backfill finding fingerprints: %w", err)
-	}
-	db.BackfillStatusPriority(gdb)
-	worker.BackfillRepoDiskUsage(gdb, f.dataDir)
-	if err := db.SeedDefaultLabels(gdb); err != nil {
-		return fmt.Errorf("seed labels: %w", err)
-	}
-	if err := db.SweepRunning(gdb); err != nil {
-		return fmt.Errorf("sweep: %w", err)
-	}
-	sqldb, err := gdb.DB()
-	if err != nil {
-		return err
-	}
-
-	// A UI-configured concurrency (Settings page) persists in the DB and
-	// applies on restart, but an explicit --concurrency flag still wins so
-	// the operator who just typed it isn't overridden. Mirrors merge().
-	if !f.set["concurrency"] {
-		if v := db.SettingInt(gdb, db.SettingConcurrency); v > 0 {
-			f.concurrency = v
-		}
-	}
-	enforceCodexAccountAuthConcurrency(f, log)
-
-	q, err := queue.New(sqldb, log, f.concurrency)
-	if err != nil {
-		return fmt.Errorf("queue: %w", err)
-	}
-	if f.codexAuthFile != "" {
-		q.SetMaxConcurrency(codexAccountAuthConcurrency)
+		return nil, err
 	}
 
 	skills.ModelValidator = web.ValidModelPreference
 	skills.ProfileValidator = worker.IsNamedProfile
 	skillsRepoSHA, err := loadSkills(log, gdb, f.dataDir, f.skillLocal, f.skillsRepo, f.skillsRepoToken, f.fullClone())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	retireRemovedSkills(log, gdb)
 	warnUnknownHostSkills(log, gdb, f.hostSkills)
-
-	go func() {
-		if n, err := worker.SyncCNAs(context.Background(), gdb, ""); err != nil {
-			log.Warn("CNA sync failed", "err", err)
-		} else {
-			log.Info("synced CNA list", "count", n)
-		}
-	}()
+	warnEgressPolicySkills(log, gdb, cfg.EgressPolicies, f.hostSkills)
 
 	broker := web.NewBroker()
 
-	runner, apiBase, err := setupRunner(f, cfg, log)
+	runner, apiBase, err := setup(f, cfg, log)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	w := &worker.Worker{
-		DB:                    gdb,
-		Log:                   log,
-		DataDir:               filepath.Join(f.dataDir, "work"),
-		APIBase:               apiBase,
-		ForkOrg:               f.forkOrg,
-		MetadataDir:           f.metadataDir,
-		Runner:                runner,
-		ScanTimeout:           f.scanTimeout,
-		SchemaStrict:          f.schemaStrict,
-		DowngradeOnOverage:    f.downgradeOnOverage,
-		AutoRejectMissedCount: f.autoRejectMissedCount,
-		SubprojectScope:       f.subprojectScope,
-		MonorepoAttribution:   f.monorepoAttribution,
+		DB:                      gdb,
+		Log:                     log,
+		DataDir:                 filepath.Join(f.dataDir, "work"),
+		APIBase:                 apiBase,
+		ForkOrg:                 f.forkOrg,
+		MetadataDir:             f.metadataDir,
+		Runner:                  runner,
+		OSSScannerRegistry:      ossScannerRegistry(cfg),
+		DockerfileBuilder:       ossScannerBuilder(cfg, runner, log),
+		FullClone:               f.fullClone(),
+		SubmoduleCredentialURLs: cfg.SubmoduleCredentialURLs,
+		ScanTimeout:             f.scanTimeout,
+		SchemaStrict:            f.schemaStrict,
+		DowngradeOnOverage:      f.downgradeOnOverage,
+		PauseOnOverage:          f.pauseOnOverage,
+		AutoRejectMissedCount:   f.autoRejectMissedCount,
+		SubprojectScope:         f.subprojectScope,
+		MonorepoAttribution:     f.monorepoAttribution,
 		OnEvent: func(scanID, repoID uint, name, data string) {
 			broker.Publish(web.Event{Name: name, Data: data, ScanID: scanID, RepoID: repoID})
 		},
+	}
+	w.BackendPreflight, err = configuredBackendPreflight(f.backendPreflightTTL)
+	if err != nil {
+		return nil, err
+	}
+	w.CandidateExperiments, err = validateCandidateExperiments(cfg, gdb, w)
+	if err != nil {
+		return nil, err
 	}
 	w.Register(q)
 
 	srv, err := web.New(gdb, q, log, broker, w)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if err := configureOperatorToken(srv, f, log); err != nil {
+		return nil, err
 	}
 	srv.SkillsRepoSHA = skillsRepoSHA
+	srv.ModelProxy = worker.ModelProxyOf(runner)
+	srv.ScanEgressPolicies = slices.Sorted(maps.Keys(cfg.ScanEgressPolicies))
+	srv.AllowedHosts = cfg.AllowedHosts
 	srv.Version = version
+	build := readBuildMetadata()
+	srv.Commit = build.Commit
+	srv.CommitDate = build.CommitDate
 	wireEcosystems(f.ecosystemsEnrichment, w, srv, gdb, log)
 	if h, err := worker.HarnessByName(f.backend); err == nil {
 		srv.Backend = worker.HarnessName(h)
@@ -737,14 +777,37 @@ func run(log *slog.Logger) error {
 	srv.FederationContact = f.federationContact
 	srv.MonorepoAttribution = f.monorepoAttribution
 	srv.VINCE = cfg.VINCE
+	srv.Akrites = cfg.Akrites
+	srv.MaxAgentAPIOpenScansPerRepository = cfg.MaxAgentAPIOpenScansPerRepository
 	srv.FederationPublicFeed = f.federationPublicFeed
 	srv.FederationMembersFeed = f.federationMembersFeed
 	srv.FederationImportFeeds = f.federationImportFeeds
 	srv.FederationPeers = f.federationPeers
 
 	if err := configureEncryption(srv, f, log); err != nil {
+		return nil, err
+	}
+	return &app{db: gdb, queue: q, worker: w, server: srv, runner: runner}, nil
+}
+
+func run(log *slog.Logger) error {
+	f, cfg, err := loadRunConfig(log)
+	if err != nil {
 		return err
 	}
+	a, err := newApp(f, cfg, log, setupRunner)
+	if err != nil {
+		return err
+	}
+	srv, q, runner := a.server, a.queue, a.runner
+
+	go func() {
+		if n, err := worker.SyncCNAs(context.Background(), a.db, ""); err != nil {
+			log.Warn("CNA sync failed", "err", err)
+		} else {
+			log.Info("synced CNA list", "count", n)
+		}
+	}()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -753,6 +816,10 @@ func run(log *slog.Logger) error {
 	go srv.StartScheduler(ctx)
 	go srv.StartRepositoryHealthScorer(ctx)
 	go srv.StartFederation(ctx)
+	go srv.StartAkritesPoller(ctx)
+	if b := a.worker.DockerfileBuilder; b != nil {
+		go b.StartExpiredSweep(ctx, log)
+	}
 
 	httpSrv := &http.Server{Addr: f.addr, Handler: srv.Handler(), ReadHeaderTimeout: shutdownTimeout}
 	go func() {
@@ -773,6 +840,103 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+func loadRunConfig(log *slog.Logger) (*flags, *config.Config, error) {
+	return loadConfigFor(parseFlags(), log)
+}
+
+// loadConfigFor layers the config file under the parsed flags and validates
+// the result. The audit command calls it with its own flags.
+func loadConfigFor(f *flags, log *slog.Logger) (*flags, *config.Config, error) {
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg != nil {
+		log.Info("loaded config", "path", cfgPath(f.configPath))
+	} else {
+		// merge seeds the model pick list from the active harness even
+		// when there is no config file to overlay, so a fresh install has
+		// a working model dropdown; every field-merge below is a no-op on
+		// the zero-value config.
+		cfg = &config.Config{}
+	}
+	f.merge(cfg)
+	if err := f.normalizePaths(); err != nil {
+		return nil, nil, err
+	}
+	// Resolve the Claude environment fallback before validation so flags,
+	// config, and ANTHROPIC_BASE_URL all pass through the same URL policy.
+	configureBackendEnvironment(f, log)
+	if err := validateFlags(f); err != nil {
+		return nil, nil, err
+	}
+	if err := validateEgressPolicies(f, cfg); err != nil {
+		return nil, nil, err
+	}
+	warnIfNonLoopbackListenAddr(log, f.addr, cfg.AllowedHosts)
+	// When --selinux is given explicitly, surface the host's SELinux mode at
+	// startup so the operator can confirm what scrutineer detected (e.g. that an
+	// enforcing host will get the :z relabel, or that --selinux=off on an
+	// enforcing host is about to break file passing).
+	if f.set["selinux"] {
+		log.Info("selinux", "flag", f.selinux, "state", container.HostSELinuxState())
+	}
+	return f, cfg, nil
+}
+
+func openRunQueue(f *flags, cfg *config.Config, log *slog.Logger) (*gorm.DB, *queue.Queue, error) {
+	if err := os.MkdirAll(f.dataDir, dataPermSecure); err != nil {
+		return nil, nil, err
+	}
+	_ = os.Chmod(f.dataDir, dataPermSecure)
+	if err := resolveProfilesDir(f, cfg, log); err != nil {
+		return nil, nil, err
+	}
+	// Module-boundary sentinel so go tooling on the parent repo never
+	// walks into cloned scan workspaces under data/work/.
+	_ = os.WriteFile(filepath.Join(f.dataDir, "go.mod"), []byte("module scrutineer/data\n"), dataPermSecure)
+
+	gdb, err := db.OpenBackend(f.databaseOptions())
+	if err != nil {
+		return nil, nil, fmt.Errorf("open db: %w", err)
+	}
+	db.BackfillFindings(gdb)
+	db.BackfillFindingRepository(gdb)
+	if err := db.BackfillFindingFingerprints(gdb); err != nil {
+		return nil, nil, fmt.Errorf("backfill finding fingerprints: %w", err)
+	}
+	db.BackfillStatusPriority(gdb)
+	worker.BackfillRepoDiskUsage(gdb, f.dataDir)
+	if err := db.SeedDefaultLabels(gdb); err != nil {
+		return nil, nil, fmt.Errorf("seed labels: %w", err)
+	}
+	if err := db.SweepRunning(gdb); err != nil {
+		return nil, nil, fmt.Errorf("sweep: %w", err)
+	}
+	sqldb, err := gdb.DB()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// A UI-configured concurrency (Settings page) persists in the DB and
+	// applies on restart, but an explicit --concurrency flag still wins so
+	// the operator who just typed it isn't overridden. Mirrors merge().
+	if !f.set["concurrency"] {
+		if v := db.SettingInt(gdb, db.SettingConcurrency); v > 0 {
+			f.concurrency = v
+		}
+	}
+	enforceCodexAccountAuthConcurrency(f, log)
+	q, err := queue.New(sqldb, log, f.concurrency, f.queueDialect())
+	if err != nil {
+		return nil, nil, fmt.Errorf("queue: %w", err)
+	}
+	if f.codexAuthFile != "" {
+		q.SetMaxConcurrency(codexAccountAuthConcurrency)
+	}
+	return gdb, q, nil
 }
 
 func configureEncryption(srv *web.Server, f *flags, log *slog.Logger) error {
@@ -801,6 +965,13 @@ func configureEncryption(srv *web.Server, f *flags, log *slog.Logger) error {
 		log.Info("loaded identity plugins", "count", len(ids))
 	}
 	return nil
+}
+
+func configuredBackendPreflight(ttl time.Duration) (*worker.BackendPreflightCache, error) {
+	if ttl == 0 {
+		return nil, nil
+	}
+	return worker.NewBackendPreflightCache(ttl)
 }
 
 // wireEcosystems configures the worker's per-scan cache refresh and the
@@ -923,6 +1094,10 @@ func resolveProfilesDir(f *flags, cfg *config.Config, log *slog.Logger) error {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return fmt.Errorf("stat profiles directory: %w", err)
 	}
+	return materializeBundledProfiles(f, log)
+}
+
+func materializeBundledProfiles(f *flags, log *slog.Logger) error {
 	dir, hash, err := bundledassets.Materialize(bundledprofiles.FS, f.dataDir, "bundled-profiles")
 	if err != nil {
 		return fmt.Errorf("materialize bundled profiles: %w", err)
@@ -957,6 +1132,24 @@ func hashPath(s string) string {
 // -runtime-smoke-timeout.
 const defaultRuntimeSmokeTimeout = 5 * time.Minute
 
+// warnRuntimeCaveats logs the runtime limitations an operator should know
+// about before the first scan. It only logs; nothing here refuses a runtime.
+func warnRuntimeCaveats(rt worker.ContainerRuntime, f *flags, log *slog.Logger) {
+	if rt.Bin == "apple" {
+		log.Warn("Apple container runtime support is experimental", "version", rt.Version)
+		if f.hardened {
+			log.Info("Apple hardened mode: per-container VM boundary substitutes for " +
+				"--security-opt no-new-privileges (not exposed by Apple's CLI); the " +
+				"per-scan --internal network is verified fail-closed before each scan")
+		}
+	}
+	// Older podman lacks the host-gateway alias the egress path needs; warn
+	// rather than fail since the hardened path verifies reachability per-scan.
+	if !rt.HostGatewaySupported() {
+		log.Warn("podman may be too old for host-gateway egress; upgrade to >= 4.7", "version", rt.Version)
+	}
+}
+
 // setupRunner picks the SkillRunner implementation for the run loop:
 // ContainerRunner (docker, podman, or Apple's container) when a container runtime is in use,
 // LocalClaude otherwise, and a HostSplitRunner over both when host_skills sends
@@ -986,6 +1179,7 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 		if len(f.hostSkills) > 0 {
 			log.Warn("host_skills has no effect with --no-container (every skill already runs on the host)")
 		}
+		warnPackageRepositoriesIgnored(cfg, log)
 		log.Info("--no-container set, using local runner (no isolation)")
 		return local, hostBase, nil
 	}
@@ -996,22 +1190,10 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 		}
 		return nil, "", fmt.Errorf("%s not available: install and start it, or pass --no-container to run without containerisation (no isolation)", f.runtime)
 	}
-	if err := worker.HardeningSupportError(rt, f.hardenedRuntimeOnly); err != nil {
+	if err := worker.HardeningSupportError(rt, f.hardened, f.hardenedRuntimeOnly); err != nil {
 		return nil, "", err
 	}
-	if rt.Bin == "apple" {
-		log.Warn("Apple container runtime support is experimental", "version", rt.Version)
-		if f.hardened {
-			log.Info("Apple hardened mode: per-container VM boundary substitutes for " +
-				"--security-opt no-new-privileges (not exposed by Apple's CLI); the " +
-				"per-scan --internal network is verified fail-closed before each scan")
-		}
-	}
-	// Older podman lacks the host-gateway alias the egress path needs; warn
-	// rather than fail since the hardened path verifies reachability per-scan.
-	if !rt.HostGatewaySupported() {
-		log.Warn("podman may be too old for host-gateway egress; upgrade to >= 4.7", "version", rt.Version)
-	}
+	warnRuntimeCaveats(rt, f, log)
 	// Rootless podman needs an adequate /etc/subuid range for --userns=keep-id;
 	// smoke-test it once so a misconfiguration is one clear error here rather
 	// than a cryptic bind-mount failure on every scan. The first such run also
@@ -1038,6 +1220,16 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 		return nil, "", fmt.Errorf("--selinux=%s: %w", f.selinux, err)
 	}
 	gwIP, apiHost, err := resolveScanNetworking(rt, f, log)
+	if err != nil {
+		return nil, "", err
+	}
+	scanConfigDir := scanConfigRoot(f.dataDir)
+	removeScanConfigRoot(scanConfigDir, log)
+	policies, err := egressPolicyGrants(cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	scanPolicies, err := scanEgressPolicyGrants(cfg)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1070,7 +1262,7 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 	// the egress proxy as a per-scan sidecar. Resolve it before the in-process
 	// host proxy so the latter can be skipped when the sidecar is in charge.
 	if f.hardened {
-		egress, err = resolveEgressSidecar(rt, f, allow, token, log)
+		egress, err = resolveEgressSidecar(rt, f, allow, token, log, len(policies) > 0 || len(scanPolicies) > 0)
 		if err != nil {
 			return nil, "", err
 		}
@@ -1102,6 +1294,10 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 	// Skills inside the container reach the host via the runtime's host endpoint,
 	// which the egress proxy rewrites to 127.0.0.1 when dialing the app.
 	apiBase := "http://" + net.JoinHostPort(apiHost, addrPort(f.addr)) + "/api"
+	packageEnv, packageConfigDir, err := packageRepositorySettings(cfg, f.dataDir, log)
+	if err != nil {
+		return nil, "", fmt.Errorf("package_repositories: %w", err)
+	}
 	runner := worker.ContainerRunner{
 		Image:               f.runnerImage,
 		Effort:              f.effort,
@@ -1124,11 +1320,57 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 			ContainerHost: apiHost,
 			Log:           log,
 		},
-		OpencodeProviders: opencodeProviders,
-		OpencodeReadiness: worker.NewOpencodeReadinessCache(),
-		CodexAccountAuth:  worker.NewCodexAccountAuth(f.codexAuthFile),
+		EgressPolicies:     policies,
+		ScanEgressPolicies: scanPolicies,
+		PackageEnv:         packageEnv,
+		PackageConfigDir:   packageConfigDir,
+		MavenRepository:    mavenRepository(cfg),
+		ScanConfigRoot:     scanConfigDir,
+		OpencodeProviders:  opencodeProviders,
+		OpencodeReadiness:  worker.NewOpencodeReadinessCache(),
+		CodexAccountAuth:   worker.NewCodexAccountAuth(f.codexAuthFile),
+
+		CodexCyberAccessProgram: f.codexCyberAccessProgram,
+	}
+	if err := applyModelProxy(f, log, apiHost, &runner); err != nil {
+		return nil, "", err
 	}
 	return splitHostSkills(f, runner, local, hostBase, log), apiBase, nil
+}
+
+// setupModelProxy builds the host-side Anthropic API proxy for -model-proxy:
+// each scan gets a short-lived token instead of the real ANTHROPIC_API_KEY, so
+// a hostile scan container never sees it. See docs/model-proxy.md.
+// validateModelProxyFlags has already confirmed ANTHROPIC_API_KEY is set and
+// the backend is claude; this only builds the proxy itself.
+func setupModelProxy(f *flags, log *slog.Logger) (*worker.ModelProxy, error) {
+	mp, err := worker.NewModelProxy(f.modelBaseURL, os.Getenv("ANTHROPIC_API_KEY"), log)
+	if err != nil {
+		return nil, fmt.Errorf("model proxy: %w", err)
+	}
+	upstream := baseURLHost(f.modelBaseURL)
+	if upstream == "" {
+		upstream = "api.anthropic.com"
+	}
+	log.Info("model proxy enabled, keeping ANTHROPIC_API_KEY off scan containers", "upstream_host", upstream)
+	return mp, nil
+}
+
+// applyModelProxy sets ModelProxy and ModelProxyURL on runner when
+// -model-proxy is set, isolating setupRunner's model-proxy branch (and its
+// nested error check) from setupRunner's own cognitive complexity budget.
+// A no-op when the flag is unset.
+func applyModelProxy(f *flags, log *slog.Logger, apiHost string, runner *worker.ContainerRunner) error {
+	if !f.modelProxy {
+		return nil
+	}
+	mp, err := setupModelProxy(f, log)
+	if err != nil {
+		return err
+	}
+	runner.ModelProxy = mp
+	runner.ModelProxyURL = "http://" + net.JoinHostPort(apiHost, addrPort(f.addr)) + worker.ModelProxyPathPrefix
+	return nil
 }
 
 // enforceCodexAccountAuthConcurrency starts the queue at the same one-slot
@@ -1218,6 +1460,173 @@ func warnUnknownHostSkills(log *slog.Logger, gdb *gorm.DB, names []string) {
 	}
 }
 
+const maxCandidatePromptBytes = 256 << 10
+
+// validateCandidateExperiments resolves candidate_experiments against the
+// loaded skills, the model pick list and the runner. The runner and
+// host_skills are fixed for the life of the process, so a config change needs
+// a restart, and dispatch then cancels queued candidates whose fingerprint
+// moved.
+func validateCandidateExperiments(cfg *config.Config, gdb *gorm.DB, w *worker.Worker) (map[string]worker.CandidateExperiment, error) {
+	if len(cfg.CandidateExperiments) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]worker.CandidateExperiment, len(cfg.CandidateExperiments))
+	for _, name := range slices.Sorted(maps.Keys(cfg.CandidateExperiments)) {
+		exp, err := resolveCandidateExperiment(gdb, w, name, cfg.CandidateExperiments[name])
+		if err != nil {
+			return nil, err
+		}
+		out[name] = exp
+	}
+	return out, nil
+}
+
+func resolveCandidateExperiment(gdb *gorm.DB, w *worker.Worker, name string, c config.CandidateExperiment) (worker.CandidateExperiment, error) {
+	var sk db.Skill
+	err := gdb.Select("output_kind").Where("name = ? AND active = ?", c.Skill, true).First(&sk).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.skill: no active skill %q", name, c.Skill)
+	}
+	if err != nil {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.skill: %w", name, err)
+	}
+	if sk.OutputKind != "findings" {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.skill: %q has output_kind %q, only findings skills can be trialled", name, c.Skill, sk.OutputKind)
+	}
+	if c.Model != "" && !web.ValidModel(c.Model) {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.model: %q is not a model id from the pick list", name, c.Model)
+	}
+	// Host execution can read the operator token and reach the API with it.
+	if err := w.ValidateExplorationRunner(c.Skill); err != nil {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s: requires a container runner", name)
+	}
+	prompt, err := readCandidatePrompt(c.PromptFile)
+	if err != nil {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.prompt_file: %w", name, err)
+	}
+	exp := worker.CandidateExperiment{
+		Name:        name,
+		Skill:       c.Skill,
+		SampleOneIn: c.SampleOneIn,
+		Model:       c.Model,
+		Effort:      c.Effort,
+		MaxCostUSD:  c.MaxCostUSD,
+		Prompt:      prompt,
+	}
+	if prompt != "" {
+		sum := sha256.Sum256([]byte(prompt))
+		exp.PromptSHA256 = hex.EncodeToString(sum[:])
+	}
+	exp.ConfigSHA256 = worker.CandidateConfigSHA256(exp)
+	return exp, nil
+}
+
+// readCandidatePrompt reads a replacement SKILL.md body. Frontmatter is
+// refused because it would let the file change allowed-tools, output_kind or
+// the schema, which stay those of the Skill row.
+func readCandidatePrompt(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxCandidatePromptBytes {
+		return "", fmt.Errorf("%s is %d bytes, the limit is %d", path, len(b), maxCandidatePromptBytes)
+	}
+	if strings.TrimSpace(string(b)) == "" {
+		return "", fmt.Errorf("%s is empty", path)
+	}
+	if bytes.HasPrefix(b, []byte("---")) {
+		return "", fmt.Errorf("%s starts with frontmatter, only a SKILL.md body is accepted", path)
+	}
+	return string(b), nil
+}
+
+// validateEgressPolicies refuses per-skill and per-scan egress grants that
+// nothing would enforce. Grants are only sound on the per-scan --internal
+// network that --hardened creates. --no-container has no container to confine.
+func validateEgressPolicies(f *flags, cfg *config.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	for _, key := range []struct {
+		name string
+		set  bool
+	}{
+		{"egress_policies", len(cfg.EgressPolicies) > 0},
+		{"scan_egress_policies", len(cfg.ScanEgressPolicies) > 0},
+	} {
+		if !key.set {
+			continue
+		}
+		if f.noContainer {
+			return fmt.Errorf("%s cannot be enforced with --no-container (no container to confine)", key.name)
+		}
+		if !f.hardened {
+			return fmt.Errorf("%s require --hardened so grants are enforced on an isolated network", key.name)
+		}
+	}
+	return nil
+}
+
+// egressPolicyGrants converts the validated config policies into the worker's
+// per-skill grants.
+func egressPolicyGrants(cfg *config.Config) (map[string][]egressgrant.Grant, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	return policyGrants("egress_policies", cfg.EgressPolicies)
+}
+
+// scanEgressPolicyGrants converts the validated scan_egress_policies into the
+// worker's per-scan grants, keyed by policy name.
+func scanEgressPolicyGrants(cfg *config.Config) (map[string][]egressgrant.Grant, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	return policyGrants("scan_egress_policies", cfg.ScanEgressPolicies)
+}
+
+func policyGrants(key string, policies map[string]config.EgressPolicy) (map[string][]egressgrant.Grant, error) {
+	if len(policies) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]egressgrant.Grant, len(policies))
+	for name, policy := range policies {
+		grants, err := egressgrant.Parse(policy.Allow)
+		if err != nil {
+			return nil, fmt.Errorf("%s.%s.allow: %w", key, name, err)
+		}
+		out[name] = grants
+	}
+	return out, nil
+}
+
+// warnEgressPolicySkills flags egress_policies entries that can never apply: a
+// skill that does not exist (a typo silently leaves it without egress) or one
+// listed in host_skills, which runs on the host and ignores policies.
+func warnEgressPolicySkills(log *slog.Logger, gdb *gorm.DB, policies map[string]config.EgressPolicy, hostSkills []string) {
+	if len(policies) == 0 {
+		return
+	}
+	var active []string
+	if err := gdb.Model(&db.Skill{}).Where("active = ?", true).Pluck("name", &active).Error; err != nil {
+		log.Warn("egress_policies check failed", "err", err)
+		return
+	}
+	for name := range policies {
+		switch {
+		case slices.Contains(hostSkills, name):
+			log.Warn("egress_policies names a host_skills skill; host skills run on the host and ignore policies", "skill", name)
+		case !slices.Contains(active, name):
+			log.Warn("egress_policies names no active skill", "skill", name)
+		}
+	}
+}
+
 func loadOpencodeProviders(h worker.Harness, providers map[string]config.OpencodeProvider, configPath string) (map[string]worker.OpencodeProviderConfig, error) {
 	if worker.HarnessName(h) != "opencode" || len(providers) == 0 {
 		return nil, nil
@@ -1244,6 +1653,12 @@ func loadOpencodeProviders(h worker.Harness, providers map[string]config.Opencod
 				return nil, fmt.Errorf("read opencode.providers.%s.config_file: %w", id, err)
 			}
 			configContent = string(content)
+		}
+		if provider.APIKeyEnv != "" {
+			configContent, err = worker.OpencodeConfigWithAPIKey(configContent, id)
+			if err != nil {
+				return nil, fmt.Errorf("opencode.providers.%s: %w", id, err)
+			}
 		}
 		var hostPort string
 		if provider.HostPort > 0 {
@@ -1337,7 +1752,7 @@ func resolveScanNetworking(rt worker.ContainerRuntime, f *flags, log *slog.Logge
 // default-network host gateway the sidecar dials to reach the loopback-bound
 // host skill API. Docker Engine, rootful podman, and Apple keep the in-process
 // proxy and return the zero value.
-func resolveEgressSidecar(rt worker.ContainerRuntime, f *flags, allow []string, token string, log *slog.Logger) (worker.EgressSidecarConfig, error) {
+func resolveEgressSidecar(rt worker.ContainerRuntime, f *flags, allow []string, token string, log *slog.Logger, hasPolicies bool) (worker.EgressSidecarConfig, error) {
 	if !rt.NeedsEgressSidecar() {
 		return worker.EgressSidecarConfig{}, nil
 	}
@@ -1345,7 +1760,11 @@ func resolveEgressSidecar(rt worker.ContainerRuntime, f *flags, allow []string, 
 	// requires, rather than letting every hardened scan fail with a cryptic error.
 	smokeCtx, cancel := context.WithTimeout(context.Background(), f.smokeTimeout)
 	defer cancel()
-	if err := worker.VerifyProxyBinary(smokeCtx, rt, f.runnerImage); err != nil {
+	var extraCaps []string
+	if hasPolicies {
+		extraCaps = []string{worker.ProxyCapabilityEgressPortGrants}
+	}
+	if err := worker.VerifyProxyBinary(smokeCtx, rt, f.runnerImage, extraCaps...); err != nil {
 		return worker.EgressSidecarConfig{}, err
 	}
 	// The sidecar reaches the host skill API over its egress leg through the
@@ -1383,12 +1802,18 @@ func buildEgressAllow(harnessHosts []string, hardened bool, cfg *config.Config, 
 	if hardened {
 		allow = append(allow, worker.HardenedEgressAllow...)
 		if cfg != nil && len(cfg.EgressAllow) > 0 {
-			log.Warn("ignoring egress_allow config entries under --hardened", "count", len(cfg.EgressAllow))
+			log.Warn("ignoring egress_allow config entries under --hardened; grant a skill host:port pairs with egress_policies instead (docs/egress-policies.md)", "count", len(cfg.EgressAllow))
 		}
 	} else {
 		allow = append(allow, worker.DefaultEgressAllow...)
 		if cfg != nil {
 			allow = append(allow, cfg.EgressAllow...)
+			allow = append(allow, cfg.PackageRepositories.Hosts()...)
+		}
+	}
+	if hardened && cfg != nil {
+		if grants := cfg.PackageRepositories.HostPorts(); len(grants) > 0 {
+			log.Info("package repository hosts are not added under --hardened; grant these host:port pairs with egress_policies or scan_egress_policies", "grants", grants)
 		}
 	}
 	if h := baseURLHost(modelBaseURL); h != "" {
@@ -1396,6 +1821,65 @@ func buildEgressAllow(harnessHosts []string, hardened bool, cfg *config.Config, 
 		log.Info("added model base URL host to egress allowlist", "host", h)
 	}
 	return allow
+}
+
+func warnPackageRepositoriesIgnored(cfg *config.Config, log *slog.Logger) {
+	if cfg != nil && len(cfg.PackageRepositories.Resolve()) > 0 {
+		log.Warn("package_repositories applies only to container scans and has no effect with --no-container")
+	}
+}
+
+// scanConfigRoot is the absolute directory for per-scan generated config. It
+// must be absolute because it becomes a bind mount source, which the container
+// runtime reads as a named volume otherwise.
+func scanConfigRoot(dataDir string) string {
+	root, err := filepath.Abs(filepath.Join(dataDir, "scan-config"))
+	if err != nil {
+		return ""
+	}
+	return root
+}
+
+// removeScanConfigRoot deletes per-scan config left behind by a process that
+// was killed mid-scan, since each directory holds a proxy credential. An empty
+// root is skipped because the runner then falls back to the system temp dir.
+func removeScanConfigRoot(root string, log *slog.Logger) {
+	if root == "" {
+		return
+	}
+	if err := os.RemoveAll(root); err != nil {
+		log.Warn("stale scan config sweep failed", "err", err)
+	}
+}
+
+// mavenRepository returns the configured maven repository URL, or "" when
+// there is none.
+func mavenRepository(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.PackageRepositories.Resolve()["maven"]
+}
+
+// packageRepositorySettings builds the container package manager settings
+// from cfg, writing any config files under dataDir. It returns no settings
+// when none are configured.
+func packageRepositorySettings(cfg *config.Config, dataDir string, log *slog.Logger) ([]string, string, error) {
+	if cfg == nil {
+		return nil, "", nil
+	}
+	repos := cfg.PackageRepositories.Resolve()
+	if len(repos) == 0 {
+		return nil, "", nil
+	}
+	log.Info("package repositories configured", "ecosystems", slices.Sorted(maps.Keys(repos)))
+	// The directory becomes a bind mount source, which the container runtime
+	// reads as a named volume unless the path is absolute.
+	configDir, err := filepath.Abs(filepath.Join(dataDir, "package-repositories"))
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve package repositories dir: %w", err)
+	}
+	return worker.PackageRepositorySettings(configDir, repos)
 }
 
 func baseURLHost(raw string) string {
@@ -1411,8 +1895,9 @@ func baseURLHost(raw string) string {
 
 // validateModelBaseURL requires transport encryption for remote model APIs.
 // Loopback and the container host-gateway alias remain available over HTTP for
-// local model/proxy development.
-func validateModelBaseURL(raw string) error {
+// local model/proxy development. trustedHost names one extra host (a model
+// proxy on a private container network) that may be reached over plain http.
+func validateModelBaseURL(raw, trustedHost string) error {
 	if raw == "" {
 		return nil
 	}
@@ -1421,7 +1906,8 @@ func validateModelBaseURL(raw string) error {
 		return fmt.Errorf("model base URL must be an absolute URL")
 	}
 	if strings.EqualFold(u.Scheme, "https") ||
-		(strings.EqualFold(u.Scheme, "http") && localModelHost(u.Hostname())) {
+		(strings.EqualFold(u.Scheme, "http") &&
+			(localModelHost(u.Hostname()) || (trustedHost != "" && strings.EqualFold(u.Hostname(), trustedHost)))) {
 		return nil
 	}
 	return fmt.Errorf("model base URL must use https (http is allowed only for local development)")
@@ -1445,7 +1931,8 @@ func cfgPath(flagValue string) string {
 }
 
 // loadRecipients parses a flat text file of public keys (one per line,
-// '#' comments). Both age X25519 and SSH public keys are accepted. A
+// '#' comments). Age X25519, age post-quantum and SSH public keys are
+// accepted, though post-quantum keys cannot share a file with the others. A
 // configured file that yields zero recipients is treated as an error: the
 // operator asked for encrypted export, so silently loading nothing would
 // only surface later as a confusing 400 at request time. The path is assumed
@@ -1457,6 +1944,7 @@ func loadRecipients(path string) ([]age.Recipient, error) {
 	}
 	defer func() { _ = f.Close() }()
 	var out []age.Recipient
+	postQuantum := 0
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -1466,8 +1954,11 @@ func loadRecipients(path string) ([]age.Recipient, error) {
 		var r age.Recipient
 		var perr error
 		switch {
+		case strings.HasPrefix(line, "age1pq1"):
+			r, perr = age.ParseHybridRecipient(line)
+			postQuantum++
 		case strings.HasPrefix(line, "age1"):
-			r, perr = age.ParseX25519Recipient(line)
+			r, perr = age.ParseX25519Recipient(line) //nolint:staticcheck // existing recipient files hold X25519 keys
 		case strings.HasPrefix(line, "ssh-"):
 			// An agessh recipient keeps no handle on its key, and the feed's
 			// rotation check needs one to notice a membership change, so it is
@@ -1478,7 +1969,7 @@ func loadRecipients(path string) ([]age.Recipient, error) {
 			if err != nil {
 				return nil, err
 			}
-			if r, perr = agessh.ParseRecipient(line); perr == nil {
+			if r, perr = agessh.ParseRecipient(line); perr == nil { //nolint:staticcheck // existing recipient files hold SSH keys
 				r = interchange.Recipient{Recipient: r, Key: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pk)))}
 			}
 		default:
@@ -1494,6 +1985,10 @@ func loadRecipients(path string) ([]age.Recipient, error) {
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no recipients found in %s (expected one age or SSH public key per line)", path)
+	}
+	// age refuses this mix at encryption time, which would fail every export.
+	if postQuantum != 0 && postQuantum != len(out) {
+		return nil, fmt.Errorf("%s mixes post-quantum (age1pq1) recipients with X25519 or SSH ones; age cannot encrypt to both", path)
 	}
 	return out, nil
 }
@@ -1648,4 +2143,48 @@ func defaultPromptPassphrase(keyPath string) ([]byte, error) {
 		return nil, fmt.Errorf("read passphrase: %w", err)
 	}
 	return pass, nil
+}
+
+// ossScannerBuilder sweeps build residue here, before this process starts any
+// build of its own.
+func ossScannerBuilder(cfg *config.Config, runner worker.SkillRunner, log *slog.Logger) *worker.DockerfileBuilder {
+	if cfg == nil || cfg.OSSScannerBuild == nil || !*cfg.OSSScannerBuild || ossScannerRegistry(cfg) == "" {
+		return nil
+	}
+	if split, ok := runner.(worker.HostSplitRunner); ok {
+		runner = split.Container
+	}
+	cr, ok := runner.(worker.ContainerRunner)
+	if !ok {
+		log.Warn("oss_scanner_build needs scans to run in containers; the Dockerfile stays build guidance only")
+		return nil
+	}
+	b := &worker.DockerfileBuilder{
+		Runtime:        cr.Runtime,
+		RunnerImage:    cmp.Or(cr.Image, worker.DefaultRunnerImage),
+		SELinuxRelabel: cr.SELinuxRelabel,
+	}
+	if err := b.SupportError(); err != nil {
+		log.Warn("oss_scanner_build is off; the Dockerfile stays build guidance only", "reason", err)
+		return nil
+	}
+	if removed, err := worker.SweepOrphanDockerfileBuilds(cr.Runtime); err != nil {
+		log.Warn("orphan Dockerfile build sweep failed", "err", err)
+	} else if removed > 0 {
+		log.Info("removed orphan Dockerfile build containers and networks", "count", removed)
+	}
+	log.Info("oss_scanner_build on: verify scans build the OSS Scanner Dockerfile in rootless BuildKit")
+	return b
+}
+
+// ossScannerRegistry returns the registry URL the worker looks projects up in,
+// or "" when oss_scanner is switched off.
+func ossScannerRegistry(cfg *config.Config) string {
+	if cfg != nil && cfg.OSSScanner != nil && !*cfg.OSSScanner {
+		return ""
+	}
+	if cfg != nil && cfg.OSSScannerRegistry != "" {
+		return cfg.OSSScannerRegistry
+	}
+	return ossscanner.DefaultRegistryURL
 }

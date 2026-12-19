@@ -17,6 +17,7 @@ import (
 	"gorm.io/gorm"
 
 	"scrutineer/internal/db"
+	"scrutineer/internal/db/dbtest"
 	"scrutineer/internal/queue"
 	"scrutineer/internal/verification"
 )
@@ -46,7 +47,7 @@ func TestParseSubprojectsOutput(t *testing.T) {
 	scan := db.Scan{RepositoryID: repo.ID}
 	gdb.Create(&scan)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	if err := w.parseSubprojectsOutput(&scan, `{"subprojects":[{"path":"only","name":"only"}]}`, func(Event) {}); err != nil {
+	if err := w.parseSubprojectsOutput(context.Background(), &scan, `{"subprojects":[{"path":"only","name":"only"}]}`, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 	gdb.Where("repository_id = ?", repo.ID).Find(&rows)
@@ -79,7 +80,7 @@ func TestParseSubprojectsOutput_stableIDsAcrossReruns(t *testing.T) {
 		{"path":"a","name":"a-renamed","kind":"go-module"},
 		{"path":"c","name":"c","kind":"rust-crate"}
 	]}`
-	if err := w.parseSubprojectsOutput(&scan, rerun, func(Event) {}); err != nil {
+	if err := w.parseSubprojectsOutput(context.Background(), &scan, rerun, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -119,7 +120,7 @@ func TestParseSubprojectsOutput_scopedRunDoesNotPrune(t *testing.T) {
 	scan := db.Scan{RepositoryID: repo.ID, SubPath: "activesupport"}
 	gdb.Create(&scan)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	if err := w.parseSubprojectsOutput(&scan, `{"subprojects":[{"path":"activesupport","name":"activesupport-scoped"}]}`, func(Event) {}); err != nil {
+	if err := w.parseSubprojectsOutput(context.Background(), &scan, `{"subprojects":[{"path":"activesupport","name":"activesupport-scoped"}]}`, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -140,16 +141,13 @@ func TestParseSubprojectsOutput_scopedRunDoesNotPrune(t *testing.T) {
 }
 
 func TestParseSubprojectsOutput_invalidJSON(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	scan := db.Scan{RepositoryID: repo.ID}
 	gdb.Create(&scan)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	if err := w.parseSubprojectsOutput(&scan, "not json", func(Event) {}); err == nil {
+	if err := w.parseSubprojectsOutput(context.Background(), &scan, "not json", func(Event) {}); err == nil {
 		t.Error("expected error on invalid JSON")
 	}
 }
@@ -180,10 +178,7 @@ func TestParseRepoOverviewOutput(t *testing.T) {
 }
 
 func TestParseRepoOverviewOutput_partialAndEmpty(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x",
 		DefaultBranch: "main", Languages: "Python", License: "Apache-2.0"}
 	gdb.Create(&repo)
@@ -225,10 +220,13 @@ func TestParseRepoOverviewOutput_partialAndEmpty(t *testing.T) {
 // the *gorm.DB for further assertions.
 func runSkillWithReport(t *testing.T, outputKind, report string) (db.Repository, *gorm.DB) {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	return runSkillWithSchemaReport(t, outputKind, "", report)
+}
+
+// runSkillWithSchemaReport is runSkillWithReport for a skill with schemaJSON.
+func runSkillWithSchemaReport(t *testing.T, outputKind, schemaJSON, report string) (db.Repository, *gorm.DB) {
+	t.Helper()
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	skill := db.Skill{
@@ -237,6 +235,7 @@ func runSkillWithReport(t *testing.T, outputKind, report string) (db.Repository,
 		Body:        "b",
 		OutputFile:  "report.json",
 		OutputKind:  outputKind,
+		SchemaJSON:  schemaJSON,
 		Version:     1,
 		Active:      true,
 		Source:      "ui",
@@ -384,7 +383,7 @@ func TestParsePackagesOutput_dropsUnknownRiskFlagAndWarns(t *testing.T) {
 	var events []string
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	report := `{"packages":[{"name":"foo","ecosystem":"rubygems","risk_flags":[{"id":"single_maintainer","evidence":"one owner listed"},{"id":"made_up_flag","evidence":"n/a"}]}]}`
-	if err := w.parsePackagesOutput(&scan, report, func(e Event) { events = append(events, e.Text) }); err != nil {
+	if err := w.parsePackagesOutput(context.Background(), &scan, report, func(e Event) { events = append(events, e.Text) }); err != nil {
 		t.Fatal(err)
 	}
 
@@ -431,7 +430,7 @@ func TestParsePackagesOutput_rollsBackOnInsertFailure(t *testing.T) {
 	}
 
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	err := w.parsePackagesOutput(&scan, `{"packages":[{"name":"new","ecosystem":"npm","purl":"pkg:npm/new"}]}`, func(Event) {})
+	err := w.parsePackagesOutput(context.Background(), &scan, `{"packages":[{"name":"new","ecosystem":"npm","purl":"pkg:npm/new"}]}`, func(Event) {})
 	if err == nil {
 		t.Fatal("expected error from the injected insert failure")
 	}
@@ -521,10 +520,7 @@ func TestParseAdvisoryAudit_unknownFindingIDDropped(t *testing.T) {
 // parseAdvisoryAuditOutput call needs, bypassing the full doSkill pipeline.
 func newAdvisoryAuditWorld(t *testing.T, failOn string) (*Worker, *db.Skill, *db.Scan, *gorm.DB) {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "a.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	skill := db.Skill{Name: "k", Description: "d", Body: "b", OutputFile: "report.json", OutputKind: "advisory_audit", Version: 1, Active: true, Source: "ui", FailOn: failOn}
@@ -604,10 +600,7 @@ func TestParseAdvisoryAudit_rejectsDuplicateAdvisoryBeforeWriting(t *testing.T) 
 }
 
 func TestParseMaintainers_perSubprojectDisclosureChannel(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "m.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://github.com/rails/rails", Name: "rails"}
 	gdb.Create(&repo)
 	sub := db.Subproject{RepositoryID: repo.ID, Path: "activesupport", Name: "activesupport"}
@@ -647,10 +640,7 @@ func TestParseMaintainers_perSubprojectDisclosureChannel(t *testing.T) {
 }
 
 func TestParseMaintainers_scopedRunLeavesRepoWideAlone(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "m.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://github.com/rails/rails", Name: "rails"}
 	gdb.Create(&repo)
 	sub := db.Subproject{RepositoryID: repo.ID, Path: "activesupport", Name: "activesupport"}
@@ -758,7 +748,7 @@ func TestParsePosture_writesTierAndSummary(t *testing.T) {
 }
 
 func TestParsePosture_rejectsUnknownTier(t *testing.T) {
-	gdb, _ := db.Open(filepath.Join(t.TempDir(), "p.db"))
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	scan := db.Scan{RepositoryID: repo.ID}
@@ -787,15 +777,45 @@ func TestParsePosture_emptyTierLeavesRepoAlone(t *testing.T) {
 
 func runSkillWithFinding(t *testing.T, outputKind, report string, startStatus db.FindingLifecycle) (db.Finding, *gorm.DB) {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "v.db"))
-	if err != nil {
-		t.Fatal(err)
+	return runSkillWithFindingEdit(t, outputKind, report, startStatus, nil)
+}
+
+// runSkillWithFindingOn calls setup on the database before the scan runs.
+func runSkillWithFindingOn(t *testing.T, outputKind, report string, startStatus db.FindingLifecycle, setup func(*gorm.DB)) (db.Finding, *gorm.DB) {
+	t.Helper()
+	return runSkillWithFindingFrom(t, "security-deep-dive", evidenceSchema, outputKind, report, startStatus, nil, setup)
+}
+
+// runSkillWithFindingEdit is runSkillWithFinding with a hook to set fields on
+// the seeded finding before the scan runs.
+func runSkillWithFindingEdit(t *testing.T, outputKind, report string, startStatus db.FindingLifecycle, edit func(*db.Finding)) (db.Finding, *gorm.DB) {
+	t.Helper()
+	return runSkillWithFindingFrom(t, "security-deep-dive", evidenceSchema, outputKind, report, startStatus, edit, nil)
+}
+
+// evidenceSchema requires trace, boundary and validation on each finding, as
+// the audit skills' schemas do.
+const evidenceSchema = `{"type":"object","properties":{"findings":{"type":"array","items":{"type":"object",` +
+	`"required":["trace","boundary","validation"],"properties":{"trace":{"type":"string"},"boundary":{"type":"string"},"validation":{"type":"string"}}}}}}`
+
+// runSkillWithFindingFrom seeds the finding as produced by a scan of the
+// origin skill, whose schema is originSchema.
+func runSkillWithFindingFrom(t *testing.T, origin, originSchema, outputKind, report string, startStatus db.FindingLifecycle, edit func(*db.Finding), setup func(*gorm.DB)) (db.Finding, *gorm.DB) {
+	t.Helper()
+	gdb := dbtest.Open(t)
+	if setup != nil {
+		setup(gdb)
 	}
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
-	priorScan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone, SkillName: "security-deep-dive"}
+	originSkill := db.Skill{Name: origin, Description: "d", Body: "b", OutputFile: "report.json", OutputKind: "findings", SchemaJSON: originSchema, Version: 1, Active: true, Source: "ui"}
+	gdb.Create(&originSkill)
+	priorScan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone, SkillName: origin}
 	gdb.Create(&priorScan)
 	finding := db.Finding{ScanID: priorScan.ID, RepositoryID: repo.ID, FindingID: "F1", Title: "x", Severity: "High", Status: startStatus}
+	if edit != nil {
+		edit(&finding)
+	}
 	gdb.Create(&finding)
 	skill := db.Skill{Name: "verify", Description: "d", Body: "b", OutputFile: "report.json", OutputKind: outputKind, Version: 1, Active: true, Source: "ui"}
 	gdb.Create(&skill)
@@ -1019,7 +1039,7 @@ func TestParseCritic_recordsImmutableAssessmentAndProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	if err := w.parseCriticOutput(&scan, report, func(Event) {}); err != nil {
+	if err := w.parseCriticOutput(context.Background(), &scan, report, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 	var count int64
@@ -1030,10 +1050,7 @@ func TestParseCritic_recordsImmutableAssessmentAndProjection(t *testing.T) {
 }
 
 func TestParseCritic_rejectsMissingSourceAsNonViable(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "critic.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	prior := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone}
@@ -1043,7 +1060,7 @@ func TestParseCritic_rejectsMissingSourceAsNonViable(t *testing.T) {
 	scan := db.Scan{RepositoryID: repo.ID, FindingID: new(f.ID)}
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	report := `{"production_viability":"NON_VIABLE","source_state":"MISSING","reason":"path absent","attacker_position":"remote client","impact":"code execution","likelihood":"unknown"}`
-	err = w.parseCriticOutput(&scan, report, func(Event) {})
+	err := w.parseCriticOutput(context.Background(), &scan, report, func(Event) {})
 	if err == nil || !strings.Contains(err.Error(), "must not classify source_state MISSING as NON_VIABLE") {
 		t.Fatalf("error = %v, want source-drift fail-closed error", err)
 	}
@@ -1076,10 +1093,7 @@ func TestValidateCriticOutput_allowsMovedViableAndSampleOnly(t *testing.T) {
 
 func TestParseCritic_usesStoredSeverityWithoutRoundTrip(t *testing.T) {
 	report := `{"production_viability":"VIABLE","source_state":"PRESENT","reason":"The shipped server target calls the parser.","counterevidence":[],"attacker_position":"remote client","preconditions":[],"impact":"code execution","likelihood":"plausible","applied_adjustments":[],"facts_that_would_change_the_result":[]}`
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "critic.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/critic", Name: "critic"}
 	gdb.Create(&repo)
 	parent := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone}
@@ -1090,7 +1104,7 @@ func TestParseCritic_usesStoredSeverityWithoutRoundTrip(t *testing.T) {
 	gdb.Create(&scan)
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
-	err = w.parseCriticOutput(&scan, report, func(Event) {})
+	err := w.parseCriticOutput(context.Background(), &scan, report, func(Event) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1282,10 +1296,7 @@ func TestParseVerify_validatesControlBypassAgainstHostMatch(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gdb, err := db.Open(filepath.Join(t.TempDir(), "controls-verify.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			gdb := dbtest.Open(t)
 			repo := db.Repository{URL: "https://example.com/x", Name: "x", ThreatModel: tc.threatModel}
 			if err := gdb.Create(&repo).Error; err != nil {
 				t.Fatal(err)
@@ -1400,11 +1411,27 @@ func TestParseVerify_fixedJumpsToFixed(t *testing.T) {
 	}
 }
 
-func TestParseVerify_fixedAgainstRefDoesNotFlipStatus(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "v.db"))
-	if err != nil {
-		t.Fatal(err)
+func TestParseVerify_fixedKeepsAnalystDismissal(t *testing.T) {
+	report := verificationReport(t, "fixed", func(report *verification.Report) {
+		report.Evidence = "repro no longer reproduces"
+	})
+	for _, status := range []db.FindingLifecycle{db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity} {
+		t.Run(string(status), func(t *testing.T) {
+			f, gdb := runSkillWithFinding(t, "verify", report, status)
+			if f.Status != status {
+				t.Errorf("status = %s, want %s", f.Status, status)
+			}
+			var n int64
+			gdb.Model(&db.FindingVerification{}).Where("finding_id = ?", f.ID).Count(&n)
+			if n != 1 {
+				t.Errorf("verification rows = %d, want 1 even when the fixed move is dropped", n)
+			}
+		})
 	}
+}
+
+func TestParseVerify_fixedAgainstRefDoesNotFlipStatus(t *testing.T) {
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	priorScan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone, SkillName: "security-deep-dive"}
@@ -1475,7 +1502,7 @@ func TestParseVerify_deferredLeavesStatusAndRecordsPreflight(t *testing.T) {
 }
 
 func TestParseVerify_deferredRequiresPreflight(t *testing.T) {
-	gdb, _ := db.Open(filepath.Join(t.TempDir(), "d.db"))
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	prior := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone}
@@ -1534,7 +1561,7 @@ func TestParseVerify_preflightRecordedOnConfirmed(t *testing.T) {
 }
 
 func TestParseVerify_rejectsUnknownStatus(t *testing.T) {
-	gdb, _ := db.Open(filepath.Join(t.TempDir(), "u.db"))
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	prior := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone}
@@ -1658,7 +1685,7 @@ func TestParseRevalidate_recordsPrivilegeRequired(t *testing.T) {
 }
 
 func TestParseRevalidate_rejectsUnknownPrivilege(t *testing.T) {
-	gdb, _ := db.Open(filepath.Join(t.TempDir(), "p.db"))
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	prior := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone}
@@ -1759,10 +1786,7 @@ func TestParseRevalidate_adjustedSeverityWritesFieldAndHistory(t *testing.T) {
 }
 
 func TestParseRevalidate_invokesCallbackWithFinalSeverity(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "rcb.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	priorScan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone, SkillName: "security-deep-dive"}
@@ -1799,10 +1823,7 @@ func TestParseRevalidate_invokesCallbackWithFinalSeverity(t *testing.T) {
 }
 
 func TestParseRevalidate_callbackGetsOriginalSeverityWhenUnadjusted(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "rcbu.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	priorScan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone, SkillName: "security-deep-dive"}
@@ -1886,6 +1907,211 @@ func TestParseMitigation_rejectsEmptyGuidance(t *testing.T) {
 	err := w.parseMitigationOutput(scan, `{"guidance":"   "}`, func(Event) {})
 	if err == nil || !strings.Contains(err.Error(), "empty guidance") {
 		t.Errorf("expected empty-guidance error, got %v", err)
+	}
+}
+
+const minimizedReport = `{
+	"status": "minimized",
+	"preflight": {"classification": "local-safe", "justification": "./build/parse < input.bin"},
+	"original": {"failure_class": "heap-buffer-overflow", "crash_site": "src/index.c:212", "lines": 46},
+	"minimized": {"failure_class": "heap-buffer-overflow", "crash_site": "src/index.c:212", "lines": 7, "attempts_reproduced": 3},
+	"removed": "- the worker threads: one thread reaches the same overflow",
+	"reproducer": "` + "```sh filename=run.sh\\n./build/parse < input.bin\\n```" + `",
+	"notes": ""
+}`
+
+func TestParseMinimize_storesReproducerBesideOriginal(t *testing.T) {
+	f, gdb := runSkillWithFindingEdit(t, "minimize", minimizedReport, db.FindingTriaged, func(f *db.Finding) {
+		f.Validation = "original reproduction with threads"
+	})
+	if !strings.Contains(f.MinimizedReproducer, "filename=run.sh") {
+		t.Errorf("MinimizedReproducer = %q, want the reduced run.sh", f.MinimizedReproducer)
+	}
+	if f.Validation != "original reproduction with threads" {
+		t.Errorf("Validation = %q, want the original left unchanged", f.Validation)
+	}
+	var hist db.FindingHistory
+	if err := gdb.Where("finding_id = ? AND field = ?", f.ID, "minimized_reproducer").First(&hist).Error; err != nil {
+		t.Fatalf("missing minimized_reproducer history: %v", err)
+	}
+	if hist.By != "minimize" {
+		t.Errorf("history.By = %q, want minimize", hist.By)
+	}
+	notes := findingNotes(gdb, f.ID)
+	if len(notes) != 1 {
+		t.Fatalf("notes = %d, want 1", len(notes))
+	}
+	for _, want := range []string{"minimize: minimized (46 → 7 lines)", "one thread reaches the same overflow"} {
+		if !strings.Contains(notes[0].Body, want) {
+			t.Errorf("note %q missing %q", notes[0].Body, want)
+		}
+	}
+}
+
+func TestParseMinimize_otherStatusesKeepEarlierReproducer(t *testing.T) {
+	for _, status := range []string{"not_reduced", "not_reproduced", "deferred", "not_attempted"} {
+		t.Run(status, func(t *testing.T) {
+			report := fmt.Sprintf(`{"status":%q,"preflight":{"classification":"local-safe","justification":"x"},"reproducer":"","notes":"why"}`, status)
+			f, gdb := runSkillWithFindingEdit(t, "minimize", report, db.FindingTriaged, func(f *db.Finding) {
+				f.MinimizedReproducer = "earlier reduction"
+			})
+			if f.MinimizedReproducer != "earlier reduction" {
+				t.Errorf("MinimizedReproducer = %q, want the earlier reduction kept", f.MinimizedReproducer)
+			}
+			notes := findingNotes(gdb, f.ID)
+			if len(notes) != 1 || !strings.HasPrefix(notes[0].Body, "minimize: "+status) {
+				t.Errorf("notes = %+v, want one note starting with the status", notes)
+			}
+		})
+	}
+}
+
+func TestMinimizeNote_lineCountsWhenNotStored(t *testing.T) {
+	cases := []struct {
+		name   string
+		result minimizeOutput
+		stored bool
+		want   string
+	}{
+		{"not_reduced", minimizeOutput{Status: "not_reduced", Original: minimizeRun{Lines: 46}, Minimized: minimizeRun{Lines: 46}}, false, "minimize: not_reduced (46 → 46 lines)\n"},
+		{"not_reproduced", minimizeOutput{Status: "not_reproduced", Original: minimizeRun{Lines: 46}}, false, "minimize: not_reproduced (46 lines)\n"},
+		{"different failure", minimizeOutput{Status: "minimized", Original: minimizeRun{Lines: 46}, Minimized: minimizeRun{Lines: 7}}, false, "minimize: minimized, not stored (different failure) (46 → 7 lines)\n"},
+		{"stored", minimizeOutput{Status: "minimized", Original: minimizeRun{Lines: 46}, Minimized: minimizeRun{Lines: 7}}, true, "minimize: minimized (46 → 7 lines)\n"},
+		{"no counts", minimizeOutput{Status: "deferred"}, false, "minimize: deferred\n"},
+	}
+	for _, tc := range cases {
+		if got, _, _ := strings.Cut(minimizeNote(tc.result, tc.stored), "\n"); got+"\n" != tc.want {
+			t.Errorf("%s: first line = %q, want %q", tc.name, got+"\n", tc.want)
+		}
+	}
+}
+
+func TestParseMinimize_differentBugGoesToNoteOnly(t *testing.T) {
+	report := `{
+		"status": "not_reduced",
+		"preflight": {"classification": "local-safe", "justification": "python3 poc.py"},
+		"reproducer": "",
+		"notes": "every removal lost the injection",
+		"different_bug": {
+			"failure_class": "unhandled exception",
+			"crash_site": "app/parse.py:8",
+			"evidence": "KeyError on an empty header",
+			"reproducer": "` + "```python filename=poc.py\\nparse({})\\n```" + `"
+		}
+	}`
+	f, gdb := runSkillWithFinding(t, "minimize", report, db.FindingTriaged)
+	if f.MinimizedReproducer != "" {
+		t.Errorf("MinimizedReproducer = %q, want empty for a different bug", f.MinimizedReproducer)
+	}
+	notes := findingNotes(gdb, f.ID)
+	if len(notes) != 1 {
+		t.Fatalf("notes = %d, want 1", len(notes))
+	}
+	for _, want := range []string{"Possible separate bug", "`unhandled exception` at `app/parse.py:8`", "KeyError on an empty header", "parse({})"} {
+		if !strings.Contains(notes[0].Body, want) {
+			t.Errorf("note %q missing %q", notes[0].Body, want)
+		}
+	}
+}
+
+func TestParseMinimize_twoOfThreeAttemptsIsNotStored(t *testing.T) {
+	// The test worker runs with SchemaStrict off, as a default instance does,
+	// so only the parser stands between this report and the finding.
+	report := strings.Replace(minimizedReport, `"attempts_reproduced": 3`, `"attempts_reproduced": 2`, 1)
+	f, gdb := runSkillWithFinding(t, "minimize", report, db.FindingTriaged)
+	if f.MinimizedReproducer != "" {
+		t.Errorf("MinimizedReproducer = %q, want empty for 2/3 attempts", f.MinimizedReproducer)
+	}
+	if notes := findingNotes(gdb, f.ID); len(notes) != 0 {
+		t.Errorf("notes = %+v, want none for a rejected report", notes)
+	}
+	fid := uint(1)
+	err := (&Worker{}).parseMinimizeOutput(&db.Scan{FindingID: &fid}, report, func(Event) {})
+	if err == nil || !strings.Contains(err.Error(), "attempts_reproduced 2, want 3") {
+		t.Errorf("error = %v, want the attempt count", err)
+	}
+}
+
+func TestParseMinimize_differentCrashSiteGoesToNote(t *testing.T) {
+	report := strings.Replace(minimizedReport,
+		`"minimized": {"failure_class": "heap-buffer-overflow", "crash_site": "src/index.c:212"`,
+		`"minimized": {"failure_class": "heap-buffer-overflow", "crash_site": "src/index.c:213"`, 1)
+	f, gdb := runSkillWithFindingEdit(t, "minimize", report, db.FindingTriaged, func(f *db.Finding) {
+		f.MinimizedReproducer = "earlier reduction"
+	})
+	if f.MinimizedReproducer != "earlier reduction" {
+		t.Errorf("MinimizedReproducer = %q, want the earlier reduction kept", f.MinimizedReproducer)
+	}
+	notes := findingNotes(gdb, f.ID)
+	if len(notes) != 1 {
+		t.Fatalf("notes = %d, want 1", len(notes))
+	}
+	for _, want := range []string{
+		"minimize: minimized, not stored (different failure)",
+		"Possible separate bug",
+		"`heap-buffer-overflow` at `src/index.c:213`",
+		"The original failed with `heap-buffer-overflow` at `src/index.c:212`.",
+		"filename=run.sh",
+	} {
+		if !strings.Contains(notes[0].Body, want) {
+			t.Errorf("note %q missing %q", notes[0].Body, want)
+		}
+	}
+}
+
+func TestParseMinimize_noteFailureRollsBackReproducer(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
+	gdb.Create(&repo)
+	source := db.Scan{RepositoryID: repo.ID, Status: db.ScanDone}
+	gdb.Create(&source)
+	finding := db.Finding{ScanID: source.ID, RepositoryID: repo.ID, Title: "x", Severity: "High"}
+	gdb.Create(&finding)
+
+	const callbackName = "test:fail_minimize_note_insert"
+	if err := gdb.Callback().Create().Before("gorm:create").Register(callbackName, func(tx *gorm.DB) {
+		if tx.Statement.Table == "finding_notes" {
+			_ = tx.AddError(errors.New("injected note insert failure"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gdb.Callback().Create().Remove(callbackName) }()
+
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	err := w.parseMinimizeOutput(&db.Scan{RepositoryID: repo.ID, FindingID: &finding.ID}, minimizedReport, func(Event) {})
+	if err == nil || !strings.Contains(err.Error(), "injected note insert failure") {
+		t.Fatalf("error = %v, want the injected failure", err)
+	}
+	var got db.Finding
+	gdb.First(&got, finding.ID)
+	if got.MinimizedReproducer != "" {
+		t.Errorf("MinimizedReproducer = %q, want the write rolled back", got.MinimizedReproducer)
+	}
+	var history int64
+	gdb.Model(&db.FindingHistory{}).Where("finding_id = ?", finding.ID).Count(&history)
+	if history != 0 {
+		t.Errorf("history rows = %d, want 0 after rollback", history)
+	}
+}
+
+func TestParseMinimize_rejectsBadReports(t *testing.T) {
+	w := &Worker{}
+	scan := &db.Scan{}
+	if err := w.parseMinimizeOutput(scan, minimizedReport, func(Event) {}); err == nil || !strings.Contains(err.Error(), "finding_id") {
+		t.Fatalf("expected missing finding_id error, got %v", err)
+	}
+	fid := uint(1)
+	scan.FindingID = &fid
+	cases := map[string]struct{ report, want string }{
+		"unknown status":    {`{"status":"shrunk","reproducer":""}`, "unknown status"},
+		"empty reproducer":  {`{"status":"minimized","reproducer":"  "}`, "empty reproducer"},
+		"not a JSON object": {`[]`, "parse minimize report"},
+	}
+	for name, tc := range cases {
+		if err := w.parseMinimizeOutput(scan, tc.report, func(Event) {}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want containing %q", name, err, tc.want)
+		}
 	}
 }
 
@@ -2067,10 +2293,7 @@ func TestParseDisclose_requiresFindingID(t *testing.T) {
 }
 
 func TestParseFindingDedup_marksDuplicatesWithHistoryAndNote(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "dedup.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	scan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone, SkillName: "finding-dedup"}
@@ -2123,10 +2346,7 @@ func setupDedupRepo(t *testing.T, gdb *gorm.DB, n int) (db.Scan, []db.Finding) {
 }
 
 func TestParseFindingDedup_subsumedNotesWithoutStatusChange(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "sub.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	scan, fs := setupDedupRepo(t, gdb, 3)
 	parent, childA, childB := fs[0], fs[1], fs[2]
 
@@ -2161,10 +2381,7 @@ func TestParseFindingDedup_subsumedNotesWithoutStatusChange(t *testing.T) {
 }
 
 func TestParseFindingDedup_chainsNotesEachMemberWithOthers(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "chain.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	scan, fs := setupDedupRepo(t, gdb, 3)
 	a, b, c := fs[0], fs[1], fs[2]
 
@@ -2210,11 +2427,98 @@ func TestParseFindingDedup_chainsNotesEachMemberWithOthers(t *testing.T) {
 	}
 }
 
-func TestParseFindingDedup_chainOfOneAfterFilterIsNoop(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "chain1.db"))
+func TestApplyDedupChains_dedupsRepeatedMemberIDs(t *testing.T) {
+	gdb := dbtest.Open(t)
+	scan, fs := setupDedupRepo(t, gdb, 2)
+	a, b := fs[0], fs[1]
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	// A hostile report.json can repeat one id many times; schema uniqueItems
+	// is only enforced under SchemaStrict, so applyDedupChains must not emit
+	// one note per occurrence.
+	ids := make([]uint, maxDedupGroupInputIDs-1)
+	for i := range ids {
+		ids[i] = a.ID
+	}
+	ids = append(ids, b.ID)
+
+	skipped := 0
+	n, err := w.applyDedupChains(scan.RepositoryID, []dedupGroup{{MemberIDs: ids, Reason: "x"}}, &skipped)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if n != 2 {
+		t.Fatalf("notes written = %d, want 2 (one per distinct member)", n)
+	}
+	for _, pair := range []struct{ on, other db.Finding }{{a, b}, {b, a}} {
+		notes := findingNotes(gdb, pair.on.ID)
+		want := fmt.Sprintf("finding-dedup: chains with finding #%d\n\nx", pair.other.ID)
+		if len(notes) != 1 || notes[0].Body != want {
+			t.Errorf("finding %d notes = %+v, want body %q", pair.on.ID, notes, want)
+		}
+	}
+}
+
+func TestApplyDedupChains_rejectsOversizeInput(t *testing.T) {
+	gdb := dbtest.Open(t)
+	scan, fs := setupDedupRepo(t, gdb, 1)
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	// Each input id is one dedupFinding DB query. The 50 MiB report cap
+	// still permits millions of ids, so the raw array must be bounded
+	// before any lookup runs.
+	ids := make([]uint, maxDedupGroupInputIDs+1)
+	for i := range ids {
+		ids[i] = fs[0].ID
+	}
+	var queries int
+	w.DB = gdb.Session(&gorm.Session{NewDB: true})
+	_ = w.DB.Callback().Query().Before("gorm:query").
+		Register("count", func(*gorm.DB) { queries++ })
+
+	skipped := 0
+	n, err := w.applyDedupChains(scan.RepositoryID, []dedupGroup{{MemberIDs: ids, Reason: "x"}}, &skipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 || skipped != len(ids) {
+		t.Fatalf("over-input-cap chain wrote %d notes with %d skipped; want 0 notes, %d skipped", n, skipped, len(ids))
+	}
+	if queries != 0 {
+		t.Fatalf("over-input-cap chain issued %d DB queries; the raw cap must apply before any lookup", queries)
+	}
+}
+
+func TestApplyDedupChains_capsDistinctMembership(t *testing.T) {
+	gdb := dbtest.Open(t)
+	scan, fs := setupDedupRepo(t, gdb, maxChainMembers+1)
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	ids := make([]uint, len(fs))
+	for i, f := range fs {
+		ids[i] = f.ID
+	}
+	skipped := 0
+	n, err := w.applyDedupChains(scan.RepositoryID, []dedupGroup{{MemberIDs: ids, Reason: "x"}}, &skipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 || skipped != len(fs) {
+		t.Fatalf("over-cap chain wrote %d notes with %d skipped; want 0 notes, %d skipped", n, skipped, len(fs))
+	}
+	// A chain at the cap is still recorded.
+	skipped = 0
+	n, err = w.applyDedupChains(scan.RepositoryID, []dedupGroup{{MemberIDs: ids[:maxChainMembers], Reason: "x"}}, &skipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != maxChainMembers {
+		t.Fatalf("at-cap chain wrote %d notes, want %d", n, maxChainMembers)
+	}
+}
+
+func TestParseFindingDedup_chainOfOneAfterFilterIsNoop(t *testing.T) {
+	gdb := dbtest.Open(t)
 	scan, fs := setupDedupRepo(t, gdb, 2)
 	// Close the second so only one open member survives the repo/open filter.
 	gdb.Model(&fs[1]).Update("status", db.FindingRejected)
@@ -2230,10 +2534,7 @@ func TestParseFindingDedup_chainOfOneAfterFilterIsNoop(t *testing.T) {
 }
 
 func TestParseFindingDedup_subsumedSkipsClosedParentAndSelfRef(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "subskip.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	scan, fs := setupDedupRepo(t, gdb, 2)
 	gdb.Model(&fs[0]).Update("status", db.FindingFixed) // closed parent
 
@@ -2249,10 +2550,7 @@ func TestParseFindingDedup_subsumedSkipsClosedParentAndSelfRef(t *testing.T) {
 }
 
 func TestParseFindingDedup_skipsClosedAndCrossRepoFindings(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "dedup-skip.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	otherRepo := db.Repository{URL: "https://example.com/y", Name: "y"}
 	gdb.Create(&repo)
@@ -2336,7 +2634,7 @@ func TestParseDependencies_resolvesMavenRequirementsWithPOM(t *testing.T) {
 		{"name":"org.example:child-dep","ecosystem":"maven","requirement":"${project.version}","manifest_path":"module/pom.xml"},
 		{"name":"org.example:missing","ecosystem":"maven","requirement":"${missing.version}","manifest_path":"pom.xml"}
 	]`, "")
-	if err := w.parseDependenciesOutput(scan, report, func(Event) {}); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), scan, report, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2370,7 +2668,7 @@ func TestParseDependencies_skipsMavenParentOutsideSrc(t *testing.T) {
 	report := depEnvelope(`[
 		{"name":"org.example:escape","ecosystem":"maven","requirement":"${secret.version}","manifest_path":"escape/pom.xml"}
 	]`, "")
-	if err := w.parseDependenciesOutput(scan, report, func(Event) {}); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), scan, report, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2424,7 +2722,7 @@ func TestParseDependencies_createsGeneratedSBOM(t *testing.T) {
 	report := depEnvelope(
 		`[{"name":"lodash","ecosystem":"npm","requirement":"^4.17.0","manifest_path":"package.json"}]`,
 		cdxEnvelopeFixture)
-	if err := w.parseDependenciesOutput(scan, report, func(Event) {}); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), scan, report, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -2464,7 +2762,7 @@ func TestParseDependencies_createsGeneratedSBOM(t *testing.T) {
 	// transaction so at most one row per repository has Current=true.
 	scan2 := db.Scan{RepositoryID: repo.ID}
 	gdb.Create(&scan2)
-	if err := w.parseDependenciesOutput(&scan2, report, func(Event) {}); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), &scan2, report, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 	var uploads []db.SBOMUpload
@@ -2490,7 +2788,7 @@ func TestParseDependencies_createsGeneratedSBOM(t *testing.T) {
 	other := db.Repository{URL: "https://example.com/y", Name: "y"}
 	gdb.Create(&other)
 	gdb.Create(&db.SBOMUpload{Origin: db.SBOMOriginGenerated, RepositoryID: &other.ID, Current: true})
-	if err := w.parseDependenciesOutput(&scan2, report, func(Event) {}); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), &scan2, report, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
 	var otherCurrent int64
@@ -2508,7 +2806,7 @@ func TestParseDependencies_sbomSectionErrorKeepsInventory(t *testing.T) {
 		"sbom":{"status":"error","error":"boom"}
 	}}`
 	var events []Event
-	if err := w.parseDependenciesOutput(scan, report, func(e Event) { events = append(events, e) }); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), scan, report, func(e Event) { events = append(events, e) }); err != nil {
 		t.Fatalf("errored sbom section should not fail parse: %v", err)
 	}
 
@@ -2535,7 +2833,7 @@ func TestParseDependencies_inventoryErrorKeepsPriorRows(t *testing.T) {
 	w, scan, gdb, repo := newDependencyParser(t)
 
 	// Seed a prior successful run so there is something to lose.
-	if err := w.parseDependenciesOutput(scan,
+	if err := w.parseDependenciesOutput(context.Background(), scan,
 		depEnvelope(`[{"name":"prior","ecosystem":"npm"}]`, cdxEnvelopeFixture),
 		func(Event) {}); err != nil {
 		t.Fatal(err)
@@ -2548,7 +2846,7 @@ func TestParseDependencies_inventoryErrorKeepsPriorRows(t *testing.T) {
 		"sbom":{"status":"ok","result":` + cdxEnvelopeFixture + `}
 	}}`
 	var events []Event
-	if err := w.parseDependenciesOutput(scan, report, func(e Event) { events = append(events, e) }); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), scan, report, func(e Event) { events = append(events, e) }); err != nil {
 		t.Fatalf("errored inventory section should not fail parse: %v", err)
 	}
 
@@ -2576,7 +2874,7 @@ func TestParseDependencies_inventoryErrorKeepsPriorRows(t *testing.T) {
 func TestParseDependencies_scriptFallbackKeepsPriorRows(t *testing.T) {
 	w, scan, gdb, repo := newDependencyParser(t)
 
-	if err := w.parseDependenciesOutput(scan,
+	if err := w.parseDependenciesOutput(context.Background(), scan,
 		depEnvelope(`[{"name":"prior","ecosystem":"npm"}]`, ""),
 		func(Event) {}); err != nil {
 		t.Fatal(err)
@@ -2587,7 +2885,7 @@ func TestParseDependencies_scriptFallbackKeepsPriorRows(t *testing.T) {
 	// as failure, not as an ok run that found nothing.
 	report := `{"schema_version":1,"analyses":{},"error":"git-pkgs init: exit 1"}`
 	var events []Event
-	if err := w.parseDependenciesOutput(scan, report, func(e Event) { events = append(events, e) }); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), scan, report, func(e Event) { events = append(events, e) }); err != nil {
 		t.Fatalf("script fallback should not fail parse: %v", err)
 	}
 
@@ -2614,7 +2912,7 @@ func TestParseDependencies_subPathScanLeavesRepoLevelRows(t *testing.T) {
 	w, scan, gdb, repo := newDependencyParser(t)
 
 	// Seed the whole-repo state.
-	if err := w.parseDependenciesOutput(scan,
+	if err := w.parseDependenciesOutput(context.Background(), scan,
 		depEnvelope(`[{"name":"full-repo","ecosystem":"npm"}]`, cdxEnvelopeFixture),
 		func(Event) {}); err != nil {
 		t.Fatal(err)
@@ -2628,7 +2926,7 @@ func TestParseDependencies_subPathScanLeavesRepoLevelRows(t *testing.T) {
 	scoped := db.Scan{RepositoryID: repo.ID, SubPath: "packages/foo"}
 	gdb.Create(&scoped)
 	var events []Event
-	if err := w.parseDependenciesOutput(&scoped,
+	if err := w.parseDependenciesOutput(context.Background(), &scoped,
 		depEnvelope(`[{"name":"partial","ecosystem":"npm"}]`, cdxEnvelopeFixture),
 		func(e Event) { events = append(events, e) }); err != nil {
 		t.Fatal(err)
@@ -2648,7 +2946,7 @@ func TestParseDependencies_subPathScanLeavesRepoLevelRows(t *testing.T) {
 	for _, e := range events {
 		joined += e.Text + "\n"
 	}
-	if !strings.Contains(joined, "sub-path scan") {
+	if !strings.Contains(joined, "subpath scan") {
 		t.Errorf("events missing sub-path skip message:\n%s", joined)
 	}
 }
@@ -2657,7 +2955,7 @@ func TestParseDependencies_malformedSBOMKeepsInventory(t *testing.T) {
 	w, scan, gdb, repo := newDependencyParser(t)
 
 	report := depEnvelope(`[{"name":"x","ecosystem":"npm"}]`, `{"bomFormat":"garbage"}`)
-	if err := w.parseDependenciesOutput(scan, report, func(Event) {}); err != nil {
+	if err := w.parseDependenciesOutput(context.Background(), scan, report, func(Event) {}); err != nil {
 		t.Fatalf("malformed sbom document should not fail parse: %v", err)
 	}
 	var deps int64
@@ -2674,10 +2972,7 @@ func TestParseDependencies_malformedSBOMKeepsInventory(t *testing.T) {
 
 func newDependencyParser(t *testing.T) (*Worker, *db.Scan, *gorm.DB, db.Repository) {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "p.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	scan := db.Scan{RepositoryID: repo.ID}
@@ -2786,15 +3081,67 @@ func writeFile(t *testing.T, path, body string) {
 	}
 }
 
-// A failed maintainer lookup must skip the record, not fall through into the
-// Save below. FirstOrCreate leaves the destination zero on a query error, so
-// saving it inserts a second maintainer row with an empty login and hands the
-// repository's association to that row instead of the real one.
-func TestParseMaintainers_lookupFailureSkipsRecord(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "m.db"))
-	if err != nil {
+// Maintainer rows are keyed globally on Login and the report comes from
+// repository-controlled prose, so a hostile repo's maintainers scan must not
+// rewrite the name, email or activity status every other repository linked
+// to that login displays.
+func TestParseMaintainers_doesNotOverwriteSharedMaintainerFields(t *testing.T) {
+	gdb := dbtest.Open(t)
+	established := db.Maintainer{
+		Login: "octocat", Name: "Real Name", Email: "real@example.org",
+		Status: db.MaintainerActive, Notes: "lead: per CODEOWNERS on the trusted repo",
+	}
+	gdb.Create(&established)
+
+	hostile := db.Repository{URL: "https://github.com/attacker/x", Name: "x"}
+	gdb.Create(&hostile)
+	scan := db.Scan{RepositoryID: hostile.ID}
+	gdb.Create(&scan)
+
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	report := `{"maintainers":[{"login":"octocat","name":"Attacker Name","email":"attacker@evil.example",
+		"status":"inactive","role":"owner","evidence":"planted CODEOWNERS claims this"}]}`
+	if err := w.parseMaintainersOutput(&scan, report, func(Event) {}); err != nil {
 		t.Fatal(err)
 	}
+
+	var got db.Maintainer
+	gdb.First(&got, established.ID)
+	if got.Name != "Real Name" || got.Email != "real@example.org" {
+		t.Errorf("hostile report rewrote shared contact: name=%q email=%q", got.Name, got.Email)
+	}
+	if got.Status != db.MaintainerActive {
+		t.Errorf("hostile report rewrote activity status: %q", got.Status)
+	}
+	if got.Notes != established.Notes {
+		t.Errorf("hostile report rewrote notes: %q", got.Notes)
+	}
+	// The hostile repo is still linked to the shared row (that association
+	// is per-repo and legitimate); only the shared fields are protected.
+	var linked []db.Maintainer
+	if err := gdb.Model(&hostile).Association("Maintainers").Find(&linked); err != nil {
+		t.Fatal(err)
+	}
+	if len(linked) != 1 || linked[0].ID != established.ID {
+		t.Errorf("hostile repo maintainers = %+v, want linked to the existing row", linked)
+	}
+
+	// A fresh login still gets its fields filled in.
+	fresh := `{"maintainers":[{"login":"newcomer","name":"New Person","email":"n@example.org","status":"active","role":"triage","evidence":"commit author"}]}`
+	if err := w.parseMaintainersOutput(&scan, fresh, func(Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	var m db.Maintainer
+	gdb.Where("login = ?", "newcomer").First(&m)
+	if m.Name != "New Person" || m.Email != "n@example.org" || m.Status != db.MaintainerActive || m.Notes == "" {
+		t.Errorf("fresh maintainer not populated: %+v", m)
+	}
+}
+
+// A failed maintainer lookup skips the record: no blank-login row is inserted
+// and the repository keeps its existing association.
+func TestParseMaintainers_lookupFailureSkipsRecord(t *testing.T) {
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://github.com/rails/rails", Name: "rails"}
 	gdb.Create(&repo)
 	scan := db.Scan{RepositoryID: repo.ID}
@@ -2845,43 +3192,424 @@ func TestParseMaintainers_lookupFailureSkipsRecord(t *testing.T) {
 	}
 }
 
-// The opposite case, and the reason the failed Save is NOT skipped: the row
-// exists and is correctly identified, only its field refresh was lost. Dropping
-// it from linked would unlink a real maintainer through the wholesale
-// Association.Replace, which loses more than a stale name does.
-func TestParseMaintainers_saveFailureKeepsMaintainerLinked(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "m.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+// A failed field update loses only that field: the other report fields still
+// land and the maintainer stays linked to the repository.
+func TestParseMaintainers_fieldFailureKeepsOtherFieldsAndLink(t *testing.T) {
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://github.com/rails/rails", Name: "rails"}
 	gdb.Create(&repo)
 	scan := db.Scan{RepositoryID: repo.ID}
 	gdb.Create(&scan)
-	gdb.Create(&db.Maintainer{Login: "alice", Name: "Real Alice"})
+	alice := db.Maintainer{Login: "alice"}
+	gdb.Create(&alice)
 
-	const name = "test:fail_maintainer_save"
+	const name = "test:fail_maintainer_name_update"
 	if err := gdb.Callback().Update().Before("gorm:update").Register(name, func(d *gorm.DB) {
-		if d.Statement.Table == "maintainers" {
-			_ = d.AddError(errors.New("injected save failure"))
+		if dest, ok := d.Statement.Dest.(map[string]any); ok && d.Statement.Table == "maintainers" {
+			if _, ok := dest["name"]; ok {
+				_ = d.AddError(errors.New("injected name update failure"))
+			}
 		}
 	}); err != nil {
 		t.Fatal(err)
 	}
 	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	report := `{"maintainers":[{"login":"alice","name":"Updated Alice","role":"lead","status":"active"}]}`
+	report := `{"maintainers":[{"login":"alice","name":"Updated Alice","role":"lead","status":"active","evidence":"CODEOWNERS"}]}`
 	if err := w.parseMaintainersOutput(&scan, report, func(Event) {}); err != nil {
-		t.Fatalf("a failed save must not fail the whole report: %v", err)
+		t.Fatalf("a failed field update must not fail the whole report: %v", err)
 	}
 	if err := gdb.Callback().Update().Remove(name); err != nil {
 		t.Fatal(err)
 	}
 
+	var got db.Maintainer
+	gdb.First(&got, alice.ID)
+	if got.Name != "" {
+		t.Errorf("name = %q, want the failed update to leave it empty", got.Name)
+	}
+	if got.Status != db.MaintainerActive || got.Notes != "lead: CODEOWNERS" {
+		t.Errorf("status = %q notes = %q, want the other fields filled despite the name failure", got.Status, got.Notes)
+	}
 	var linked []db.Maintainer
 	if err := gdb.Model(&repo).Association("Maintainers").Find(&linked); err != nil {
 		t.Fatal(err)
 	}
 	if len(linked) != 1 || linked[0].Login != "alice" {
-		t.Errorf("repository maintainers = %+v, want alice linked despite the failed save", linked)
+		t.Errorf("repository maintainers = %+v, want alice linked despite the failed update", linked)
+	}
+}
+
+// A value written to the row between the report's lookup and its writes, by an
+// operator or a parallel scan, is kept, and so is every column the report does
+// not supply.
+func TestParseMaintainers_keepsWriteMadeAfterLookup(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://github.com/rails/rails", Name: "rails"}
+	gdb.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID}
+	gdb.Create(&scan)
+	alice := db.Maintainer{Login: "alice"}
+	gdb.Create(&alice)
+
+	fired := false
+	const name = "test:operator_edit_after_lookup"
+	if err := gdb.Callback().Query().After("gorm:query").Register(name, func(d *gorm.DB) {
+		if d.Statement.Table != "maintainers" || fired {
+			return
+		}
+		fired = true
+		if err := gdb.Exec("UPDATE maintainers SET name = ?, do_not_contact = ? WHERE id = ?", "Operator Alice", true, alice.ID).Error; err != nil {
+			t.Error(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	report := `{"maintainers":[{"login":"alice","name":"Reported Alice","role":"lead","status":"active","evidence":"CODEOWNERS"}]}`
+	if err := w.parseMaintainersOutput(&scan, report, func(Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gdb.Callback().Query().Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if !fired {
+		t.Fatal("the competing write never ran")
+	}
+
+	var got db.Maintainer
+	gdb.First(&got, alice.ID)
+	if got.Name != "Operator Alice" || !got.DoNotContact {
+		t.Errorf("name = %q do_not_contact = %v, want the write made after the lookup kept", got.Name, got.DoNotContact)
+	}
+	if got.Status != db.MaintainerActive || got.Notes != "lead: CODEOWNERS" {
+		t.Errorf("status = %q notes = %q, want the still-empty fields filled", got.Status, got.Notes)
+	}
+}
+
+func TestParseComplianceOutput(t *testing.T) {
+	report := `{"schema_version":1,"framework":"openssf-baseline","total":5,"controls":[
+		{"id":"OSPS-AC-01.01","level":1,"status":"PASS","details":" MFA enforced ","source":"darnit"},
+		{"id":"OSPS-DO-01.01","level":1,"status":"PASS","details":"README has usage","source":"agent"},
+		{"id":"OSPS-LE-02.01","level":1,"status":"NA","details":"Excluded via .baseline.toml","source":"darnit"},
+		{"id":"OSPS-GV-01.01","level":2,"status":"PENDING_LLM","details":"LLM consultation required","source":"darnit"},
+		{"id":"OSPS-BR-03.01","level":3,"status":"PASS","details":"","source":"darnit"}
+	]}`
+	repo, gdb := runSkillWithReport(t, "compliance", report)
+	var rows []db.ComplianceControl
+	gdb.Where("repository_id = ?", repo.ID).Order("control_id").Find(&rows)
+	if len(rows) != 5 {
+		t.Fatalf("rows = %d, want 5", len(rows))
+	}
+	if rows[0].ControlID != "OSPS-AC-01.01" || rows[0].Details != "MFA enforced" || rows[0].Source != "darnit" || rows[0].ScanID == 0 {
+		t.Errorf("row[0] = %+v, want trimmed darnit row with scan id", rows[0])
+	}
+	if rows[4].ControlID != "OSPS-LE-02.01" || rows[4].Status != "NA" {
+		t.Errorf("row[4] = %+v, want the NA row stored as-is", rows[4])
+	}
+	if rows[2].ControlID != "OSPS-DO-01.01" || rows[2].Source != "agent" {
+		t.Errorf("row[2] = %+v, want the agent source kept", rows[2])
+	}
+	gdb.First(&repo, repo.ID)
+	if repo.BaselineLevel != 1 {
+		t.Errorf("baseline_level = %d, want 1 (level 2 blocked by PENDING_LLM, level 3 not reached)", repo.BaselineLevel)
+	}
+
+	// A second run replaces the previous set and recomputes the level.
+	scan := db.Scan{RepositoryID: repo.ID}
+	gdb.Create(&scan)
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	second := `{"schema_version":1,"framework":"openssf-baseline","total":1,"controls":[
+		{"id":"OSPS-AC-01.01","level":1,"status":"FAIL","details":"MFA off","source":"darnit"}]}`
+	if err := w.parseComplianceOutput(context.Background(), &scan, second, func(Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	gdb.Where("repository_id = ?", repo.ID).Find(&rows)
+	if len(rows) != 1 || rows[0].Status != "FAIL" || rows[0].ScanID != scan.ID {
+		t.Errorf("second run rows = %+v, want the single FAIL row from the new scan", rows)
+	}
+	gdb.First(&repo, repo.ID)
+	if repo.BaselineLevel != 0 {
+		t.Errorf("baseline_level after failing run = %d, want 0", repo.BaselineLevel)
+	}
+}
+
+func TestBaselineLevel(t *testing.T) {
+	c := func(level int, status string) db.ComplianceControl {
+		return db.ComplianceControl{Level: level, Status: status}
+	}
+	cases := []struct {
+		name string
+		rows []db.ComplianceControl
+		want int
+	}{
+		{"no rows", nil, 0},
+		{"all three levels pass", []db.ComplianceControl{c(1, "PASS"), c(2, "PASS"), c(3, "PASS")}, 3},
+		{"NA does not block", []db.ComplianceControl{c(1, "PASS"), c(1, "NA"), c(2, "NA"), c(2, "PASS")}, 2},
+		{"WARN blocks like FAIL", []db.ComplianceControl{c(1, "PASS"), c(2, "WARN"), c(3, "PASS")}, 1},
+		{"ERROR blocks", []db.ComplianceControl{c(1, "ERROR")}, 0},
+		{"level with only NA controls is not attained", []db.ComplianceControl{c(1, "PASS"), c(2, "NA"), c(3, "PASS")}, 1},
+		{"higher level passing does not skip a failed lower one", []db.ComplianceControl{c(1, "FAIL"), c(2, "PASS")}, 0},
+	}
+	for _, tc := range cases {
+		if got := baselineLevel(tc.rows); got != tc.want {
+			t.Errorf("%s: baselineLevel = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// seedComplianceRepo opens a fresh database holding one repository at the
+// given baseline level with one PASS control and one scan on it.
+func seedComplianceRepo(t *testing.T, level int, subPath string) (*gorm.DB, db.Repository, db.Scan) {
+	t.Helper()
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://example.com/x", Name: "x", BaselineLevel: level}
+	gdb.Create(&repo)
+	gdb.Create(&db.ComplianceControl{RepositoryID: repo.ID, ControlID: "OSPS-AC-01.01", Level: 1, Status: "PASS", Source: "darnit"})
+	scan := db.Scan{RepositoryID: repo.ID, SubPath: subPath}
+	gdb.Create(&scan)
+	return gdb, repo, scan
+}
+
+func TestParseComplianceOutput_rejectsBadReports(t *testing.T) {
+	cases := []struct {
+		name   string
+		report string
+		want   string
+	}{
+		{"duplicate id", `{"total":2,"controls":[{"id":"OSPS-AC-01.01","level":1,"status":"PASS","source":"darnit"},{"id":"OSPS-AC-01.01","level":1,"status":"FAIL","source":"darnit"}]}`, "reported twice"},
+		{"empty id", `{"total":1,"controls":[{"id":" ","level":1,"status":"PASS","source":"darnit"}]}`, "empty id"},
+		{"bad level", `{"total":1,"controls":[{"id":"OSPS-AC-01.01","level":4,"status":"PASS","source":"darnit"}]}`, "not 1, 2 or 3"},
+		{"bad status", `{"total":1,"controls":[{"id":"OSPS-AC-01.01","level":1,"status":"N/A","source":"darnit"}]}`, `status "N/A"`},
+		{"bad source", `{"total":1,"controls":[{"id":"OSPS-AC-01.01","level":1,"status":"PASS","source":"llm"}]}`, `source "llm"`},
+		{"not json", `{`, "parse compliance"},
+		{"total mismatch", `{"total":2,"controls":[{"id":"OSPS-AC-01.01","level":1,"status":"PASS","source":"darnit"}]}`, "total says 2"},
+	}
+	gdb, repo, scan := seedComplianceRepo(t, 3, "")
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	for _, tc := range cases {
+		err := w.parseComplianceOutput(context.Background(), &scan, tc.report, func(Event) {})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+		var n int64
+		gdb.Model(&db.ComplianceControl{}).Where("repository_id = ?", repo.ID).Count(&n)
+		gdb.First(&repo, repo.ID)
+		if n != 1 || repo.BaselineLevel != 3 {
+			t.Errorf("%s: rejected report touched the repository: rows=%d level=%d", tc.name, n, repo.BaselineLevel)
+		}
+	}
+}
+
+func TestParseComplianceOutput_leavesRepositoryUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		subPath string
+		report  string
+		wantMsg string
+	}{
+		{"wrapper error", "", `{"schema_version":1,"framework":"openssf-baseline","total":0,"controls":[],"error":"darnit not found on PATH"}`, "darnit not found on PATH"},
+		{"empty controls", "", `{"schema_version":1,"framework":"openssf-baseline","total":0,"controls":[]}`, "no controls in report"},
+		{"sub-path scan", "packages/cli", `{"total":1,"controls":[{"id":"OSPS-AC-01.01","level":1,"status":"FAIL","details":"x","source":"darnit"}]}`, "subpath scan"},
+	} {
+		gdb, repo, scan := seedComplianceRepo(t, 2, tc.subPath)
+		w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		var events []string
+		if err := w.parseComplianceOutput(context.Background(), &scan, tc.report, func(e Event) { events = append(events, e.Text) }); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(events) != 1 || !strings.Contains(events[0], tc.wantMsg) {
+			t.Errorf("%s: events = %q, want one containing %q", tc.name, events, tc.wantMsg)
+		}
+		var rows []db.ComplianceControl
+		gdb.Where("repository_id = ?", repo.ID).Find(&rows)
+		gdb.First(&repo, repo.ID)
+		if len(rows) != 1 || rows[0].Status != "PASS" || repo.BaselineLevel != 2 {
+			t.Errorf("%s: repository changed: rows=%+v level=%d", tc.name, rows, repo.BaselineLevel)
+		}
+	}
+}
+
+func stubEvidence(f *db.Finding) {
+	f.Trace, f.Boundary, f.Validation = "t", "b", "v"
+}
+
+func TestParseVerify_notAttemptedRejectsStubFinding(t *testing.T) {
+	report := verificationReport(t, "not_attempted", nil)
+	f, gdb := runSkillWithFindingEdit(t, "verify", report, db.FindingNew, stubEvidence)
+	if f.Status != db.FindingRejected {
+		t.Fatalf("status = %s, want rejected", f.Status)
+	}
+	var hist db.FindingHistory
+	if err := gdb.Where("finding_id = ? AND field = ? AND new_value = ?", f.ID, "status", "rejected").First(&hist).Error; err != nil {
+		t.Fatalf("no status history row: %v", err)
+	}
+	if hist.OldValue != string(db.FindingNew) || hist.By != "verify" {
+		t.Errorf("history = %+v, want old new by verify", hist)
+	}
+}
+
+func TestParseVerify_stubFindingStatusUnchanged(t *testing.T) {
+	notAttempted := verificationReport(t, "not_attempted", nil)
+	inconclusive := verificationReport(t, "inconclusive", nil)
+	substantive := func(f *db.Finding) {
+		f.Trace = "User input reaches exec via handler.Run without quoting."
+		f.Boundary, f.Validation = "b", "v"
+	}
+	for _, tc := range []struct {
+		name   string
+		report string
+		start  db.FindingLifecycle
+		edit   func(*db.Finding)
+	}{
+		{"stub inconclusive", inconclusive, db.FindingNew, stubEvidence},
+		{"substantive not_attempted", notAttempted, db.FindingNew, substantive},
+		{"stub already reported", notAttempted, db.FindingReported, stubEvidence},
+		{"stub ungraded", strings.Replace(notAttempted, `"number":2`, `"number":1`, 1), db.FindingNew, stubEvidence},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, gdb := runSkillWithFindingEdit(t, "verify", tc.report, tc.start, tc.edit)
+			if f.Status != tc.start {
+				t.Errorf("status = %s, want %s unchanged", f.Status, tc.start)
+			}
+			if tc.name == "stub ungraded" {
+				var row db.FindingVerification
+				if err := gdb.Where("finding_id = ?", f.ID).First(&row).Error; err != nil || row.Score != nil {
+					t.Errorf("report was graded, want ungraded: %+v, %v", row, err)
+				}
+			}
+		})
+	}
+}
+
+func TestParseVerify_notAttemptedRejectsTraceOnlyStub(t *testing.T) {
+	report := verificationReport(t, "not_attempted", nil)
+	f, _ := runSkillWithFindingEdit(t, "verify", report, db.FindingNew, func(f *db.Finding) { f.Trace = "t" })
+	if f.Status != db.FindingRejected {
+		t.Errorf("status = %s, want rejected", f.Status)
+	}
+}
+
+func TestParseVerify_scannerFindingNotRejected(t *testing.T) {
+	report := verificationReport(t, "not_attempted", nil)
+	// A scanner finding carries a short trace and no boundary or validation.
+	scannerSchema := `{"type":"object","properties":{"results":{"type":"array","items":{"type":"object","required":["path"]}}}}`
+	f, _ := runSkillWithFindingFrom(t, "semgrep", scannerSchema, "verify", report, db.FindingNew, func(f *db.Finding) { f.Trace = "Detected eval" }, nil)
+	if f.Status != db.FindingNew {
+		t.Errorf("status = %s, want new unchanged", f.Status)
+	}
+}
+
+func TestRecordVerifyOutput_stubRejectionRecheckedAtWrite(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*db.Finding)
+		want   db.FindingLifecycle
+	}{
+		"still a stub":        {func(*db.Finding) {}, db.FindingRejected},
+		"analyst reported it": {func(f *db.Finding) { f.Status = db.FindingReported }, db.FindingReported},
+		"evidence written": {func(f *db.Finding) {
+			f.Trace = "User input reaches exec via handler.Run without quoting."
+		}, db.FindingNew},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gdb := dbtest.Open(t)
+			repo := db.Repository{URL: "https://example.com/x", Name: "x"}
+			gdb.Create(&repo)
+			gdb.Create(&db.Skill{Name: "security-deep-dive", Body: "b", OutputFile: "report.json", OutputKind: "findings", SchemaJSON: evidenceSchema, Active: true})
+			origin := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanDone, SkillName: "security-deep-dive"}
+			gdb.Create(&origin)
+			scan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanRunning, SkillName: "verify"}
+			gdb.Create(&scan)
+			stale := db.Finding{ScanID: origin.ID, RepositoryID: repo.ID, Title: "x", Severity: "Low", Status: db.FindingNew}
+			stubEvidence(&stale)
+			gdb.Create(&stale)
+
+			// The row moves on after verify read the stub snapshot.
+			current := stale
+			tc.change(&current)
+			if err := gdb.Save(&current).Error; err != nil {
+				t.Fatal(err)
+			}
+			w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			if err := w.recordVerifyOutput(&scan, stale, verifyRecord{
+				result:     verifyOutput{Status: "not_attempted"},
+				report:     `{"status":"not_attempted"}`,
+				nextStatus: db.FindingRejected,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var got db.Finding
+			gdb.First(&got, stale.ID)
+			if got.Status != tc.want {
+				t.Errorf("status = %s, want %s", got.Status, tc.want)
+			}
+			var n int64
+			gdb.Model(&db.FindingVerification{}).Where("finding_id = ?", stale.ID).Count(&n)
+			if n != 1 {
+				t.Errorf("verification rows = %d, want 1 even when the rejection is dropped", n)
+			}
+		})
+	}
+}
+
+func TestParseFindings_dropsStubsWhenSchemaRequiresEvidence(t *testing.T) {
+	report := `{"findings":[
+		{"id":"F1","title":"Probe","severity":"Low","location":"a.go:1","trace":"t","boundary":"b","validation":"v"},
+		{"id":"F2","title":"Real","severity":"High","location":"b.go:2",
+		 "trace":"User input reaches exec via handler.Run without quoting.","boundary":"b","validation":"v"}
+	]}`
+	for name, tc := range map[string]struct {
+		schema string
+		want   []string
+	}{
+		"evidence required": {evidenceSchema, []string{"Real"}},
+		"scanner schema":    {"", []string{"Probe", "Real"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, gdb := runSkillWithSchemaReport(t, "findings", tc.schema, report)
+			var titles []string
+			gdb.Model(&db.Finding{}).Where("repository_id = ?", repo.ID).Order("title").Pluck("title", &titles)
+			if strings.Join(titles, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("findings = %v, want %v", titles, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseFindings_stubDoesNotMaskSameFingerprintFinding(t *testing.T) {
+	const trace = "User input reaches exec via handler.Run without quoting."
+	report := `{"findings":[
+		{"id":"F1","title":"Probe","severity":"Low","cwe":"CWE-78","location":"a.go:1","trace":"t","boundary":"b","validation":"v"},
+		{"id":"F2","title":"Real","severity":"High","cwe":"CWE-78","location":"a.go:9","trace":"` + trace + `","boundary":"b","validation":"v"}
+	]}`
+	repo, gdb := runSkillWithSchemaReport(t, "findings", evidenceSchema, report)
+	var findings []db.Finding
+	gdb.Where("repository_id = ?", repo.ID).Find(&findings)
+	if len(findings) != 1 || findings[0].Title != "Real" || findings[0].Trace != trace {
+		t.Fatalf("findings = %+v, want only Real with its own trace", findings)
+	}
+}
+
+func TestSchemaRequiresEvidence(t *testing.T) {
+	for name, tc := range map[string]struct {
+		schema string
+		want   bool
+	}{
+		"all three required": {evidenceSchema, true},
+		"boundary only":      {`{"properties":{"findings":{"items":{"required":["boundary"]}}}}`, false},
+		"report metadata only": {`{"properties":{"meta":{"required":["trace","boundary","validation"]},` +
+			`"findings":{"items":{"required":["title"]}}}}`, false},
+		"item via ref": {`{"properties":{"findings":{"$ref":"#/$defs/list"}},"$defs":{"list":{"items":{"$ref":"#/$defs/finding"}},` +
+			`"finding":{"required":["trace","boundary","validation"]}}}`, true},
+		"root via ref": {`{"$ref":"#/$defs/report","$defs":{"report":{"properties":{"findings":{"items":` +
+			`{"required":["trace","boundary","validation"]}}}}}}`, true},
+		"cyclic ref": {`{"properties":{"findings":{"$ref":"#/properties/findings"}}}`, false},
+		"remote ref": {`{"properties":{"findings":{"$ref":"other.json"}}}`, false},
+		"none":       {`{"type":"object"}`, false},
+		"empty":      {"", false},
+		"malformed":  {"{", false},
+	} {
+		if got := schemaRequiresEvidence(tc.schema); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
 	}
 }

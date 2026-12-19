@@ -7,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 
 	"scrutineer/internal/db"
 )
@@ -148,18 +148,19 @@ func TestOpenAPISpecNonLocalHostNeedsValidToken(t *testing.T) {
 	}
 }
 
-// Reading the spec from the host must not require a scan bearer token: an
-// external tool discovering the API has no running scan to borrow one from.
-func TestOpenAPISpecNeedsNoBearerToken(t *testing.T) {
+// A Host listed in allowed_hosts passes the same check as loopback, so it gets
+// the spec without a scan token.
+func TestOpenAPISpecServedToAllowedHost(t *testing.T) {
 	s, cleanup := newTestServer(t)
 	defer cleanup()
+	s.AllowedHosts = []string{"scrutineer.internal"}
 
+	r := httptest.NewRequest(http.MethodGet, "/api/openapi.yaml", nil)
+	r.Host = "scrutineer.internal"
 	w := httptest.NewRecorder()
-	r := localReq(http.MethodGet, "/api/openapi.yaml")
-	r.Header.Del("Authorization")
 	s.Handler().ServeHTTP(w, r)
 
-	if w.Code == http.StatusUnauthorized {
-		t.Fatal("GET /api/openapi.yaml required a bearer token; the spec must be readable without a running scan")
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte("openapi:")) {
+		t.Errorf("status = %d, want %d with the spec; body=%s", w.Code, http.StatusOK, w.Body)
 	}
 }

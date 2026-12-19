@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 )
 
 // RunnerImageName returns the container image the given runner uses for scans,
@@ -106,10 +108,11 @@ func RunnerImageRevision(ctx context.Context, rt ContainerRuntime, image string)
 // that binary's name to QueryRunnerToolVersions so adding a harness needs no
 // change here.
 type RunnerToolVersions struct {
-	Zizmor  string
-	Semgrep string
-	Bandit  string
-	Harness string
+	Zizmor      string
+	Semgrep     string
+	Bandit      string
+	Betterleaks string
+	Harness     string
 }
 
 // queryToolsScript builds the sh script that prints each tool's version as a
@@ -124,6 +127,7 @@ func queryToolsScript(harnessBin string) string {
 		// bandit prints the interpreter it runs under on a second line, which
 		// carries an `=` of its own and would parse as a key here.
 		`echo "bandit=$(bandit --version 2>/dev/null | head -n 1)"; ` +
+		`echo "betterleaks=$(betterleaks --version 2>/dev/null)"; ` +
 		`echo "harness=$(` + harnessBin + ` --version 2>/dev/null)"`
 }
 
@@ -176,9 +180,62 @@ func parseToolVersions(out string) RunnerToolVersions {
 			v.Semgrep = val
 		case "bandit":
 			v.Bandit = val
+		case "betterleaks":
+			v.Betterleaks = val
 		case "harness":
 			v.Harness = val
 		}
 	}
+	return v
+}
+
+// backendVersions caches the agent CLI version per runner image digest: a
+// digest names immutable content, and each probe starts a container.
+// backendProbeSlot is held across the probe, so scans starting together on a
+// new image run one probe container and then read its result.
+var (
+	backendVersions  sync.Map
+	backendProbeSlot = make(chan struct{}, 1)
+)
+
+const backendVersionTimeout = 15 * time.Second
+
+// backendVersion returns the version the image's agent CLI reports, or "" when
+// the image has no resolved digest or the probe fails. A failure is not cached,
+// so the next scan probes again.
+func backendVersion(ctx context.Context, rt ContainerRuntime, image, digest, bin string) string {
+	if digest == "" {
+		return ""
+	}
+	key := runtimeBin(rt) + " " + digest + " " + bin
+	if v, ok := backendVersions.Load(key); ok {
+		return v.(string)
+	}
+	select {
+	case backendProbeSlot <- struct{}{}:
+	case <-ctx.Done():
+		return ""
+	}
+	defer func() { <-backendProbeSlot }()
+	if v, ok := backendVersions.Load(key); ok {
+		return v.(string)
+	}
+	ctx, cancel := context.WithTimeout(ctx, backendVersionTimeout)
+	defer cancel()
+	name := "scrutineer-version-probe-" + randomProbeID()
+	args := runtimeRunArgs(rt, "--rm", "--name", name, "--network", "none", "--entrypoint", bin, "--", image, "--version")
+	out, err := exec.CommandContext(ctx, runtimeBin(rt), args...).Output()
+	if err != nil {
+		// Killing the runtime CLI on timeout leaves a --rm container running.
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), backendProbeCleanupTimeout)
+		defer cancelCleanup()
+		_ = exec.CommandContext(cleanupCtx, runtimeBin(rt), "rm", "--force", name).Run()
+		return ""
+	}
+	v := versionRe.FindString(string(out))
+	if v == "" {
+		return ""
+	}
+	backendVersions.Store(key, v)
 	return v
 }

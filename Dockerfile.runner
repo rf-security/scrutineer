@@ -7,36 +7,46 @@
 # update the selected asset and checksum atomically. A mismatched tag/digest in
 # a Renovate PR fails sha256sum below and usually means asset identification
 # failed upstream.
-ARG CLAUDE_AMD64_LOCK=v2.1.266@sha256:80e04708880470c6d566a414fbc55c52059631feb7cc54537d1d4b39786b20d9
-ARG CLAUDE_ARM64_LOCK=v2.1.266@sha256:88b299b5854d00a2788131d312f06c436fac5e58a014e06c7566587d759bb4f8
+ARG CLAUDE_AMD64_LOCK=v2.1.346@sha256:60f9a09285b5e4cc8dad9c9851a59ddd9d51012f6cb5b6fa0e2584fc29f1ad6e
+ARG CLAUDE_ARM64_LOCK=v2.1.346@sha256:e586b14e6a44af84be0b100b4409324c37e8e4064c94e9c00757725e0c850373
 
-ARG CODEX_AMD64_LOCK=rust-v0.154.0@sha256:fc6e3e3b85f2cf7d664520ee5c66a7fe4aa12bae7d46834f47e2f165fd0d6f78
-ARG CODEX_ARM64_LOCK=rust-v0.154.0@sha256:97d93e11df72d3c26772db019e6ea8bb72c246500d46b98c760839f3240355e6
+ARG CODEX_AMD64_LOCK=rust-v0.177.3@sha256:385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850
+ARG CODEX_ARM64_LOCK=rust-v0.177.3@sha256:a2cc80cb84f729216d0c52304acb358cde6f0899b15306bbc81e995ecee55002
 
-ARG OPENCODE_AMD64_LOCK=v1.18.30@sha256:55007246858165496ff85ba1c2b648f7421e8e2013bf4189a680c9ff8e699d17
-ARG OPENCODE_ARM64_LOCK=v1.18.30@sha256:4111a55c2a02c0fac314bd51e9a2330280e6d29d2b85b9554fff6d62612566ed
+ARG OPENCODE_AMD64_LOCK=v2.5.1@sha256:44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def
+ARG OPENCODE_ARM64_LOCK=v2.5.1@sha256:6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372
 
-ARG COPILOT_AMD64_LOCK=v1.0.83@sha256:ffbe1c429664b8a05efed67ecdb467123e40fcaa3c6c14ef9a98ba74da4687b7
-ARG COPILOT_ARM64_LOCK=v1.0.83@sha256:213b3a267042dbac3cd8ae22c82f5ea04ff3cabc008108c0f895055d46be4473
+ARG COPILOT_AMD64_LOCK=v1.0.125@sha256:46e3bfbc9d783da4c7013a49cd99528a3f02aa5496ba4e7bfce6397d3f2740e5
+ARG COPILOT_ARM64_LOCK=v1.0.125@sha256:8d5dd92fcebe4c68a49683710bd212fc156a791efdf2087cb07c901bc2385781
 
-ARG SEMGREP_VERSION=1.176.1
+ARG SEMGREP_VERSION=1.189.0
 
 ARG BANDIT_VERSION=1.9.4
+ARG DARNIT_VERSION=0.1.1
 
-FROM golang:1.27.1-trixie@sha256:9baa6b4187bbb98d240372a8a235ac0bb6b5ddd52bba1431dc2f7c0705862728 AS go-tools
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS go-tools
 
-RUN GOBIN=/out go install github.com/git-pkgs/git-pkgs@v0.20.0
+COPY scripts/retry-build-command.sh /usr/local/bin/retry-build-command.sh
+# Go proxy/checksum requests can fail transiently.
+ARG BETTERLEAKS_VERSION=v1.10.1
+RUN GOBIN=/out CGO_ENABLED=0 sh /usr/local/bin/retry-build-command.sh go install -ldflags "-X=github.com/betterleaks/betterleaks/version.Version=${BETTERLEAKS_VERSION}" github.com/betterleaks/betterleaks@${BETTERLEAKS_VERSION}
+RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/git-pkgs@v0.22.0
+RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/brief/cmd/brief@v0.16.0
 
-RUN GOBIN=/out go install github.com/git-pkgs/brief/cmd/brief@v0.13.0
-
-FROM rust:1.98-trixie@sha256:bf5a9aa29062a6cb03c49bd59a46eb55e3cc770caf598a221a7866e500be3082 AS zizmor-build
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS zizmor-build
 ENV CARGO_HTTP_MULTIPLEXING=false
-RUN cargo install --locked --root /out zizmor@1.30.1
+RUN cargo install --locked --root /out zizmor@1.33.1
+
+# Rust std source (no toolchain) for audit-unsafe-rust's std safety contracts, in every profile.
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS rust-std-src
+RUN rustup component add rust-src && \
+    mkdir -p /out && \
+    cp -r "$(rustc --print sysroot)/lib/rustlib/src/rust/library" /out/library
 
 # The runner image carries the proxy commands used by Scrutineer and by
 # harness/container consumers. Both are built CGO-free so they can be copied
 # into the slim runtime without a glibc dependency.
-FROM golang:1.27.1-trixie@sha256:9baa6b4187bbb98d240372a8a235ac0bb6b5ddd52bba1431dc2f7c0705862728 AS scrutineer-build
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS scrutineer-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -55,6 +65,7 @@ ARG COPILOT_AMD64_LOCK
 ARG COPILOT_ARM64_LOCK
 ARG SEMGREP_VERSION
 ARG BANDIT_VERSION
+ARG DARNIT_VERSION
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -63,7 +74,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3 python3-venv python3-jsonschema \
         libstdc++6 ripgrep \
  && install -d -m 0755 /etc/apt/keyrings \
- && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+ && curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors https://cli.github.com/packages/githubcli-archive-keyring.gpg \
         -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
@@ -71,12 +82,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && apt-get update && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
 
-# semgrep and bandit in venvs so PEP 668 doesn't require
-# --break-system-packages. They get one each rather than sharing: the two are
+# semgrep, bandit and darnit in venvs so PEP 668 doesn't require
+# --break-system-packages. They get one each rather than sharing: the three are
 # pinned and bumped independently, and a shared environment would let a
-# semgrep bump drag bandit's dependencies with it.
-# Smoke-test required CLIs at build time so missing packages or broken venv
-# symlinks fail the image build instead of later scan jobs.
+# semgrep bump drag the others' dependencies with it.
+# darnit-mcp is a metapackage whose dependencies carry no version, so the
+# packages the audit runs (darnit-core, darnit-baseline) are pinned with it.
+# cel-python's c7nlib imports packaging without declaring it.
+# Smoke-test required CLIs at build time so missing packages, broken venv
+# symlinks or a misplaced framework TOML fail the image build instead of
+# later scan jobs.
 RUN python3 -m venv /opt/semgrep && \
     /opt/semgrep/bin/pip install --no-cache-dir "semgrep==${SEMGREP_VERSION}" "setuptools<81" && \
     ln -s /opt/semgrep/bin/semgrep /usr/local/bin/semgrep && \
@@ -84,6 +99,10 @@ RUN python3 -m venv /opt/semgrep && \
     python3 -m venv /opt/bandit && \
     /opt/bandit/bin/pip install --no-cache-dir "bandit==${BANDIT_VERSION}" && \
     ln -s /opt/bandit/bin/bandit /usr/local/bin/bandit && \
+    python3 -m venv /opt/darnit && \
+    /opt/darnit/bin/pip install --no-cache-dir "darnit-mcp==${DARNIT_VERSION}" "darnit-core==${DARNIT_VERSION}" "darnit-baseline==${DARNIT_VERSION}" packaging && \
+    ln -s /opt/darnit/bin/darnit /usr/local/bin/darnit && \
+    /opt/darnit/bin/python -c 'import sys; from darnit.config import load_framework_config, validate_framework_config; from darnit_baseline.implementation import OSPSBaselineImplementation; errors = validate_framework_config(load_framework_config(OSPSBaselineImplementation().get_framework_config_path())); sys.exit("\n".join(map(str, errors)) if errors else 0)' && \
     python3 --version && \
     jq --version && \
     jsonschema --version && \
@@ -91,7 +110,8 @@ RUN python3 -m venv /opt/semgrep && \
     gh --version && \
     semgrep --version && \
     pysemgrep --version && \
-    bandit --version
+    bandit --version && \
+    darnit --version
 
 ARG TARGETARCH
 RUN set -eux; \
@@ -102,7 +122,7 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/claude.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/claude.tgz \
       "https://github.com/anthropics/claude-code/releases/download/${tag}/claude-linux-${arch}.tar.gz"; \
     echo "${sha}  /tmp/claude.tgz" | sha256sum -c -; \
     tar -xzf /tmp/claude.tgz -C /usr/local/bin claude && rm /tmp/claude.tgz
@@ -117,7 +137,7 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/codex.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/codex.tgz \
       "https://github.com/openai/codex/releases/download/${tag}/codex-package-${triple}.tar.gz"; \
     echo "${sha}  /tmp/codex.tgz" | sha256sum -c -; \
     tar -xzf /tmp/codex.tgz -C /tmp bin/codex bin/codex-code-mode-host; \
@@ -138,7 +158,7 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/opencode.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/opencode.tgz \
       "https://github.com/anomalyco/opencode/releases/download/${tag}/opencode-linux-${ocarch}.tar.gz"; \
     echo "${sha}  /tmp/opencode.tgz" | sha256sum -c -; \
     tar -xzf /tmp/opencode.tgz -C /usr/local/bin opencode; \
@@ -168,7 +188,7 @@ RUN set -eux; \
     esac; \
     tag="${lock%@*}"; \
     sha="${lock#*@sha256:}"; \
-    curl -fsSL -o /tmp/copilot.tgz \
+    curl -fsSL --connect-timeout 30 --max-time 300 --retry 3 --retry-all-errors -o /tmp/copilot.tgz \
       "https://github.com/github/copilot-cli/releases/download/${tag}/copilot-linux-${cparch}.tar.gz"; \
     echo "${sha}  /tmp/copilot.tgz" | sha256sum -c -; \
     tar -xzf /tmp/copilot.tgz -C /usr/local/bin copilot; \
@@ -180,6 +200,8 @@ RUN set -eux; \
 
 COPY --from=go-tools /out/* /usr/local/bin/
 COPY --from=zizmor-build /out/bin/zizmor /usr/local/bin/zizmor
+COPY --from=rust-std-src /out/library /usr/local/share/rust-std-src/library
+ENV RUST_STD_SRC=/usr/local/share/rust-std-src/library
 COPY --from=scrutineer-build /out/scrutineer /usr/local/bin/scrutineer
 COPY --from=scrutineer-build /out/harness-proxy /usr/local/bin/harness-proxy
 

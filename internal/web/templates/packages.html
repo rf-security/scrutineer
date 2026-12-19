@@ -6,7 +6,7 @@
   </h2>
   <div class="flex items-center gap-2">
     <form method="get" action="/packages" class="inline-flex">
-      <input class="input" type="search" name="q" value="{{.Q}}" placeholder="Search packages"
+      <input class="input" type="search" name="q" value="{{.Q}}" placeholder="Search packages" aria-label="Search packages"
              autocomplete="off" spellcheck="false">
       <input type="hidden" name="ecosystem" value="{{.Ecosystem}}">
       <input type="hidden" name="sort" value="{{.Sort}}">
@@ -58,7 +58,7 @@
     <tbody>
     {{range .Pkgs}}
       <tr id="package-{{.ID}}">
-        <td class="whitespace-normal"><a href="/packages/{{.ID}}" class="font-medium">{{.Name}}</a></td>
+        <td><a href="/packages/{{.ID}}" class="font-medium">{{.Name}}</a></td>
         <td><span class="badge-outline">{{.Ecosystem}}</span></td>
         <td class="text-muted-foreground">{{if .RegistryURL}}{{domain .RegistryURL}}{{end}}</td>
         <td class="text-muted-foreground">{{.LatestVersion}}</td>
@@ -72,7 +72,7 @@
 {{else if .Q}}
   {{template "empty" (dict "Icon" "search-x" "Title" "No matches" "Body" "No packages matched the search.")}}
 {{else}}
-  {{template "empty" (dict "Icon" "package" "Title" "No packages" "Body" "Package data appears here once the packages job runs for a repository.")}}
+  {{template "empty" (dict "Icon" "package" "Title" "No packages" "Body" "Package data appears here once the packages skill runs on a repository.")}}
 {{end}}
 
 {{template "foot" .}}

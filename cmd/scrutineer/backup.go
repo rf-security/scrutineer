@@ -36,6 +36,8 @@ func dispatch(args []string, out io.Writer) (handled bool, err error) {
 		return true, runBackup(args[1:], out)
 	case "restore":
 		return true, runRestore(args[1:], out)
+	case "audit":
+		return true, runAudit(args[1:], out)
 	case "proxy":
 		return true, runProxy(args[1:])
 	case "version", "--version", "-version":
@@ -80,12 +82,6 @@ func runBackup(args []string, out io.Writer) error {
 		return err
 	}
 	if err := db.Snapshot(dbPath, to); err != nil {
-		return err
-	}
-	// The snapshot carries the same operator-sensitive data as the live DB
-	// (pre-disclosure findings, maintainer contacts, per-scan bearer tokens),
-	// so keep it owner-only rather than at the umask default.
-	if err := os.Chmod(to, dbFilePerm); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(out, "backed up %s to %s\n", dbPath, to)
@@ -209,10 +205,7 @@ func serverRunning(addr string) bool {
 	if err != nil {
 		return false
 	}
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), serverDialTTL)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(loopbackIfWildcard(host), port), serverDialTTL)
 	if err != nil {
 		return false
 	}
@@ -220,11 +213,16 @@ func serverRunning(addr string) bool {
 	return true
 }
 
-// errPostgresManaged returns a non-nil error when the config selects the
-// postgres backend. The backup/restore subcommands are SQLite-only (they use
-// VACUUM INTO and file swaps); PostgreSQL deployments back up through the
-// operator's own tooling (pg_dump/pg_restore, managed snapshots), so scrutineer
-// declines rather than pretending to.
+// loopbackIfWildcard maps a wildcard listen host to the loopback address a
+// local client can reach it on.
+func loopbackIfWildcard(host string) string {
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return "127.0.0.1"
+	}
+	return host
+}
+
+// backup/restore use VACUUM INTO and file swaps, so they only work on SQLite.
 func errPostgresManaged(cfg *config.Config) error {
 	if cfg != nil && cfg.Database.Driver == "postgres" {
 		return errors.New("backup/restore is SQLite-only; PostgreSQL backups are operator-managed (use pg_dump/pg_restore or your provider's snapshots)")

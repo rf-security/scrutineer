@@ -90,19 +90,20 @@ func (r Runner) RunScenario(ctx context.Context, sc Scenario) (Result, error) {
 		}
 	}
 	res, err := r.Runner.RunSkill(ctx, worker.SkillJob{
-		Repo:       repo,
-		WorkRoot:   work,
-		Model:      r.Model,
-		Name:       skill.Name,
-		SkillDir:   r.Runner.SkillDir(work, skill.Name),
-		OutputFile: skill.OutputFile,
-		MaxTurns:   skill.MaxTurns,
-		SrcReady:   true,
+		Repo:         repo,
+		WorkRoot:     work,
+		Model:        r.Model,
+		Name:         skill.Name,
+		SkillDir:     r.Runner.SkillDir(work, skill.Name),
+		OutputFile:   skill.OutputFile,
+		MaxTurns:     skill.MaxTurns,
+		AllowedTools: skill.AllowedTools,
+		SrcReady:     true,
 	}, emit)
 	if err != nil {
 		return Result{}, fmt.Errorf("%s: run %s: %w", sc.Path, sc.Skill, err)
 	}
-	if detail := worker.ValidateSkillReport(skill.Name, skill.SchemaJSON, res.Report); detail != "" {
+	if detail := worker.ValidateSkillReport(skill.Name, skill.SchemaJSON, skill.PoCField, res.Report); detail != "" {
 		return Result{}, fmt.Errorf("%s: %s failed report validation: %s", sc.Path, skill.OutputFile, detail)
 	}
 	matches, judgeCost, err := judgeScenario(ctx, judge, sc, res.Report)
@@ -118,6 +119,14 @@ func (r Runner) RunScenario(ctx context.Context, sc Scenario) (Result, error) {
 		Matches:        matches,
 		Cost:           cost,
 	}
+	tallyMatches(&result, matches)
+	return result, nil
+}
+
+// tallyMatches counts judge results into result. A missed required finding is
+// a failure and a missed optional one a miss. A failed should_not_find or
+// must_not_contain assertion counts as unexpected.
+func tallyMatches(result *Result, matches []AssertionResult) {
 	for _, m := range matches {
 		switch {
 		case !m.Matched && m.Kind == assertionShouldFind && m.Required:
@@ -128,7 +137,6 @@ func (r Runner) RunScenario(ctx context.Context, sc Scenario) (Result, error) {
 			result.Unexpected++
 		}
 	}
-	return result, nil
 }
 
 func judgeScenario(ctx context.Context, judge Judge, sc Scenario, report string) ([]AssertionResult, Cost, error) {

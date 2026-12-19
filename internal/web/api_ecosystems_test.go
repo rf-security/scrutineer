@@ -15,7 +15,7 @@ import (
 func ecosystemsRawReq(t *testing.T, s *Server, token string, repoID uint, source string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest("GET", "/api/repositories/"+strconv.FormatUint(uint64(repoID), 10)+"/ecosystems/"+source+"/raw", nil)
-	r.Host = testHost
+	asOperator(r)
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -89,7 +89,7 @@ func TestCreateOrTriageRepo_prefetchesNewRemoteRepo(t *testing.T) {
 
 	repo, _, err := s.createOrTriageRepo(context.Background(), RepoInput{
 		CloneURL: "https://github.com/acme/widget", Owner: "acme", Name: "widget",
-	}, "", true)
+	}, "", true, db.RepositoryOriginUser)
 	if err != nil {
 		t.Fatalf("createOrTriageRepo: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestCreateOrTriageRepo_skipsPrefetchForLocalRepo(t *testing.T) {
 
 	if _, _, err := s.createOrTriageRepo(context.Background(), RepoInput{
 		CloneURL: LocalScheme + t.TempDir(), Name: "local", Local: true,
-	}, "", true); err != nil {
+	}, "", true, db.RepositoryOriginUser); err != nil {
 		t.Fatalf("createOrTriageRepo: %v", err)
 	}
 	if called {
@@ -141,7 +141,7 @@ func TestCreateOrTriageRepo_skipsPrefetchWhenEnrichmentDisabled(t *testing.T) {
 
 	if _, _, err := s.createOrTriageRepo(context.Background(), RepoInput{
 		CloneURL: "https://github.com/acme/widget", Owner: "acme", Name: "widget",
-	}, "", true); err != nil {
+	}, "", true, db.RepositoryOriginUser); err != nil {
 		t.Fatalf("createOrTriageRepo with the prefetch seam removed: %v", err)
 	}
 }
@@ -233,10 +233,10 @@ func TestCreateOrTriageRepo_skipsPrefetchForExistingRepo(t *testing.T) {
 	s.prefetchEcosystems = func(id uint) { got = append(got, id) }
 
 	in := RepoInput{CloneURL: "https://github.com/acme/widget", Owner: "acme", Name: "widget"}
-	if _, _, err := s.createOrTriageRepo(context.Background(), in, "", true); err != nil {
+	if _, _, err := s.createOrTriageRepo(context.Background(), in, "", true, db.RepositoryOriginUser); err != nil {
 		t.Fatalf("first add: %v", err)
 	}
-	if _, _, err := s.createOrTriageRepo(context.Background(), in, "", true); err != nil {
+	if _, _, err := s.createOrTriageRepo(context.Background(), in, "", true, db.RepositoryOriginUser); err != nil {
 		t.Fatalf("second add: %v", err)
 	}
 	if len(got) != 1 {

@@ -4,7 +4,7 @@ Scrutineer can drive OpenAI's [codex](https://github.com/openai/codex) CLI
 instead of claude-code, selected with `-backend codex` (or `backend: codex` in
 `scrutineer.yaml`). The container, egress proxy, language profiles and
 workspace layout stay the same; only the agent CLI exec'd inside the per-scan
-container changes. This document records what the codex harness maps onto,
+container changes. This document records what the codex backend maps onto,
 where it differs from claude, and what's still rough.
 
 ## Setup
@@ -19,23 +19,25 @@ so there's nothing to install. Set the credential and start scrutineer:
 or in `scrutineer.yaml`:
 
     backend: codex
-    default_model: gpt-5.6-sol
+    default_model: gpt-6-sol
     models:
-      - name: GPT-5.6 Sol
-        id:   gpt-5.6-sol
+      - name: GPT-6 Sol
+        id:   gpt-6-sol
         tier: high
-      - name: GPT-5.6 Terra
-        id:   gpt-5.6-terra
-      - name: GPT-5.6 Luna
-        id:   gpt-5.6-luna
+      - name: GPT-6 Luna
+        id:   gpt-6-luna
         tier: mid
       - name: GPT-6 Astra
         id:   gpt-6-astra
         tier: max
+      - name: GPT-5.6 Sol
+        id:   gpt-5.6-sol
+      - name: GPT-5.6 Terra
+        id:   gpt-5.6-terra
+      - name: GPT-5.6 Luna
+        id:   gpt-5.6-luna
       - name: GPT-5.5
         id:   gpt-5.5
-      - name: GPT-5.2
-        id:   gpt-5.2
       - name: Daybreak Blue
         id:   gpt-daybreak-blue-latest
 
@@ -49,7 +51,7 @@ the default for that tier in `/settings`.
 requires separate OpenAI approval and provisioning and is hidden from Codex's
 own picker, so Scrutineer does not include it in the built-in defaults. The
 example above shows how approved operators can add it explicitly; placing it
-last preserves Sol as the default if `default_model` is omitted.
+last preserves GPT-6 Sol as the default if `default_model` is omitted.
 
 Model ids must be in the pinned codex version's built-in catalog
 (`codex-rs/models-manager/models.json` at the release tag stored in the
@@ -96,11 +98,27 @@ To point codex at a different endpoint, pass `-model-base-url` or set
 `model_base_url:` in config; scrutineer adds the host to the allowlist and
 passes the value to codex as `openai_base_url`.
 
+To select an OpenAI cyber access program (the Responses API's
+`access_programs.cyber` field), set it in config:
+
+    codex:
+      cyber_access_program: daybreak_blue
+
+Accepted values are `standard`, `daybreak_blue` and `daybreak_red`; anything
+else, or setting it under a non-codex backend, is rejected at startup. The
+value is passed to every scan, chat turn and backend probe as
+`codex exec --cyber-access-program <value>` (inserted right after `exec`, so
+`exec resume` turns carry it too). It works with `CODEX_API_KEY` (the pinned
+release enables the `api_key_cyber_access_programs` feature by default) and
+with `codex.auth_file`. It only *selects* the program: the organization,
+project and model must already be approved for it, and leaving it unset keeps
+the server default.
+
 The codex backend requires the containerised runner. `--no-container` with
 `-backend codex` is rejected at startup: the codex binary lives in the runner
 image, not on the host, and the local fallback (`LocalClaude`) is claude-only.
 
-## How the harness maps
+## How the backend maps
 
 Everything the container runner asks of the agent CLI goes through the
 `Harness` interface (`internal/worker/harness.go`). The codex values:
@@ -190,7 +208,7 @@ item-level `error` events surface as errors, `turn.completed` becomes the
 result event with token usage, and unknown shapes fall through as raw text
 rather than being dropped. Reports of rough edges welcome on #211.
 
-## Adding another harness
+## Adding another backend
 
 Opencode (and any other agent CLI) slots in the same way: a struct
 implementing `Harness` in its own `internal/worker/harness_<name>.go`, an

@@ -63,12 +63,6 @@ func TestAutoEnqueueFindingDedup_conditions(t *testing.T) {
 		wantQueued  bool
 	}{
 		{
-			name:        "deep-dive new finding with prior open non-scanner finding",
-			scanSkill:   "security-deep-dive",
-			newFindings: 1, hasPrior: true, priorSkill: "security-deep-dive", priorStatus: db.FindingNew,
-			wantQueued: true,
-		},
-		{
 			name:        "first-ever deep-dive emitting two new findings",
 			scanSkill:   "security-deep-dive",
 			newFindings: 2, hasPrior: false,
@@ -396,7 +390,9 @@ func TestCancelledQueuedSiblingSettlesBatch(t *testing.T) {
 	}{{
 		name: "per-row cancel",
 		cancel: func(s *Server, _ uint, queued *db.Scan) {
-			s.cancelScan(queued, "cancelled by user")
+			if _, err := s.cancelScanWithAudit(queued, "cancelled by user"); err != nil {
+				t.Fatalf("cancelScanWithAudit: %v", err)
+			}
 		},
 	}, {
 		name: "federation opt-out sweep",

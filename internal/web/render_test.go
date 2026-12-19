@@ -128,6 +128,9 @@ func TestPageTemplatesCloseTheLayoutTheyOpen(t *testing.T) {
 	}
 	var pages int
 	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
 		body, err := fs.ReadFile(tmplFS, "templates/"+entry.Name())
 		if err != nil {
 			t.Fatal(err)

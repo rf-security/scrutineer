@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sort"
@@ -16,6 +17,18 @@ import (
 // edits require the scan's finding scope; notes, communications, references,
 // labels, and history remain repository-scoped. Browser form edits use
 // separate routes.
+
+// scanWriteDeniedFields lists finding fields a scan-token PATCH may not
+// write. suggested_fix and its base commit are set only by the host-side
+// patch_gate after the applicability check and recorded as an immutable
+// RemediationAttempt; a scan that could set them directly would plant its
+// own patch for findingPatchDownload and the bundle's patch.diff to export.
+// minimized_reproducer is written only by the minimize parser after its checks.
+var scanWriteDeniedFields = []struct{ field, owner string }{
+	{"suggested_fix", "the host applicability gate owns it"},
+	{"suggested_fix_commit", "the host applicability gate owns it"},
+	{"minimized_reproducer", "only the minimize skill's parser writes it"},
+}
 
 func (s *Server) apiPatchFinding(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(r.PathValue("id"))
@@ -37,9 +50,16 @@ func (s *Server) apiPatchFinding(w http.ResponseWriter, r *http.Request) {
 	}
 	if status, changesStatus := body.Fields["status"]; changesStatus {
 		switch db.FindingLifecycle(status) {
-		case db.FindingRejected, db.FindingDuplicate:
+		case db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity:
 			writeAPIError(w, http.StatusForbidden,
-				"scan tokens may not set finding status to rejected or duplicate")
+				"scan tokens may not set finding status to rejected, duplicate or not_security")
+			return
+		}
+	}
+	for _, denied := range scanWriteDeniedFields {
+		if _, has := body.Fields[denied.field]; has {
+			writeAPIError(w, http.StatusForbidden,
+				"scan tokens may not set "+denied.field+"; "+denied.owner)
 			return
 		}
 	}
@@ -119,7 +139,7 @@ func (s *Server) apiAddFindingCommunication(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	c, err := db.AddFindingCommunication(s.DB, id, body.Channel, body.Direction, body.Actor, body.Body, body.OfferedHelp, body.At)
+	c, err := db.AddFindingCommunication(s.DB.WithContext(r.Context()), id, body.Channel, body.Direction, body.Actor, body.Body, body.OfferedHelp, body.At, sourceFromRequest(r))
 	if err != nil {
 		writeAPIError(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -189,7 +209,7 @@ func (s *Server) apiSetFindingLabels(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "body must be JSON with a labels array")
 		return
 	}
-	if err := db.SetFindingLabels(s.DB, id, body.Labels); err != nil {
+	if err := db.SetFindingLabels(s.DB.WithContext(r.Context()), id, body.Labels, sourceFromRequest(r), ""); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -233,4 +253,61 @@ func sourceFromRequest(r *http.Request) db.FindingSource {
 		return db.SourceModel
 	}
 	return db.SourceAnalyst
+}
+
+// apiRecordFindingSubmission records a report a skill filed with an outside
+// recipient. Only PVR is filed by a skill; VINCE and Akrites submissions are
+// recorded by their own pages.
+func (s *Server) apiRecordFindingSubmission(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.findingScoped(w, r)
+	if !ok {
+		return
+	}
+	scan := scanFromRequest(r)
+	if scan == nil || scan.FindingID == nil || *scan.FindingID != id {
+		writeAPIError(w, http.StatusForbidden, "scan may only record submissions for its scoped finding")
+		return
+	}
+	body, ok := decodeAPIBody[struct {
+		Channel    string          `json:"channel"`
+		Endpoint   string          `json:"endpoint"`
+		ExternalID string          `json:"external_id"`
+		URL        string          `json:"url"`
+		Summary    string          `json:"summary"`
+		Actor      string          `json:"actor"`
+		Body       string          `json:"body"`
+		Request    json.RawMessage `json:"request"`
+		Response   json.RawMessage `json:"response"`
+	}](w, r, "body must be JSON")
+	if !ok {
+		return
+	}
+	if body.Channel != db.DisclosureChannelPVR {
+		writeAPIError(w, http.StatusUnprocessableEntity, "channel must be pvr")
+		return
+	}
+	if body.ExternalID == "" || body.URL == "" || body.Body == "" || len(body.Request) == 0 {
+		writeAPIError(w, http.StatusUnprocessableEntity, "external_id, url, body and request are required")
+		return
+	}
+	repoID, _ := s.findingRepoID(id)
+	submission := db.DisclosureSubmission{
+		FindingID: id, Channel: body.Channel, Endpoint: body.Endpoint, ExternalID: body.ExternalID, URL: body.URL,
+		Status: "submitted", Actor: body.Actor, Request: string(body.Request), Response: string(body.Response),
+	}
+	err := db.RecordDisclosureSubmission(s.DB.WithContext(r.Context()), &submission, db.DisclosureOutreach{
+		ReferenceURL: body.URL, ReferenceTags: "ghsa-upstream", ReferenceSummary: body.Summary,
+		CommunicationChannel: "ghsa", CommunicationActor: body.Actor, CommunicationBody: body.Body,
+		AuditKind: db.AuditEventDisclosurePVRSubmitted, AuditSource: sourceFromRequest(r),
+		AuditPayload: map[string]any{db.AuditKeyRepositoryID: repoID, "ghsa_id": body.ExternalID, "url": body.URL},
+	})
+	if errors.Is(err, db.ErrFindingNonViable) {
+		writeAPIError(w, http.StatusPreconditionFailed, err.Error())
+		return
+	}
+	if err != nil {
+		writeAPIError(w, findingWriteErrorStatus(err, http.StatusUnprocessableEntity), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, submission)
 }

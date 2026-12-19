@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"scrutineer/internal/db"
 )
@@ -40,7 +42,7 @@ func TestFindingFields(t *testing.T) {
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("status = %d, want 303; body=%s", w.Code, w.Body)
 	}
-	if loc := w.Header().Get("Location"); loc != fmt.Sprintf("/findings/%d", f.ID) {
+	if loc := w.Header().Get("Location"); loc != fmt.Sprintf("/findings/%d#disclosure-fields", f.ID) {
 		t.Errorf("Location = %q", loc)
 	}
 
@@ -239,6 +241,37 @@ func TestFindingCommunications(t *testing.T) {
 	}
 }
 
+// TestFindingNotes pins the analyst author on finding-page notes, the refusal
+// of an empty note, and the timestamp-only line of a note saved without one.
+func TestFindingNotes(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f := seedFindingForForm(t, s)
+	legacy := db.FindingNote{FindingID: f.ID, Body: "legacy note", CreatedAt: time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC)}
+	s.DB.Create(&legacy)
+	path := fmt.Sprintf("/findings/%d/notes", f.ID)
+
+	if w := postForm(t, s, path, url.Values{"body": {"  "}}); w.Code != http.StatusUnprocessableEntity {
+		t.Errorf("empty note: status = %d, want 422", w.Code)
+	}
+	if w := postForm(t, s, path, url.Values{"body": {"checked the parser"}}); w.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303; body=%s", w.Code, w.Body)
+	}
+	var rows []db.FindingNote
+	s.DB.Where("finding_id = ?", f.ID).Order("id").Find(&rows)
+	if len(rows) != 2 || rows[1].Body != "checked the parser" || rows[1].By != "analyst" {
+		t.Fatalf("notes = %+v, want the legacy note plus one by analyst", rows)
+	}
+
+	body := getPage(t, s, fmt.Sprintf("/findings/%d", f.ID)).Body.String()
+	if want := "analyst · " + rows[1].CreatedAt.Format("2006-01-02 15:04"); !strings.Contains(body, want) {
+		t.Errorf("page missing %q", want)
+	}
+	if want := ">2026-01-02 03:04</div>"; !strings.Contains(body, want) {
+		t.Errorf("legacy note line missing %q", want)
+	}
+}
+
 func TestFindingReferences(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
@@ -306,5 +339,37 @@ func TestFindingLabels(t *testing.T) {
 	}
 	if got := labelsOf(); len(got) != 0 {
 		t.Errorf("labels after clear = %v, want []", got)
+	}
+}
+
+func TestFindingFieldsSummarySeverity(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	f := seedFindingForForm(t, s)
+	s.DB.Model(&f).Update("cwe", "CWE-79")
+
+	page := getPage(t, s, fmt.Sprintf("/findings/%d", f.ID)).Body.String()
+	if n := strings.Count(page, `name="severity"`); n != 1 {
+		t.Fatalf("severity inputs = %d, want 1", n)
+	}
+	summary, _, _ := strings.Cut(page, `id="disclosure-fields"`)
+	if !strings.Contains(summary, `name="severity"`) || !strings.Contains(summary, `name="anchor" value="finding-summary"`) {
+		t.Fatal("severity form is not in the summary block")
+	}
+
+	path := fmt.Sprintf("/findings/%d/fields", f.ID)
+	w := postForm(t, s, path, url.Values{"severity": {"Low"}, "anchor": {"finding-summary"}})
+	if loc := w.Header().Get("Location"); w.Code != http.StatusSeeOther || loc != fmt.Sprintf("/findings/%d#finding-summary", f.ID) {
+		t.Fatalf("status = %d, Location = %q", w.Code, loc)
+	}
+	var got db.Finding
+	s.DB.First(&got, f.ID)
+	if got.Severity != "Low" || got.CWE != "CWE-79" {
+		t.Errorf("severity = %q, cwe = %q; want Low, CWE-79", got.Severity, got.CWE)
+	}
+
+	w = postForm(t, s, path, url.Values{"severity": {"High"}, "anchor": {"elsewhere"}})
+	if loc := w.Header().Get("Location"); loc != fmt.Sprintf("/findings/%d#disclosure-fields", f.ID) {
+		t.Errorf("unknown anchor: Location = %q", loc)
 	}
 }

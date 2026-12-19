@@ -14,21 +14,21 @@
   {{if index $tm "components"}}
   <details open class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Components
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
     </summary>
     <section class="pb-4">
       <table class="table w-full">
-        <thead><tr><th>Name</th><th>In scope</th><th>Touches</th><th>Entry points</th><th>Source</th></tr></thead>
+        <thead><tr><th>Name</th><th>In scope</th><th>Touches</th><th>Entry points</th><th>Evidence</th></tr></thead>
         <tbody>
         {{range index $tm "components"}}
           <tr>
-            <td class="font-medium whitespace-normal">{{index . "name"}}</td>
-            <td>{{if index . "in_scope"}}<span class="badge-secondary">in</span>{{else}}<span class="badge-destructive">out</span>{{if index . "reason"}} <span class="text-xs text-muted-foreground">{{index . "reason"}}</span>{{end}}{{end}}</td>
-            <td class="whitespace-normal text-sm">{{range $i, $t := index . "touches"}}{{if $i}}, {{end}}{{$t}}{{end}}</td>
-            <td class="whitespace-normal text-sm">{{range $i, $e := index . "entry_points"}}{{if $i}}, {{end}}<code>{{$e}}</code>{{end}}</td>
+            <td class="font-medium">{{index . "name"}}</td>
+            <td>{{if index . "in_scope"}}<span class="badge-secondary">in</span>{{else}}<span class="badge-outline">out</span>{{if index . "reason"}} <span class="text-xs text-muted-foreground">{{index . "reason"}}</span>{{end}}{{end}}</td>
+            <td class="text-sm">{{range $i, $t := index . "touches"}}{{if $i}}, {{end}}{{$t}}{{end}}</td>
+            <td class="text-sm">{{range $i, $e := index . "entry_points"}}{{if $i}}, {{end}}<code>{{$e}}</code>{{end}}</td>
             <td class="text-xs text-muted-foreground">{{template "tm-prov" .}}</td>
           </tr>
         {{end}}
@@ -41,21 +41,21 @@
   {{if index $tm "entry_points"}}
   <details open class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Entry-point trust table
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
     </summary>
     <section class="pb-4">
       <table class="table w-full">
-        <thead><tr><th>Entry point</th><th>Parameter</th><th>Attacker-controllable</th><th>Caller must enforce</th><th>Source</th></tr></thead>
+        <thead><tr><th>Entry point</th><th>Parameter</th><th>Attacker-controllable</th><th>Caller must enforce</th><th>Evidence</th></tr></thead>
         <tbody>
         {{range index $tm "entry_points"}}
           <tr>
-            <td class="whitespace-normal"><code>{{index . "entry_point"}}</code></td>
-            <td class="whitespace-normal text-sm">{{index . "parameter"}}</td>
+            <td><code>{{index . "entry_point"}}</code></td>
+            <td class="text-sm">{{index . "parameter"}}</td>
             <td>{{$ac := index . "attacker_controllable"}}{{if eq $ac "yes"}}<span class="badge-destructive">yes</span>{{else if eq $ac "conditional"}}<span class="badge-primary">conditional</span>{{if index . "condition"}} <span class="text-xs text-muted-foreground">{{index . "condition"}}</span>{{end}}{{else}}<span class="badge-secondary">no</span>{{end}}</td>
-            <td class="whitespace-normal text-sm">{{index . "caller_must_enforce"}}</td>
+            <td class="text-sm">{{index . "caller_must_enforce"}}</td>
             <td class="text-xs text-muted-foreground">{{template "tm-prov" .}}</td>
           </tr>
         {{end}}
@@ -68,20 +68,20 @@
   {{if index $tm "trust_boundaries"}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Trust boundaries
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
     </summary>
     <section class="pb-4">
       <table class="table w-full mb-4">
-        <thead><tr><th>Component</th><th>Boundary</th><th>Reachability precondition</th><th>Source</th></tr></thead>
+        <thead><tr><th>Component</th><th>Boundary</th><th>Reachability precondition</th><th>Evidence</th></tr></thead>
         <tbody>
         {{range index $tm "trust_boundaries"}}
           <tr>
-            <td class="font-medium whitespace-normal">{{index . "component"}}</td>
-            <td class="whitespace-normal text-sm">{{with index . "boundary"}}{{.}}{{end}}</td>
-            <td class="whitespace-normal text-muted-foreground text-sm">{{index . "reachability_precondition"}}</td>
+            <td class="font-medium">{{index . "component"}}</td>
+            <td class="text-sm">{{with index . "boundary"}}{{.}}{{end}}</td>
+            <td class="text-muted-foreground text-sm">{{index . "reachability_precondition"}}</td>
             <td class="text-xs text-muted-foreground">{{template "tm-prov" .}}</td>
           </tr>
         {{end}}
@@ -89,11 +89,11 @@
       </table>
       {{$adv := index $tm "adversaries"}}{{if $adv}}
       <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-2 text-sm">
-        <dt class="text-muted-foreground">Adversaries in scope</dt>
+        <dt class="text-muted-foreground font-semibold">Adversaries in scope</dt>
         <dd>{{range $i, $a := index $adv "in_scope"}}{{if $i}}; {{end}}{{$a}}{{end}}</dd>
-        <dt class="text-muted-foreground">Adversaries out of scope</dt>
+        <dt class="text-muted-foreground font-semibold">Adversaries out of scope</dt>
         <dd>{{range $i, $a := index $adv "out_of_scope"}}{{if $i}}; {{end}}{{$a}}{{end}}</dd>
-        {{if index $adv "threshold"}}<dt class="text-muted-foreground">Threshold</dt><dd>{{index $adv "threshold"}}</dd>{{end}}
+        {{if index $adv "threshold"}}<dt class="text-muted-foreground font-semibold">Threshold</dt><dd>{{index $adv "threshold"}}</dd>{{end}}
       </dl>
       {{end}}
     </section>
@@ -103,21 +103,21 @@
   {{if index $tm "properties_provided"}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Properties
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
     </summary>
     <section class="pb-4">
-      <h4 class="text-xs font-medium text-muted-foreground uppercase mb-2">Provided</h4>
+      <h4 class="text-sm font-semibold mb-2">Provided</h4>
       <table class="table w-full mb-4">
-        <thead><tr><th>Property</th><th>Conditions</th><th>Violation</th><th>Tier</th><th>Source</th></tr></thead>
+        <thead><tr><th>Property</th><th>Conditions</th><th>Violation</th><th>Tier</th><th>Evidence</th></tr></thead>
         <tbody>
         {{range index $tm "properties_provided"}}
           <tr>
-            <td class="font-medium whitespace-normal">{{index . "property"}}</td>
-            <td class="whitespace-normal text-sm">{{index . "conditions"}}</td>
-            <td class="whitespace-normal text-sm">{{index . "violation_symptom"}}</td>
+            <td class="font-medium">{{index . "property"}}</td>
+            <td class="text-sm">{{index . "conditions"}}</td>
+            <td class="text-sm">{{index . "violation_symptom"}}</td>
             <td>{{$t := index . "severity_tier"}}{{if eq $t "security"}}<span class="badge-destructive">security</span>{{else}}<span class="badge-secondary">{{$t}}</span>{{end}}</td>
             <td class="text-xs text-muted-foreground">{{template "tm-prov" .}}</td>
           </tr>
@@ -125,14 +125,14 @@
         </tbody>
       </table>
       {{if index $tm "properties_not_provided"}}
-      <h4 class="text-xs font-medium text-muted-foreground uppercase mb-2">Not provided</h4>
+      <h4 class="text-sm font-semibold mb-2">Not provided</h4>
       <table class="table w-full mb-4">
-        <thead><tr><th>Property</th><th>Reason</th><th></th><th>Source</th></tr></thead>
+        <thead><tr><th>Property</th><th>Reason</th><th></th><th>Evidence</th></tr></thead>
         <tbody>
         {{range index $tm "properties_not_provided"}}
           <tr>
-            <td class="font-medium whitespace-normal">{{index . "property"}}</td>
-            <td class="whitespace-normal text-sm">{{index . "reason"}}</td>
+            <td class="font-medium">{{index . "property"}}</td>
+            <td class="text-sm">{{index . "reason"}}</td>
             <td>{{if index . "false_friend"}}<span class="badge-primary">false friend</span>{{end}}</td>
             <td class="text-xs text-muted-foreground">{{template "tm-prov" .}}</td>
           </tr>
@@ -141,7 +141,7 @@
       </table>
       {{end}}
       {{if index $tm "downstream_responsibilities"}}
-      <h4 class="text-xs font-medium text-muted-foreground uppercase mb-2">Caller responsibilities</h4>
+      <h4 class="text-sm font-semibold mb-2">Caller responsibilities</h4>
       <ul class="text-sm list-disc pl-5">
         {{range index $tm "downstream_responsibilities"}}<li>{{.}}</li>{{end}}
       </ul>
@@ -153,7 +153,7 @@
   {{if index $tm "known_non_findings"}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Known non-findings
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
@@ -164,8 +164,8 @@
         <tbody>
         {{range index $tm "known_non_findings"}}
           <tr>
-            <td class="whitespace-normal text-sm">{{index . "reported_as"}}</td>
-            <td class="whitespace-normal text-sm">{{index . "why_safe"}}</td>
+            <td class="text-sm">{{index . "reported_as"}}</td>
+            <td class="text-sm">{{index . "why_safe"}}</td>
             <td class="text-xs text-muted-foreground"><code>{{index . "cites"}}</code></td>
           </tr>
         {{end}}
@@ -178,7 +178,7 @@
   {{if index $tm "open_questions"}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Open questions
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
@@ -190,8 +190,8 @@
         {{range index $tm "open_questions"}}
           <tr>
             <td class="text-xs text-muted-foreground"><code>{{index . "field"}}</code></td>
-            <td class="whitespace-normal text-sm">{{index . "claim"}}</td>
-            <td class="whitespace-normal text-sm">{{index . "proposed"}}</td>
+            <td class="text-sm">{{index . "claim"}}</td>
+            <td class="text-sm">{{index . "proposed"}}</td>
           </tr>
         {{end}}
         </tbody>
@@ -203,21 +203,21 @@
   {{if index $tm "boundaries"}}
   <details open class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Trust boundaries
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
     </summary>
     <section class="pb-4">
       <table class="table w-full mb-4">
-        <thead><tr><th>Actor</th><th>Trusted</th><th>Controls</th><th>Source</th></tr></thead>
+        <thead><tr><th>Actor</th><th>Trusted</th><th>Controls</th><th>Evidence</th></tr></thead>
         <tbody>
         {{range index $tm "boundaries"}}
           <tr>
-            <td class="font-medium whitespace-normal">{{index . "actor"}}</td>
+            <td class="font-medium">{{index . "actor"}}</td>
             <td>{{$t := index . "trusted"}}{{if eq $t "no"}}<span class="badge-destructive">no</span>{{else if eq $t "conditional"}}<span class="badge-primary">conditional</span>{{else}}<span class="badge-secondary">yes</span>{{end}}</td>
-            <td class="whitespace-normal text-sm">{{index . "controls"}}</td>
-            <td class="whitespace-normal text-muted-foreground text-xs">{{index . "source"}}</td>
+            <td class="text-sm">{{index . "controls"}}</td>
+            <td class="text-muted-foreground text-xs">{{index . "source"}}</td>
           </tr>
         {{end}}
         </tbody>
@@ -232,7 +232,7 @@
   {{if index $tm "sink_primitives"}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Sink primitives
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
@@ -240,7 +240,7 @@
     <section class="pb-4">
       <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-2 text-sm">
         {{range $class, $prims := index $tm "sink_primitives"}}
-          <dt class="text-muted-foreground">{{$class}}</dt>
+          <dt class="text-muted-foreground font-semibold">{{$class}}</dt>
           <dd>{{range $i, $p := $prims}}{{if $i}}, {{end}}<code>{{$p}}</code>{{end}}</dd>
         {{end}}
       </dl>
@@ -251,7 +251,7 @@
   {{if index $tm "inventory"}}
   <details open class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Sink inventory
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
@@ -263,12 +263,12 @@
         {{range index $tm "inventory"}}
           <tr>
             <td><code>{{index . "id"}}</code></td>
-            <td class="whitespace-normal text-sm">{{index . "boundary"}}</td>
+            <td class="text-sm">{{index . "boundary"}}</td>
             {{$loc := index . "location"}}
-            <td class="whitespace-normal">{{template "loc-link" (dict "RepoID" $repoID "Commit" $commit "Location" $loc)}}</td>
-            <td class="whitespace-normal"><span class="badge-outline">{{index . "class"}}</span></td>
-            <td class="whitespace-normal text-sm">{{index . "primitive"}}</td>
-            <td class="whitespace-normal text-muted-foreground text-sm">{{index . "consumes"}}</td>
+            <td>{{template "loc-link" (dict "RepoID" $repoID "Commit" $commit "Location" $loc)}}</td>
+            <td><span class="badge-outline">{{index . "class"}}</span></td>
+            <td class="text-sm">{{index . "primitive"}}</td>
+            <td class="text-muted-foreground text-sm">{{index . "consumes"}}</td>
           </tr>
         {{end}}
         </tbody>
@@ -284,17 +284,17 @@
   {{$method := index $tm "method"}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Inventory method
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
     </summary>
     <section class="pb-4">
       <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-2 text-sm mb-4">
-        <dt class="text-muted-foreground">Scope</dt><dd>{{index $method "scope"}}</dd>
-        <dt class="text-muted-foreground">Inventory</dt><dd>{{index $method "inventory_count"}} entries</dd>
-        <dt class="text-muted-foreground">Ruled out</dt><dd>{{index $method "ruled_out_count"}} entries</dd>
-        <dt class="text-muted-foreground">Unresolved</dt><dd>{{index $method "unresolved_count"}} entries</dd>
+        <dt class="text-muted-foreground font-semibold">Scope</dt><dd>{{index $method "scope"}}</dd>
+        <dt class="text-muted-foreground font-semibold">Inventory</dt><dd>{{index $method "inventory_count"}} entries</dd>
+        <dt class="text-muted-foreground font-semibold">Ruled out</dt><dd>{{index $method "ruled_out_count"}} entries</dd>
+        <dt class="text-muted-foreground font-semibold">Unresolved</dt><dd>{{index $method "unresolved_count"}} entries</dd>
       </dl>
       {{if index $method "grep_patterns"}}
       <table class="table w-full">
@@ -302,12 +302,12 @@
         <tbody>
         {{range index $method "grep_patterns"}}
           <tr>
-            <td class="whitespace-normal"><span class="badge-outline">{{index . "class"}}</span></td>
-            <td class="whitespace-normal"><code>{{index . "primitive"}}</code></td>
-            <td class="whitespace-normal text-xs"><code>{{index . "command"}}</code></td>
+            <td><span class="badge-outline">{{index . "class"}}</span></td>
+            <td><code>{{index . "primitive"}}</code></td>
+            <td class="text-xs"><code>{{index . "command"}}</code></td>
             <td>{{index . "hit_count"}}</td>
-            <td class="whitespace-normal text-sm">{{range $i, $sink := index . "inventory_sinks"}}{{if $i}}, {{end}}<code>{{$sink}}</code>{{end}}</td>
-            <td class="whitespace-normal text-sm">{{range $i, $hit := index . "excluded_hits"}}{{if $i}}; {{end}}<code>{{index $hit "location"}}</code> ({{index $hit "category"}}: {{index $hit "reason"}}){{end}}</td>
+            <td class="text-sm">{{range $i, $sink := index . "inventory_sinks"}}{{if $i}}, {{end}}<code>{{$sink}}</code>{{end}}</td>
+            <td class="text-sm">{{range $i, $hit := index . "excluded_hits"}}{{if $i}}; {{end}}<code>{{index $hit "location"}}</code> ({{index $hit "category"}}: {{index $hit "reason"}}){{end}}</td>
           </tr>
         {{end}}
         </tbody>
@@ -322,7 +322,7 @@
   {{if index $tm "ruled_out"}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Ruled out
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
@@ -335,7 +335,7 @@
           <tr>
             <td><code>{{range $i, $s := index . "sinks"}}{{if $i}}, {{end}}{{$s}}{{end}}</code></td>
             <td class="text-muted-foreground">{{index . "step"}}</td>
-            <td class="whitespace-normal text-sm">{{if index . "summary"}}{{index . "summary"}}{{else}}{{index . "reason"}}{{end}}</td>
+            <td class="text-sm">{{if index . "summary"}}{{index . "summary"}}{{else}}{{index . "reason"}}{{end}}</td>
           </tr>
         {{end}}
         </tbody>
@@ -347,7 +347,7 @@
   {{if index $tm "prior_art"}}
   <details class="group border-b">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Prior art
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>
@@ -359,7 +359,7 @@
   {{if index $tm "reach"}}
   <details class="group border-b last:border-b-0">
     <summary class="w-full outline-none rounded-md focus-visible:ring-ring/50 focus-visible:ring-[3px]">
-      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-sm font-medium hover:underline">
+      <h3 class="flex flex-1 items-center justify-between gap-4 py-4 text-base font-semibold hover:underline">
         Reach
         <i data-lucide="chevron-down" class="text-muted-foreground size-4 shrink-0 transition-transform duration-200 group-open:rotate-180"></i>
       </h3>

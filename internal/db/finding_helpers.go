@@ -1,7 +1,6 @@
 package db
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -28,10 +27,7 @@ var ghsaIDRE = regexp.MustCompile("^" + GHSAIDPattern + "$")
 
 const (
 	findingWriteRetryTimeout = 5 * time.Second
-	findingWriteMaxDelay     = 100 * time.Millisecond
 	findingCapHistoryMaxRows = 20
-	sqliteBusyCode           = 5
-	sqliteBusySnapshotCode   = 517
 )
 
 var errFindingWriteConflict = errors.New("finding changed concurrently")
@@ -64,6 +60,7 @@ func validateFindingField(field, value string) error {
 //
 // No-op when the new value equals the current stored value; the history
 // row is only written on an actual change.
+// Status and severity changes also append an AuditEvent in the same transaction.
 func WriteFindingField(gdb *gorm.DB, findingID uint, field, newValue string, source FindingSource, by string) error {
 	// The column update, its history row, and any dependent CVSS-score
 	// sync must commit together: a failure between them would change the
@@ -125,7 +122,7 @@ func WriteFindingField(gdb *gorm.DB, findingID uint, field, newValue string, sou
 		if field == "cvss_v4_vector" {
 			return syncCVSSv4Score(tx, &f, newValue, source, by)
 		}
-		return nil
+		return logFindingMutation(tx, &f, field, old, newValue, source, by)
 	})
 }
 
@@ -179,7 +176,7 @@ func ReconcileFindingSeverityCap(
 		if err := conditionalFindingUpdate(tx, f.ID, "severity", f.Severity, effective); err != nil {
 			return fmt.Errorf("reconcile severity: %w", err)
 		}
-		return tx.Create(&FindingHistory{
+		if err := tx.Create(&FindingHistory{
 			FindingID: f.ID,
 			Field:     "severity",
 			OldValue:  f.Severity,
@@ -187,7 +184,10 @@ func ReconcileFindingSeverityCap(
 			Source:    source,
 			By:        by,
 			CreatedAt: time.Now(),
-		}).Error
+		}).Error; err != nil {
+			return err
+		}
+		return logFindingMutation(tx, &f, "severity", f.Severity, effective, source, by)
 	})
 	return effective, err
 }
@@ -332,25 +332,7 @@ func FindingWriteTransaction(gdb *gorm.DB, findingID uint, write func(*gorm.DB) 
 	// without invoking SQLite's busy handler. Give whole-transaction retries
 	// the same time budget as our connection's busy_timeout, and honor a
 	// shorter caller deadline or cancellation throughout the wait.
-	ctx, cancel := context.WithTimeout(gdb.Statement.Context, findingWriteRetryTimeout)
-	defer cancel()
-	gdb = gdb.WithContext(ctx)
-	for attempt := 1; ; attempt++ {
-		err := gdb.Transaction(write)
-		if err == nil {
-			return nil
-		}
-		delay, retryable := findingWriteRetryDelay(err, attempt)
-		if !retryable {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return errors.Join(err, ctxErr)
-			}
-			return err
-		}
-		if waitErr := retry.Sleep(ctx, delay); waitErr != nil {
-			return fmt.Errorf("write finding %d stopped after %d attempts: %w", findingID, attempt, errors.Join(err, waitErr))
-		}
-	}
+	return retryTransaction(gdb.Statement.Context, gdb, findingWriteRetryTimeout, fmt.Sprintf("write finding %d", findingID), nil, findingWriteRetryDelay, write)
 }
 
 // conditionalFindingUpdate is the optimistic compare-and-swap shared by
@@ -371,28 +353,21 @@ func conditionalFindingUpdate(gdb *gorm.DB, findingID uint, column string, oldVa
 }
 
 func findingWriteRetryDelay(err error, attempt int) (time.Duration, bool) {
-	if errors.Is(err, errFindingWriteConflict) || isPostgresSerializationFailure(err) {
+	if errors.Is(err, errFindingWriteConflict) {
 		return 0, true
 	}
-	var sqliteErr interface{ Code() int }
-	if !errors.As(err, &sqliteErr) || sqliteErr.Code()&0xff != sqliteBusyCode {
-		return 0, false
+	if isPostgresSerializationFailure(err) {
+		return retry.BackoffDelay(attempt, time.Millisecond, writeRetryMaxDelay), true
 	}
-	// A stale WAL snapshot needs a fresh transaction immediately; an active
-	// writer needs time to release its lock. Both retries start after rollback.
-	if sqliteErr.Code() == sqliteBusySnapshotCode {
-		return 0, true
-	}
-	return retry.BackoffDelay(attempt, time.Millisecond, findingWriteMaxDelay), true
+	return sqliteBusyRetryDelay(err, attempt)
 }
 
-// isPostgresSerializationFailure is the Postgres analogue of the SQLite busy
-// check in findingWriteRetryDelay: pgx
-// reports a serialization_failure (SQLSTATE 40001) or deadlock_detected (40P01)
-// when a concurrent transaction wins the compare-and-swap. Like the SQLite
-// case, the owned transaction must be restarted against a fresh snapshot. The
-// SQLState() method is matched structurally so the db package keeps no direct
-// pgconn dependency.
+// isPostgresSerializationFailure reports a deadlock (SQLSTATE 40P01), or a
+// serialization failure (40001) on servers running at repeatable read or
+// serializable; at read committed a losing compare-and-swap updates no rows
+// instead. Either way the owned transaction restarts against a fresh snapshot.
+// SQLState() is matched structurally so the db package keeps no direct pgconn
+// dependency.
 func isPostgresSerializationFailure(err error) bool {
 	var pgErr interface{ SQLState() string }
 	if !errors.As(err, &pgErr) {
@@ -594,6 +569,7 @@ var findingFieldAccessors = map[string]func(*Finding) string{
 	"exploited_in_wild_evidence": func(f *Finding) string { return f.ExploitedInWildEvidence },
 	"mitigation":                 func(f *Finding) string { return f.Mitigation },
 	"mitigation_semgrep":         func(f *Finding) string { return f.MitigationSemgrep },
+	"minimized_reproducer":       func(f *Finding) string { return f.MinimizedReproducer },
 	"release_tag":                func(f *Finding) string { return f.ReleaseTag },
 	"release_url":                func(f *Finding) string { return f.ReleaseURL },
 	"last_revalidate_verdict":    func(f *Finding) string { return f.LastRevalidateVerdict },
@@ -655,8 +631,11 @@ func FindingDisclosureBlocked(f Finding) bool {
 	return f.ProductionViability == ProductionViabilityNonViable
 }
 
-// AddFindingCommunication records one external interaction.
-func AddFindingCommunication(gdb *gorm.DB, findingID uint, channel, direction, actor, body, offeredHelp string, at time.Time) (*FindingCommunication, error) {
+// AddFindingCommunication records one external interaction and appends a
+// disclosure.communication_recorded event in the same transaction. The event
+// keeps the channel and direction but never the body or actor text. When ctx
+// carries WithAuditScan the event is attributed to that scan.
+func AddFindingCommunication(gdb *gorm.DB, findingID uint, channel, direction, actor, body, offeredHelp string, at time.Time, source FindingSource) (*FindingCommunication, error) {
 	if at.IsZero() {
 		at = time.Now()
 	}
@@ -670,7 +649,28 @@ func AddFindingCommunication(gdb *gorm.DB, findingID uint, channel, direction, a
 		At:          at,
 		CreatedAt:   time.Now(),
 	}
-	if err := gdb.Create(c).Error; err != nil {
+	err := gdb.Transaction(func(tx *gorm.DB) error {
+		var f Finding
+		if err := tx.Select("id", "repository_id").First(&f, findingID).Error; err != nil {
+			return err
+		}
+		if err := tx.Create(c).Error; err != nil {
+			return err
+		}
+		payload := map[string]any{
+			AuditKeyRepositoryID: f.RepositoryID,
+			"communication_id":   c.ID,
+			"channel":            channel,
+			"direction":          direction,
+			"offered_help":       offeredHelp != "",
+		}
+		by := AuditScanAttribution(tx.Statement.Context, "", payload)
+		return LogEvent(tx, AuditEventInput{
+			Kind: AuditEventDisclosureCommunicationRecorded, SubjectType: AuditSubjectFinding, SubjectID: findingID,
+			Source: source, Actor: by, Payload: payload,
+		})
+	})
+	if err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -721,24 +721,43 @@ func AddFindingReference(gdb *gorm.DB, findingID uint, url, tags, summary string
 // SetFindingLabels replaces a finding's label set with the given names.
 // Labels not already in the DB are created with a default (no color).
 // Empty slice clears all labels.
-func SetFindingLabels(gdb *gorm.DB, findingID uint, names []string) error {
-	var f Finding
-	if err := gdb.First(&f, findingID).Error; err != nil {
-		return err
-	}
-	labels := make([]FindingLabel, 0, len(names))
+// Replacement and its attributed audit event are atomic; unchanged sets are no-ops.
+func SetFindingLabels(gdb *gorm.DB, findingID uint, names []string, source FindingSource, by string) error {
+	normalized := make([]string, 0, len(names))
 	for _, name := range names {
 		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
+		if name != "" {
+			normalized = append(normalized, name)
 		}
-		var l FindingLabel
-		if err := gdb.Where(FindingLabel{Name: name}).FirstOrCreate(&l).Error; err != nil {
+	}
+	slices.Sort(normalized)
+	normalized = slices.Compact(normalized)
+	return FindingWriteTransaction(gdb, findingID, func(tx *gorm.DB) error {
+		var f Finding
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Labels").First(&f, findingID).Error; err != nil {
 			return err
 		}
-		labels = append(labels, l)
-	}
-	return gdb.Model(&f).Association("Labels").Replace(labels)
+		old := make([]string, 0, len(f.Labels))
+		for _, label := range f.Labels {
+			old = append(old, label.Name)
+		}
+		slices.Sort(old)
+		if slices.Equal(old, normalized) {
+			return nil
+		}
+		labels := make([]FindingLabel, 0, len(normalized))
+		for _, name := range normalized {
+			var label FindingLabel
+			if err := tx.Where(FindingLabel{Name: name}).FirstOrCreate(&label).Error; err != nil {
+				return err
+			}
+			labels = append(labels, label)
+		}
+		if err := tx.Model(&f).Association("Labels").Replace(labels); err != nil {
+			return err
+		}
+		return logFindingMutation(tx, &f, "labels", old, normalized, source, by)
+	})
 }
 
 // SeedDefaultLabels ensures a baseline set of labels exists on startup.

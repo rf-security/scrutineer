@@ -11,9 +11,12 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +43,12 @@ type Options struct {
 	Dialect Dialect
 	DSN     string
 }
+
+// Repository origins record how a row was added.
+const (
+	RepositoryOriginUser       = "user"
+	RepositoryOriginDependency = "dependency"
+)
 
 type Repository struct {
 	ID   uint   `gorm:"primarykey"`
@@ -110,6 +119,11 @@ type Repository struct {
 	Posture        string `gorm:"index"`
 	PostureSummary string
 
+	// BaselineLevel is the highest OpenSSF Baseline level (1-3) whose
+	// applicable controls all passed on the latest compliance run, 0 when
+	// none did or the skill has not run. Overwritten on each compliance run.
+	BaselineLevel int
+
 	// Health is the evidence-based maintenance classification: active, stale,
 	// abandoned, or zombie. Empty means there is not yet enough evidence to
 	// make a classification.
@@ -124,7 +138,8 @@ type Repository struct {
 
 	// CloneError is set when the last clone/fetch attempt failed (repo
 	// deleted, made private, wrong URL). Non-empty means the repo is
-	// currently unreachable. Cleared on next successful clone.
+	// currently unreachable. A ref missing on a remote that answers does
+	// not set it. Cleared on next successful clone.
 	CloneError string
 
 	// DiskBytes caches the on-disk size of the persistent clone cache so
@@ -152,6 +167,8 @@ type Repository struct {
 	// cron expression. Empty inherits the global scan_schedule setting;
 	// "off" disables scheduling even when a global default is set.
 	ScanSchedule string
+	// Origin is user for a repository a person added and dependency for one SBOM resolution added.
+	Origin string `gorm:"index;not null;default:user"`
 	// UpstreamURL, when set, names the upstream this repository is a
 	// pushed staging copy of (no forge fork relationship). The scheduler
 	// force-syncs the repository from it (a mirror push that overwrites
@@ -311,11 +328,29 @@ type Scan struct {
 	FocusArea string `gorm:"type:text"`
 
 	// TriageScanID identifies the triage invocation that requested this scan.
-	// ExplorationMode is empty for planned audits; random-dig audits choose
-	// ExplorationPath from the filtered checkout without using the threat model.
+	// ExplorationMode is empty for planned audits. ExplorationPath records the
+	// source directory selected for a random dig or adversarial sweep.
 	TriageScanID    *uint `gorm:"index"`
 	ExplorationMode string
 	ExplorationPath string
+
+	// CandidateExperiment names the candidate_experiments entry this row
+	// trials. Written once at INSERT by enqueueSkillWith, never from a request
+	// body, form value, context.json or report.
+	CandidateExperiment string `gorm:"<-:create;uniqueIndex:idx_scans_candidate_root,priority:2"`
+	// CandidateOfScanID is the production scan this candidate is compared
+	// against. Non-nil marks a candidate, and every production write path
+	// refuses the row. Distinct from BaselineScanID (fix-validation anchor)
+	// and from the API's baseline_scan_id (DiffBaseScanID). The unique index
+	// allows one root candidate per baseline and experiment, while retries
+	// carry a ParentScanID and fall outside it.
+	CandidateOfScanID *uint `gorm:"<-:create;index;uniqueIndex:idx_scans_candidate_root,priority:1,where:candidate_of_scan_id IS NOT NULL AND parent_scan_id IS NULL"`
+	// CandidateConfigSHA256 is the experiment fingerprint at enqueue. Dispatch
+	// cancels the row when the live config no longer matches.
+	CandidateConfigSHA256 string `gorm:"<-:create"`
+	// StagedThreatModelSHA256 digests the threat_model.json bytes actually
+	// staged (after promotion filtering). Empty when none was staged.
+	StagedThreatModelSHA256 string
 
 	// RescanMode records the actual coverage mode for this scan. Empty and
 	// "full" mean ordinary full coverage. "diff" means the worker staged a
@@ -348,6 +383,10 @@ type Scan struct {
 	// a docker/profiles/<name>/ entry. Persisted so retries reuse the
 	// operator's override and the UI can show the chosen ecosystem.
 	Profile string `gorm:"index"`
+	// EgressPolicy is the scan_egress_policies name the operator picked for
+	// this scan. Empty when the scan has none. Set only from the operator UI
+	// and carried on retry, never from the skill API or a follow-up hook.
+	EgressPolicy string
 
 	// Backend is the harness (agent CLI) that ran this scan — the -backend
 	// value, e.g. "claude" or "codex". Stamped by the worker so a retry
@@ -355,9 +394,13 @@ type Scan struct {
 	// pass one harness's session/thread id to another's resume command.
 	// Empty on rows that predate the column or never reached the runner.
 	Backend string `gorm:"index"`
+	// BackendVersion is the version the agent CLI reported for this run.
+	// Empty when it could not be read or the row predates the column.
+	BackendVersion string
 	// Provider is the model id prefix selected by OpenCode. RunnerImage is the
-	// provider base image, and RunnerImageDigest is its resolved content digest
-	// or local image id. They make runs reproducible when an image tag moves.
+	// base image the scan ran on, before any language profile, and
+	// RunnerImageDigest is its resolved content digest or local image id. They
+	// make runs reproducible when an image tag moves.
 	Provider          string `gorm:"index"`
 	RunnerImage       string
 	RunnerImageDigest string
@@ -376,6 +419,12 @@ type Scan struct {
 	// claude-code hit --max-turns. They stay status=done because the
 	// partial report is real output, but keep SessionID so Retry can resume.
 	MaxTurnsHit bool `gorm:"not null;default:false"`
+	// MaxCostUSD is the optional per-scan spend cap in USD. 0 means no cap.
+	MaxCostUSD float64
+	// CostCapped marks scans that completed with partial output because the
+	// running cost estimate reached MaxCostUSD. They stay status=done because
+	// the partial report is real output, but keep SessionID so Retry can resume.
+	CostCapped bool `gorm:"not null;default:false"`
 	// ResumedFromScanID points at the lineage-root scan whose harness
 	// session and workspace a retry reuses. Nil on a fresh scan. Harness
 	// session stores are keyed by working directory, so a resuming run
@@ -393,6 +442,8 @@ type Scan struct {
 	// which is only set when the retry actually resumes a harness session
 	// — a retry of a done or cancelled scan has a parent but no session.
 	ParentScanID *uint `gorm:"index"`
+	// FallbackFromScanID identifies the failed threat-model that triggered an unscoped audit.
+	FallbackFromScanID *uint
 	// VerificationFeedback is operator guidance snapshotted for this verify run.
 	// It is not a verdict and is never copied into the finding's reproduction.
 	VerificationFeedback string `gorm:"type:text"`
@@ -416,7 +467,9 @@ type Scan struct {
 	StartedAt  *time.Time
 	FinishedAt *time.Time
 	CostUSD    float64
-	Turns      int
+	// SessionCostUSD is the highest reported cumulative cost of the harness session.
+	SessionCostUSD float64 `gorm:"not null;default:0"`
+	Turns          int
 	// Token usage from the claude-code result event. CacheWriteTokens is
 	// cache_creation_input_tokens; CacheReadTokens is
 	// cache_read_input_tokens. AutoMigrate adds these as zero-default
@@ -441,10 +494,9 @@ type Scan struct {
 	// Nil means a manual pause or an account pause without a reported reset.
 	PausedUntil *time.Time `gorm:"index"`
 
-	// ImportPayload carries the raw uploaded report for an ingest-skill
-	// run created by the /v1/import fallback. The worker stages it into
-	// the workspace at import/report before the skill starts. Empty for
-	// every other scan.
+	// ImportPayload carries an uploaded ingest report or a host-generated
+	// reflection transcript snapshot. The worker stages these immutable input
+	// bytes at import/report before the skill starts. Empty for other scans.
 	ImportPayload []byte
 
 	FindingsCount int
@@ -461,7 +513,7 @@ func (s Scan) Resumable() bool {
 	if s.SessionID == "" {
 		return false
 	}
-	return s.Status == ScanFailed || (s.Status == ScanDone && s.MaxTurnsHit)
+	return s.Status == ScanFailed || (s.Status == ScanDone && (s.MaxTurnsHit || s.CostCapped))
 }
 
 // Package is one registry entry from packages.ecosyste.ms linked to this repo.
@@ -574,6 +626,9 @@ const (
 	FindingPublished    FindingLifecycle = "published"
 	FindingRejected     FindingLifecycle = "rejected"
 	FindingDuplicate    FindingLifecycle = "duplicate"
+	// FindingNotSecurity is a real bug an analyst ruled out as a security
+	// issue: it is kept for a public fix instead of a disclosure.
+	FindingNotSecurity FindingLifecycle = "not_security"
 )
 
 type FindingNovelty string
@@ -590,17 +645,18 @@ const (
 var FindingLifecycles = []FindingLifecycle{
 	FindingNew, FindingEnriched, FindingTriaged, FindingReady, FindingReported,
 	FindingAcknowledged, FindingFixed, FindingPublished, FindingRejected, FindingDuplicate,
+	FindingNotSecurity,
 }
 
 // ClosedFindingLifecycles are terminal or hidden-by-default findings.
 var ClosedFindingLifecycles = []FindingLifecycle{
-	FindingFixed, FindingPublished, FindingRejected, FindingDuplicate,
+	FindingFixed, FindingPublished, FindingRejected, FindingDuplicate, FindingNotSecurity,
 }
 
 // Closed reports whether the lifecycle is terminal or hidden-by-default
-// (fixed, published, rejected, duplicate) — a finding no longer in the
-// active triage funnel. The in-memory counterpart to the "status NOT IN
-// ClosedFindingLifecycles" filter used in queries.
+// (fixed, published, rejected, duplicate, not_security) — a finding no
+// longer in the active triage funnel. The in-memory counterpart to the
+// "status NOT IN ClosedFindingLifecycles" filter used in queries.
 func (s FindingLifecycle) Closed() bool {
 	return slices.Contains(ClosedFindingLifecycles, s)
 }
@@ -901,6 +957,14 @@ type Finding struct {
 	// (stack exhaustion, assertion failure, fixed-offset null deref, log
 	// injection). Low-tier hits are signposts to keep looking nearby.
 	QualityTier string `gorm:"index"`
+	// Rule, Anchor and Instance are the reporting skill's identity for the
+	// bug (#1335). Rule is a stable bug family as a lowercase slug. Anchor is
+	// a short description of the broken root control that does not depend on
+	// file layout. Instance tells apart sites one root cause exposes
+	// independently. All three are optional and stored as reported.
+	Rule     string `gorm:"index"`
+	Anchor   string `gorm:"type:text"`
+	Instance string
 	// ImportedFrom names the external producer when the finding arrived
 	// via /import (e.g. "CodeQL", "Snyk", "manual"). Empty for findings
 	// scrutineer produced itself. Used as the skill-name input to the
@@ -963,6 +1027,9 @@ type Finding struct {
 	FederationClaimContacts string `gorm:"type:text"`
 	FederationClaimAt       *time.Time
 	Assignee                string `gorm:"index"`
+	// DuplicateOfID is the canonical finding that finding-dedup merged this
+	// one into. It is only meaningful while Status is duplicate.
+	DuplicateOfID uint `gorm:"index"`
 	// LastRevalidateVerdict caches the latest verdict from the
 	// revalidate skill (true_positive | false_positive | already_fixed
 	// | uncertain; empty when revalidate has not run) so the audit
@@ -1021,6 +1088,14 @@ type Finding struct {
 	Mitigation        string `gorm:"type:text"`
 	MitigationSemgrep string `gorm:"type:text"`
 
+	// MinimizedReproducer is the minimize skill's confirmed smaller reproduction, kept beside Validation.
+	MinimizedReproducer string `gorm:"type:text"`
+
+	// Summary is the audit agent's four-sentence paragraph stating the
+	// affected package and entry point, the minimum conditions, the bug and
+	// the proof of concept result. Empty for skills that do not emit it.
+	Summary string `gorm:"type:text"`
+
 	// Per-step prose from the six-step audit checklist.
 	Trace      string `gorm:"type:text"`
 	Boundary   string `gorm:"type:text"`
@@ -1040,8 +1115,10 @@ type Finding struct {
 	Notes                  []FindingNote           `gorm:"constraint:OnDelete:CASCADE"`
 	Communications         []FindingCommunication  `gorm:"constraint:OnDelete:CASCADE"`
 	References             []FindingReference      `gorm:"constraint:OnDelete:CASCADE"`
+	DisclosureSubmissions  []DisclosureSubmission  `gorm:"constraint:OnDelete:CASCADE" json:"-"`
 	History                []FindingHistory        `gorm:"constraint:OnDelete:CASCADE"`
 	Verifications          []FindingVerification   `gorm:"constraint:OnDelete:CASCADE"`
+	PoC                    *FindingPoC             `gorm:"constraint:OnDelete:CASCADE"`
 	AttackPaths            []FindingAttackPath     `gorm:"constraint:OnDelete:CASCADE"`
 	RemediationAttempts    []RemediationAttempt    `gorm:"constraint:OnDelete:CASCADE"`
 	RemediationValidations []RemediationValidation `gorm:"constraint:OnDelete:CASCADE"`
@@ -1050,10 +1127,10 @@ type Finding struct {
 	UpdatedAt time.Time
 }
 
-// Summary gives a one-paragraph digest of the finding: first paragraph of
+// Excerpt gives a one-paragraph digest of the finding: first paragraph of
 // Trace when present, else the Title. Kept as a method so templates can
 // treat it like any other field without callers recomputing it.
-func (f Finding) Summary() string {
+func (f Finding) Excerpt() string {
 	if f.Trace == "" {
 		return f.Title
 	}
@@ -1116,7 +1193,7 @@ type FindingNote struct {
 	ID        uint   `gorm:"primarykey"`
 	FindingID uint   `gorm:"index;not null"`
 	Body      string `gorm:"type:text"`
-	By        string // free-text author; scrutineer is single-user so usually empty
+	By        string // free-text author: the writing skill, or analyst from the finding page
 
 	CreatedAt time.Time
 }
@@ -1293,28 +1370,47 @@ type AuditEvent struct {
 	CreatedAt   time.Time     `gorm:"index:idx_audit_events_kind_created_at,priority:2"`
 }
 
+// ScanPreflightReceipt pins a live probe to the immutable claim-time recipe.
+// Rows are append-only for the lifetime of the scan.
+type ScanPreflightReceipt struct {
+	ID           uint   `gorm:"primarykey"`
+	ScanID       uint   `gorm:"not null;uniqueIndex:idx_scan_preflight_probe"`
+	ProbeID      string `gorm:"not null;uniqueIndex:idx_scan_preflight_probe"`
+	RecipeSHA256 string
+	Report       string `gorm:"type:text;not null"`
+	CreatedAt    time.Time
+}
+
 // FindingReview is a structured human verdict against an automation
 // outcome. Verdict mirrors the revalidate skill's enum so reviewer
 // agreement with the model can be measured directly. AutomatedOutcome
 // snapshots what the automation said about this finding at the moment
 // of review (typically the last revalidate verdict; empty when no
-// automation has spoken yet). This is the data behind the audit queue
+// automation has spoken yet or the decision does not assess automation).
+// This is the data behind the audit queue
 // in internal/web/audit.go: surfacing recently auto-bucketed findings
 // without lasting marks of human review, so the TOC can confirm the
 // automation is calibrated and so the agreement rate is computable.
 type FindingReview struct {
-	ID        uint   `gorm:"primarykey"`
-	FindingID uint   `gorm:"index;not null"`
-	Verdict   string `gorm:"index"` // true_positive | false_positive | already_fixed | uncertain
-	Reason    string `gorm:"type:text"`
+	ID        uint   `gorm:"primarykey" json:"id"`
+	FindingID uint   `gorm:"index;not null" json:"finding_id"`
+	Verdict   string `gorm:"index" json:"verdict"` // true_positive | false_positive | already_fixed | uncertain
+	Reason    string `gorm:"type:text" json:"reason"`
 	// AutomatedOutcome is the automation verdict (revalidate's) the
 	// human is judging. Empty when revalidate has not run on this
-	// finding; agreement metrics ignore reviews with empty automated
+	// finding or the decision does not assess automation (rejection dialog);
+	// agreement metrics ignore reviews with empty automated
 	// outcomes since there is nothing to compare to.
-	AutomatedOutcome string `gorm:"index"`
-	Reviewer         string
+	AutomatedOutcome string `gorm:"index" json:"automated_outcome"`
+	Reviewer         string `json:"reviewer"`
+	// Snapshot the observation being reviewed; later rescans may move the case.
+	SourceScanID       uint   `json:"source_scan_id"`
+	SourceCommit       string `json:"source_commit"`
+	FindingFingerprint string `json:"finding_fingerprint"`
+	FindingPath        string `gorm:"index" json:"finding_path"`
+	CWE                string `json:"cwe"`
 
-	CreatedAt time.Time
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // FindingVerification is one immutable grading record produced by a
@@ -1439,6 +1535,8 @@ type Skill struct {
 	RequiresRemote bool
 	// RecurseSubmodules initializes shallow Git submodules before the skill runs.
 	RecurseSubmodules bool
+	// FullHistory clones the repository's full Git history before the skill runs.
+	FullHistory bool
 
 	// RequiresProfile constrains the skill to a single registered runner
 	// profile (e.g. "php"). Set via `scrutineer.requires_profile` in the
@@ -1464,6 +1562,12 @@ type Skill struct {
 	// never enqueued for the repo is treated as satisfied so gating
 	// decisions in triage do not deadlock dependent skills.
 	Requires string `gorm:"type:text"`
+	// Runtime capabilities checked before spending any model turns.
+	RequiresCommands string `gorm:"type:text"`
+	RequiresFeatures string `gorm:"type:text"`
+	DegradedMode     bool
+	// PoCField is set via `scrutineer.poc_field`.
+	PoCField string `gorm:"column:poc_field"`
 
 	Source     string // "bundled" | "local" | "remote" | "ui"
 	SourcePath string // directory on disk (bundled/local/remote) or empty (ui)
@@ -1481,6 +1585,13 @@ func RetireDependentsSkill(gdb *gorm.DB) error {
 	return gdb.Model(&Skill{}).
 		Where("name = ? AND source = ?", "dependents", "local").
 		Update("active", false).Error
+}
+
+// CostUnpriced reports whether the scan recorded token usage but no cost: the
+// backend reported none and no price table knows the model, so the zero is
+// a missing price rather than a free run or a run that never reached the model.
+func (s Scan) CostUnpriced() bool {
+	return s.CostUSD == 0 && s.InputTokens+s.OutputTokens+s.CacheReadTokens+s.CacheWriteTokens > 0
 }
 
 func (s Scan) Duration() time.Duration {
@@ -1582,7 +1693,10 @@ func StatusPriorityFor(s ScanStatus) int {
 // busy_timeout=0), which #453 observed as 3/8 connections without FK
 // enforcement. journal_mode is per-database and persistent, so it would
 // stick after one Exec, but setting it here keeps all three together.
-const connectionPragmas = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+const (
+	busyTimeoutPragma = "_pragma=busy_timeout(5000)"
+	connectionPragmas = "_pragma=foreign_keys(1)&" + busyTimeoutPragma + "&_pragma=journal_mode(WAL)"
+)
 
 // databaseSchemaVersion stops guarded older binaries before AutoMigrate can
 // change a schema written by a newer build. Bump it with incompatible schema
@@ -1591,25 +1705,26 @@ const databaseSchemaVersion = 1
 
 // withPragmas appends connectionPragmas to dsn, joining with ? or &
 // depending on whether dsn already carries a query string (the in-memory
-// test DSNs do).
+// test DSNs do). A busy_timeout already in dsn is kept.
 func withPragmas(dsn string) string {
 	sep := "?"
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	return dsn + sep + connectionPragmas
+	pragmas := connectionPragmas
+	if strings.Contains(dsn, "_pragma=busy_timeout(") {
+		pragmas = strings.Replace(pragmas, busyTimeoutPragma+"&", "", 1)
+	}
+	return dsn + sep + pragmas
 }
 
-// Connect opens a SQLite dsn with the standard pragmas and logger but
-// performs no migration. Open is Connect plus the full migration path.
+// Connect opens dsn with the standard pragmas and logger but performs no
+// migration. Open is Connect plus the full migration path.
 func Connect(dsn string) (*gorm.DB, error) {
-	return ConnectBackend(Options{Dialect: DialectSQLite, DSN: dsn})
+	return connectBackend(Options{Dialect: DialectSQLite, DSN: dsn})
 }
 
-// ConnectBackend connects to the backend named by opts without migrating.
-// SQLite gets the per-connection pragmas appended to its DSN (foreign_keys,
-// busy_timeout, WAL); PostgreSQL takes the DSN verbatim.
-func ConnectBackend(opts Options) (*gorm.DB, error) {
+func connectBackend(opts Options) (*gorm.DB, error) {
 	cfg := &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Warn),
 	}
@@ -1630,10 +1745,6 @@ func ConnectBackend(opts Options) (*gorm.DB, error) {
 		return nil, fmt.Errorf("%s: %w", openErr, err)
 	}
 	if opts.Dialect == DialectPostgres {
-		// PostgreSQL rejects NUL bytes / invalid UTF-8 in text columns, which
-		// SQLite accepts. Scrub captured text on every write so a stray byte in
-		// scan/finding/chat output cannot fail the write (and strand a scan in
-		// 'running'). See registerTextSanitizer.
 		if err := registerTextSanitizer(gdb); err != nil {
 			return nil, fmt.Errorf("register text sanitizer: %w", err)
 		}
@@ -1641,39 +1752,84 @@ func ConnectBackend(opts Options) (*gorm.DB, error) {
 	return gdb, nil
 }
 
-// Open connects to a SQLite database at dsn (a file path or in-memory DSN)
-// and runs migrations. It is the historical single-argument entrypoint,
-// retained for tests and any SQLite-only caller; OpenBackend is the
-// config-driven path that also handles PostgreSQL.
 func Open(dsn string) (*gorm.DB, error) {
 	return OpenBackend(Options{Dialect: DialectSQLite, DSN: dsn})
 }
 
-// OpenBackend connects to the backend named by opts, then runs the
-// pre-migration fixups, AutoMigrate, and creates the extra composite indexes.
-// AutoMigrate is dialect-portable, so the same model set builds the schema on
-// either backend. The PRAGMA-based schema version stamp is SQLite-only and is
-// skipped on PostgreSQL.
+// OpenBackend connects to the selected backend and applies its schema migrations.
 func OpenBackend(opts Options) (*gorm.DB, error) {
-	gdb, err := ConnectBackend(opts)
+	gdb, err := connectBackend(opts)
 	if err != nil {
 		return nil, err
 	}
-	isSQLite := gdb.Name() != string(DialectPostgres)
-	foundSchemaVersion := databaseSchemaVersion
-	if isSQLite {
-		foundSchemaVersion, err = checkDatabaseSchemaVersion(gdb)
-		if err != nil {
-			return nil, err
+	if opts.Dialect == DialectPostgres {
+		err = gdb.Transaction(func(tx *gorm.DB) error {
+			// Hold the lock through every schema check and DDL statement.
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", postgresMigrationLock).Error; err != nil {
+				return err
+			}
+			return migrate(tx)
+		})
+	} else {
+		err = migrate(gdb)
+	}
+	if err != nil {
+		if sqldb, dbErr := gdb.DB(); dbErr == nil {
+			_ = sqldb.Close()
 		}
+		return nil, err
+	}
+	return gdb, nil
+}
+
+const postgresMigrationLock int64 = 0x736372757469
+const postgresSchemaVersionKey = "database_schema_version"
+
+// MigrationSettingKeys lists the settings rows migrate writes, which a database copy skips.
+func MigrationSettingKeys() []string {
+	return []string{postgresSchemaVersionKey, repositoryOriginBackfillKey}
+}
+
+// Models lists every GORM model the schema migrates.
+func Models() []any {
+	return []any{
+		&Repository{}, &Scan{},
+		&Finding{}, &FindingLabel{}, &FindingNote{}, &DisclosureSubmission{},
+		&FindingCommunication{}, &FindingReference{}, &FindingHistory{}, &FindingReview{}, &FeedbackConfirmation{}, &FindingVerification{}, &FindingAttackPath{}, &FindingObservation{}, &ScanPreflightReceipt{}, &ScanGroupBudget{},
+		&RemediationAttempt{}, &RemediationValidation{}, &AuditEvent{}, &FindingPoC{}, &ImportArtifact{},
+		&Dependency{}, &ExpectedFinding{}, &Package{}, &PackageAlternative{}, &Dependent{}, &FindingDependent{}, &Advisory{}, &AdvisoryAudit{},
+		&Maintainer{}, &MaintainerActivity{}, &Skill{}, &Subproject{}, &ComplianceControl{},
+		&SBOMUpload{}, &SBOMPackage{}, &CNA{}, &Setting{},
+		&Conversation{}, &ChatMessage{}, &InterchangeRecord{}, &CandidateAssessment{}, &CandidateDecision{},
+	}
+}
+
+func migrate(gdb *gorm.DB) error {
+	foundSchemaVersion, err := checkDatabaseSchemaVersion(gdb)
+	if err != nil {
+		return err
 	}
 	if err := preMigrate(gdb); err != nil {
-		return nil, fmt.Errorf("premigrate: %w", err)
+		return fmt.Errorf("premigrate: %w", err)
 	}
-	if err := migrate(gdb); err != nil {
-		return nil, fmt.Errorf("automigrate: %w", err)
+	if gdb.Name() == string(DialectPostgres) && !gdb.Migrator().HasTable(&Scan{}) {
+		// Create both sides of the scans/findings cycle before adding foreign keys.
+		gdb.DisableForeignKeyConstraintWhenMigrating = true
+		err := gdb.AutoMigrate(Models()...)
+		gdb.DisableForeignKeyConstraintWhenMigrating = false
+		if err != nil {
+			return fmt.Errorf("automigrate tables: %w", err)
+		}
 	}
-	gdb.Exec(`CREATE INDEX IF NOT EXISTS idx_scans_priority_id ON scans (status_priority, id DESC)`)
+	if err := gdb.AutoMigrate(Models()...); err != nil {
+		return fmt.Errorf("automigrate: %w", err)
+	}
+	if err := ensureRepositoryOriginBackfill(gdb); err != nil {
+		return fmt.Errorf("repository origin backfill: %w", err)
+	}
+	if err := gdb.Exec(`CREATE INDEX IF NOT EXISTS idx_scans_priority_id ON scans (status_priority, id DESC)`).Error; err != nil {
+		return err
+	}
 	// Subproject identity is (repository_id, path): the upsert in
 	// parseSubprojectsOutput keys on it so ids stay stable across skill
 	// re-runs (Package/Advisory.SubprojectID reference them). Collapse any
@@ -1684,55 +1840,40 @@ func OpenBackend(opts Options) (*gorm.DB, error) {
 	// and re-running the full-table dedup scan on every boot would be wasted
 	// work.
 	if !gdb.Migrator().HasIndex(&Subproject{}, "idx_subprojects_repo_path") {
-		gdb.Exec(`DELETE FROM subprojects WHERE id NOT IN (SELECT MIN(id) FROM subprojects GROUP BY repository_id, path)`)
-		gdb.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_subprojects_repo_path ON subprojects (repository_id, path)`)
-	}
-	if isSQLite && foundSchemaVersion < databaseSchemaVersion {
-		if err := gdb.Exec(fmt.Sprintf("PRAGMA user_version = %d", databaseSchemaVersion)).Error; err != nil {
-			return nil, fmt.Errorf("record database schema version: %w", err)
+		if err := gdb.Exec(`DELETE FROM subprojects WHERE id NOT IN (SELECT MIN(id) FROM subprojects GROUP BY repository_id, path)`).Error; err != nil {
+			return err
 		}
-	}
-	return gdb, nil
-}
-
-// models is the full set AutoMigrate manages, parents ahead of children.
-// scans.finding_id and findings.scan_id reference each other, so the set
-// contains a foreign-key cycle no ordering can linearise.
-func models() []any {
-	return []any{
-		&Repository{}, &Scan{},
-		&Finding{}, &FindingLabel{}, &FindingNote{},
-		&FindingCommunication{}, &FindingReference{}, &FindingHistory{}, &FindingReview{}, &FindingVerification{}, &FindingAttackPath{},
-		&RemediationAttempt{}, &RemediationValidation{}, &AuditEvent{},
-		&Dependency{}, &ExpectedFinding{}, &Package{}, &PackageAlternative{}, &Dependent{}, &FindingDependent{}, &Advisory{}, &AdvisoryAudit{},
-		&Maintainer{}, &Skill{}, &Subproject{},
-		&SBOMUpload{}, &SBOMPackage{}, &CNA{}, &Setting{},
-		&Conversation{}, &ChatMessage{}, &InterchangeRecord{},
-	}
-}
-
-// migrate runs AutoMigrate over every model. SQLite migrates in one pass:
-// it accepts an inline REFERENCES to a table created later, so the
-// scans<->findings foreign-key cycle is fine. PostgreSQL rejects a forward
-// reference at CREATE TABLE, so it takes two passes — first create every
-// table with foreign-key constraints suppressed, then a second pass that
-// adds the constraints now that all tables exist. The end state (all tables,
-// all FKs, cascade deletes) is identical on both backends.
-func migrate(gdb *gorm.DB) error {
-	if gdb.Name() == string(DialectPostgres) {
-		gdb.DisableForeignKeyConstraintWhenMigrating = true
-		err := gdb.AutoMigrate(models()...)
-		gdb.DisableForeignKeyConstraintWhenMigrating = false
-		if err != nil {
+		if err := gdb.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_subprojects_repo_path ON subprojects (repository_id, path)`).Error; err != nil {
 			return err
 		}
 	}
-	return gdb.AutoMigrate(models()...)
+	if foundSchemaVersion < databaseSchemaVersion {
+		if gdb.Name() == string(DialectPostgres) {
+			return SetSetting(gdb, postgresSchemaVersionKey, strconv.Itoa(databaseSchemaVersion))
+		}
+		if err := gdb.Exec(fmt.Sprintf("PRAGMA user_version = %d", databaseSchemaVersion)).Error; err != nil {
+			return fmt.Errorf("record database schema version: %w", err)
+		}
+	}
+	return nil
 }
 
 func checkDatabaseSchemaVersion(gdb *gorm.DB) (int, error) {
 	var found int
-	if err := gdb.Raw("PRAGMA user_version").Scan(&found).Error; err != nil {
+	var err error
+	if gdb.Name() == string(DialectPostgres) {
+		if !gdb.Migrator().HasTable(&Setting{}) {
+			return 0, nil
+		}
+		var setting Setting
+		err = gdb.Where("key = ?", postgresSchemaVersionKey).Limit(1).Find(&setting).Error
+		if err == nil && setting.Value != "" {
+			found, err = strconv.Atoi(setting.Value)
+		}
+	} else {
+		err = gdb.Raw("PRAGMA user_version").Scan(&found).Error
+	}
+	if err != nil {
 		return 0, fmt.Errorf("read database schema version: %w", err)
 	}
 	if found > databaseSchemaVersion {
@@ -1765,6 +1906,42 @@ func preMigrate(gdb *gorm.DB) error {
 		if err := mergeAndIndexFindingReferences(gdb, findingRefMergeBatch); err != nil {
 			return fmt.Errorf("merge duplicate finding references: %w", err)
 		}
+	}
+	return nil
+}
+
+const repositoryOriginBackfillKey = "repository_origin_backfilled"
+
+// ensureRepositoryOriginBackfill runs the origin backfill once. The settings
+// marker, not the column, records completion so a failed backfill is retried
+// on the next start.
+func ensureRepositoryOriginBackfill(gdb *gorm.DB) error {
+	var n int64
+	if err := gdb.Model(&Setting{}).Where("key = ?", repositoryOriginBackfillKey).Count(&n).Error; err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	return gdb.Transaction(func(tx *gorm.DB) error {
+		if err := backfillRepositoryOrigin(tx); err != nil {
+			return err
+		}
+		return SetSetting(tx, repositoryOriginBackfillKey, "1")
+	})
+}
+
+func backfillRepositoryOrigin(gdb *gorm.DB) error {
+	err := gdb.Exec(`UPDATE repositories SET origin = 'dependency'
+WHERE NOT EXISTS (SELECT 1 FROM scans WHERE scans.repository_id = repositories.id)
+AND NOT EXISTS (SELECT 1 FROM findings WHERE findings.repository_id = repositories.id)
+AND EXISTS (
+  SELECT 1 FROM sbom_packages
+  JOIN sbom_uploads ON sbom_uploads.id = sbom_packages.sbom_upload_id
+  WHERE sbom_packages.source_repository_id = repositories.id
+  AND (sbom_uploads.origin = 'generated' OR sbom_packages.scope = 'transitive'))`).Error
+	if err != nil {
+		return fmt.Errorf("backfill repository origin: %w", err)
 	}
 	return nil
 }
@@ -1974,10 +2151,33 @@ func planFindingReferenceMerge(rows []FindingReference) (survivors []FindingRefe
 // target file rather than refusing it (unlike upstream SQLite), which would
 // leave trailing bytes from a larger prior file, so Snapshot guards the case
 // itself. The parent directory of dest must exist.
-func Snapshot(src, dest string) error {
-	if _, err := os.Stat(dest); err == nil {
-		return fmt.Errorf("destination already exists: %s", dest)
+//
+// dest is created 0600 before VACUUM INTO writes to it, so the sensitive
+// snapshot bytes are never readable at the process umask default. The modernc
+// driver overwrites the empty file in place.
+func Snapshot(src, dest string) (retErr error) {
+	if dest == ":memory:" {
+		return fmt.Errorf("in-memory destinations are not supported: %s", dest)
 	}
+	// The modernc driver enables URI filenames, so VACUUM INTO would resolve
+	// a "file:" dest to the URI target rather than the literal path OpenFile
+	// creates below, and the snapshot would land at the umask default.
+	if strings.HasPrefix(dest, "file:") {
+		return fmt.Errorf("URI destinations are not supported: %s", dest)
+	}
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, snapshotFilePerm)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("destination already exists: %s", dest)
+		}
+		return err
+	}
+	_ = f.Close()
+	defer func() {
+		if retErr != nil {
+			_ = os.Remove(dest)
+		}
+	}()
 	gdb, err := gorm.Open(sqlite.Open(src), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		return fmt.Errorf("open sqlite: %w", err)
@@ -2006,6 +2206,8 @@ func Snapshot(src, dest string) error {
 	}
 	return nil
 }
+
+const snapshotFilePerm = 0o600
 
 const (
 	SBOMOriginUploaded  = "uploaded"
@@ -2109,6 +2311,34 @@ type CNA struct {
 	UpdatedAt time.Time
 }
 
+// ComplianceControl is one OpenSSF Baseline control verdict from the latest
+// compliance run on a repository. The repository's set is replaced wholesale
+// on each run; Repository.BaselineLevel is derived from it at write time.
+type ComplianceControl struct {
+	ID           uint `gorm:"primarykey"`
+	RepositoryID uint `gorm:"index;not null"`
+	ScanID       uint `gorm:"index"`
+	// ControlID is the Baseline identifier, e.g. "OSPS-AC-01.01"; the
+	// category is its second segment.
+	ControlID string `gorm:"not null"`
+	Level     int
+	// Status is one of ComplianceStatuses. PENDING_LLM means darnit deferred
+	// the control to LLM analysis and the agent left it unresolved.
+	Status  string `gorm:"index"`
+	Details string `gorm:"type:text"`
+	// Source is "darnit" when the verdict is the tool's own and "agent" when
+	// the scan's model resolved a control darnit had deferred or could not
+	// verify.
+	Source    string
+	CreatedAt time.Time
+}
+
+// ComplianceStatuses is the closed set a ComplianceControl.Status may take,
+// mirroring darnit's sieve result statuses.
+var ComplianceStatuses = map[string]bool{
+	"PASS": true, "FAIL": true, "WARN": true, "NA": true, "ERROR": true, "PENDING_LLM": true,
+}
+
 // Subproject is a scannable unit the subprojects skill discovered inside
 // a repository. One Repository has many Subprojects; each Scan may refer
 // to one of them through Scan.SubPath. Rows are rewritten in full when
@@ -2117,9 +2347,8 @@ type Subproject struct {
 	ID           uint `gorm:"primarykey"`
 	RepositoryID uint `gorm:"index;not null"`
 
-	// Path is the sub-folder within the clone, relative to root. Empty
-	// is not allowed — the root case is represented by absence of any
-	// Subproject row, not by a Subproject with Path "".
+	// Path is relative to the clone root. "." identifies a root package;
+	// its scans use the empty SubPath shared by repository-wide scans.
 	Path string `gorm:"not null"`
 	// Name is a short human label ("airflow-core", "cli", ...). Falls
 	// back to the last segment of Path when the skill cannot infer one.
@@ -2140,6 +2369,13 @@ type Subproject struct {
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
+}
+
+func (s Subproject) ScanSubPath() string {
+	if s.Path == "." {
+		return ""
+	}
+	return s.Path
 }
 
 // EnsureSubproject records a monorepo sub-package an operator submitted
@@ -2171,11 +2407,12 @@ func EnsureSubproject(gdb *gorm.DB, repoID uint, subPath string) error {
 // single-package repo (no sub-path, or no per-subproject channel) behaves
 // exactly as before. Empty when neither is set.
 func EffectiveDisclosureChannel(gdb *gorm.DB, repoID uint, subPath string) string {
-	if subPath != "" {
-		var sub Subproject
-		if err := gdb.Where("repository_id = ? AND path = ?", repoID, subPath).First(&sub).Error; err == nil && sub.DisclosureChannel != "" {
-			return sub.DisclosureChannel
-		}
+	if subPath == "" {
+		subPath = "."
+	}
+	var sub Subproject
+	if err := gdb.Where("repository_id = ? AND path = ?", repoID, subPath).First(&sub).Error; err == nil && sub.DisclosureChannel != "" {
+		return sub.DisclosureChannel
 	}
 	var repo Repository
 	if err := gdb.Select("disclosure_channel").First(&repo, repoID).Error; err != nil {
@@ -2261,5 +2498,6 @@ func SweepRunning(gdb *gorm.DB) error {
 			"status":      ScanFailed,
 			"error":       "server restarted during run",
 			"finished_at": new(time.Now()),
+			"api_token":   "",
 		}).Error
 }

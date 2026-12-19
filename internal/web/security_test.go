@@ -120,6 +120,47 @@ func TestSecurityHeadersChecksOriginWithoutSecFetchSite(t *testing.T) {
 	}
 }
 
+// AllowRemote skips only the Host allow-list: any Host is served, while the
+// same-site/cross-site rejection and the Origin check still guard POSTs. A
+// plain-HTTP remote UI sends no Sec-Fetch-Site, so its POSTs (forms and JSON
+// fetches alike) pass on an Origin that matches the request Host.
+func TestSecurityHeadersAllowRemoteSkipsOnlyHostCheck(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := (&Server{AllowRemote: true}).securityHeaders(inner)
+
+	cases := []struct {
+		name, method, host, fetchSite, origin string
+		want                                  int
+	}{
+		{"GET by IP", http.MethodGet, "203.0.113.7:8080", "", "", http.StatusOK},
+		{"GET by any name", http.MethodGet, "scrutineer.example", "", "", http.StatusOK},
+		{"plain-HTTP same-origin POST", http.MethodPost, "203.0.113.7:8080", "", "http://203.0.113.7:8080", http.StatusOK},
+		{"HTTPS same-origin POST", http.MethodPost, "scrutineer.example", "same-origin", "https://scrutineer.example", http.StatusOK},
+		{"bearer client POST", http.MethodPost, "203.0.113.7:8080", "", "", http.StatusOK},
+		{"cross-origin POST", http.MethodPost, "203.0.113.7:8080", "", "http://evil.example", http.StatusForbidden},
+		{"other-port POST", http.MethodPost, "203.0.113.7:8080", "", "http://203.0.113.7:3000", http.StatusForbidden},
+		{"cross-site POST", http.MethodPost, "scrutineer.example", "cross-site", "https://evil.example", http.StatusForbidden},
+		{"same-site POST", http.MethodPost, "scrutineer.example", "same-site", "https://sibling.example", http.StatusForbidden},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(c.method, "/repositories", nil)
+		r.Host = c.host
+		if c.fetchSite != "" {
+			r.Header.Set("Sec-Fetch-Site", c.fetchSite)
+		}
+		if c.origin != "" {
+			r.Header.Set("Origin", c.origin)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, w.Code, c.want)
+		}
+	}
+}
+
 func TestSecurityHeadersAllowsSameOriginPost(t *testing.T) {
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

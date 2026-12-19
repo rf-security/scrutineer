@@ -30,6 +30,15 @@
 # allowed_hosts:
 #   - scrutineer.internal
 
+# Accept any Host header, skipping the allowed_hosts check above. For a bind
+# on a non-loopback addr (e.g. 0.0.0.0:8080) reached by IP or by names you do
+# not want to list. This removes the DNS-rebinding defence, so only enable it
+# when the network already restricts who can connect. The POST checks stay on:
+# same-site and cross-site POSTs are refused, and a POST without
+# Sec-Fetch-Site (a browser on plain HTTP) must carry an Origin that matches
+# the Host it was sent to, which the UI's own forms and fetches do.
+# allow_remote: false
+
 # Where scan workspaces and (for the default sqlite backend) the database
 # file live.
 # data: ./data

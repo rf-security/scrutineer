@@ -203,6 +203,11 @@ type Server struct {
 	FederationMembersFeed string
 	FederationImportFeeds []string
 	FederationPeers       []string
+	// AllowRemote, when true, makes securityHeaders skip its Host check
+	// (loopback plus AllowedHosts), so the UI and /api/v1 answer for any Host.
+	// The POST same-site and Origin checks still run. Set from
+	// config.AllowRemote.
+	AllowRemote bool
 
 	// resolvePURL and resolvePURLs map Package URLs to source repository URLs
 	// via packages.ecosyste.ms. Field rather than direct call so tests can
@@ -4207,10 +4212,16 @@ func (s *Server) allowedHost(host string) bool {
 // securityHeaders enforces T3 mitigations: host header check to prevent DNS
 // rebinding, Sec-Fetch-Site check on POST to prevent cross-origin CSRF, and
 // a CSP that prevents stored XSS in any rendered content from executing JS.
+//
+// AllowRemote skips only the Host check, so the server answers for any Host
+// (a bind on 0.0.0.0 reached by IP or an arbitrary name). The POST checks
+// still apply: a plain-HTTP remote origin gets no Sec-Fetch-Site, so the
+// Origin check runs and accepts the UI's own POSTs because their Origin
+// matches the request Host. See config.AllowRemote.
 func (s *Server) securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", cspPolicy)
-		if !s.allowedHost(r.Host) {
+		if !s.AllowRemote && !s.allowedHost(r.Host) {
 			http.Error(w, "forbidden: invalid host", http.StatusForbidden)
 			return
 		}

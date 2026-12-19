@@ -396,6 +396,25 @@ func TestLoad_allowedHosts(t *testing.T) {
 	}
 }
 
+// allow_remote defaults off and loads alongside allowed_hosts, which keeps
+// its own value: the override lives in the web layer, not in config.
+func TestLoad_allowRemote(t *testing.T) {
+	c, err := Load(write(t, "addr: 0.0.0.0:8080\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AllowRemote {
+		t.Error("allow_remote omitted: got true, want false")
+	}
+	c, err = Load(write(t, "addr: 0.0.0.0:8080\nallow_remote: true\nallowed_hosts:\n  - scrutineer.internal\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.AllowRemote || !slices.Equal(c.AllowedHosts, []string{"scrutineer.internal"}) {
+		t.Errorf("allow_remote = %v, allowed_hosts = %q; want true, [scrutineer.internal]", c.AllowRemote, c.AllowedHosts)
+	}
+}
+
 func TestLoad_noContainerAlias(t *testing.T) {
 	// no_docker is the retained pre-rename alias; Load folds it into NoContainer.
 	aliasOnly, err := Load(write(t, "no_docker: true\n"))

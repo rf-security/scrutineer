@@ -281,6 +281,12 @@ type Config struct {
 	// before this instance reports a finding. Requires FederationSalt:
 	// without the shared salt the hash sent to a peer cannot match theirs.
 	FederationPeers []string `yaml:"federation_peers"`
+	// AllowRemote, when true, skips the web server's Host check (loopback
+	// plus AllowedHosts) so any Host is served, for a non-loopback bind
+	// reached by IP or by unlisted names. It removes the DNS-rebinding
+	// defence; the POST checks (same-site/cross-site rejection, Origin must
+	// match Host) still apply. Defaults to false. Config-file-only.
+	AllowRemote bool `yaml:"allow_remote"`
 }
 
 // Codex groups settings that apply only to the Codex backend.

@@ -226,9 +226,16 @@ Use the shared findings schema. Each finding needs:
   trait impl, an FFI caller, an untrusted input) and in which build product;
 - validation: the inventory hit, the contract clause violated with its
   Reference or std link, the reject-pattern or rule ID that applies (for
-  example `[rej.trait-law]`), and why existing guards fail. A counterexample
-  program may be included as a fenced `rust filename=poc.rs` block, but do not
-  claim it was compiled or run;
+  example `[rej.trait-law]`), and why existing guards fail. It must end with
+  the counterexample as a complete Rust program in a closed fenced
+  `rust filename=poc.rs` block: a `main` (or a test) that uses only the
+  crate's safe API, or the safe downstream impl the finding relies on, to
+  reach the unsound operation, with a comment on the line where undefined
+  behavior occurs. Writing this program is part of the static audit, not a
+  violation of the read-only rule; do not compile or run it, and do not claim
+  it was. Write each program for its own finding, never from a shared
+  template; a finding you cannot express as such a program is not proven
+  under rule 3 and belongs in the evidence lists instead;
 - rating tied to the demonstrated undefined behavior and realistic impact.
 
 Use the narrowest applicable CWE: CWE-787 / CWE-125 for out-of-bounds write

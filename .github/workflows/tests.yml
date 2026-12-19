@@ -19,7 +19,7 @@ concurrency:
 jobs:
   release-logic:
     name: release logic
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -35,24 +35,40 @@ jobs:
       - name: Test runner image resolver
         run: scripts/wait-for-runner-image_test.sh
 
+      - name: Test build-command retries
+        run: scripts/retry-build-command_test.sh
+
+      - name: Test runner CLI version pins
+        run: scripts/check-runner-cli-version-pins_test.sh
+
+      - name: Test OSS-CRS auditor entrypoint
+        run: oss-crs/run-auditor_test.sh
+
   tests:
     name: tests (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
-        platform: ["ubuntu-24.04", "macos-26"]
+        platform: ["ubuntu-24.04", "macos-26", "windows-latest"]
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 30
     permissions:
       contents: read
     steps:
+      # Git for Windows refuses paths past 260 characters unless core.longpaths
+      # is on; the per-scan cache paths the worker tests build under TempDir go
+      # well past that.
+      - name: Configure Git for Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
       - name: Set up Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -64,15 +80,27 @@ jobs:
         id: go-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # ~/.cache/go-build is Go's build cache on Linux; ~/Library/Caches/go-build
-          # is its macOS equivalent. Paths that don't exist on a platform are skipped.
+          # ~/.cache/go-build is Go's build cache on Linux, ~/Library/Caches/go-build
+          # its macOS equivalent and ~/AppData/Local/go-build the Windows one. Paths
+          # that don't exist on a platform are skipped.
           path: |
             ~/.cache/go-build
             ~/Library/Caches/go-build
+            ~/AppData/Local/go-build
             ~/go/pkg/mod
           key: ${{ runner.os }}-go-${{ github.job }}-${{ hashFiles('go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-${{ github.job }}-
+
+      - name: Test Betterleaks integration
+        if: runner.os == 'Linux'
+        env:
+          SCRUTINEER_REQUIRE_BETTERLEAKS: "1"
+        run: |
+          betterleaks_version=$(sed -n 's/^ARG BETTERLEAKS_VERSION=//p' Dockerfile.runner)
+          test -n "$betterleaks_version"
+          go install -ldflags "-X=github.com/betterleaks/betterleaks/version.Version=$betterleaks_version" "github.com/betterleaks/betterleaks@$betterleaks_version"
+          go test ./internal/worker -run '^TestBetterleaksScriptGitFixtureSeverity$' -count=1 -v
 
       - name: Verify Go modules are tidy
         run: go mod tidy -diff
@@ -102,6 +130,14 @@ jobs:
       - name: Vet podman integration tests
         run: go vet -tags podman ./...
 
+      # The release artifact for Windows is cross-compiled on Linux, so this is
+      # the only leg that runs scrutineer.exe on a Windows host at all.
+      - name: Smoke-test the Windows binary
+        if: runner.os == 'Windows'
+        run: |
+          go build -o "${RUNNER_TEMP}/scrutineer.exe" ./cmd/scrutineer
+          "${RUNNER_TEMP}/scrutineer.exe" --version | grep -F 'scrutineer '
+
       - name: Save Go caches
         if: github.event_name == 'push' && steps.go-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -109,12 +145,48 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/Library/Caches/go-build
+            ~/AppData/Local/go-build
             ~/go/pkg/mod
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
+  postgres:
+    name: postgres
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+        env:
+          POSTGRES_USER: scrutineer
+          POSTGRES_PASSWORD: scrutineer
+          POSTGRES_DB: scrutineer_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U scrutineer -d scrutineer_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SCRUTINEER_TEST_PG_DSN: postgres://scrutineer:scrutineer@127.0.0.1:5432/scrutineer_test?sslmode=disable
+      SCRUTINEER_TEST_PG_REQUIRED: "1"
+    steps:
+      - name: Set up Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Test PostgreSQL
+        run: go test -race -count=1 -run '^TestPostgres' ./cmd/scrutineer ./internal/db ./internal/queue ./internal/web ./internal/worker ./scripts/migrate-sqlite-to-postgres
+
   lint:
     name: lint
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -125,7 +197,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -155,7 +227,7 @@ jobs:
 
   vuln:
     name: vuln
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -166,7 +238,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -183,7 +255,7 @@ jobs:
             ${{ runner.os }}-go-${{ github.job }}-
 
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
+        run: sh scripts/retry-build-command.sh go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Scan for known vulnerabilities
         run: govulncheck ./...
@@ -199,7 +271,7 @@ jobs:
 
   zizmor:
     name: zizmor
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -210,7 +282,7 @@ jobs:
           persist-credentials: false
 
       - name: Install zizmor
-        run: pipx install zizmor==1.30.1
+        run: pipx install zizmor==1.33.1
 
       - name: Audit GitHub Actions
         run: zizmor --persona auditor .github/
@@ -219,8 +291,8 @@ jobs:
 
   conclusion:
     name: conclusion
-    needs: [release-logic, tests, lint, vuln, zizmor]
-    if: always()
+    needs: [release-logic, tests, postgres, lint, vuln, zizmor]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-slim
     timeout-minutes: 15
     permissions: {}
@@ -229,12 +301,14 @@ jobs:
         env:
           RELEASE_LOGIC_RESULT: ${{ needs.release-logic.result }}
           TESTS_RESULT: ${{ needs.tests.result }}
+          POSTGRES_RESULT: ${{ needs.postgres.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           VULN_RESULT: ${{ needs.vuln.result }}
           ZIZMOR_RESULT: ${{ needs.zizmor.result }}
         run: |
           [[ "${RELEASE_LOGIC_RESULT}" == success ]]
           [[ "${TESTS_RESULT}" == success ]]
+          [[ "${POSTGRES_RESULT}" == success ]]
           [[ "${LINT_RESULT}" == success ]]
           [[ "${VULN_RESULT}" == success ]]
           [[ "${ZIZMOR_RESULT}" == success ]]

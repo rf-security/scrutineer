@@ -56,6 +56,15 @@ automatically runs a full scan instead when:
 
 The scan records why it fell back so the history still explains what happened.
 
+The **Diff rescan** button checks this before queueing anything. When a scan
+of the group would fall back, the repository page lists each such scan with
+its reason, and the group is queued only once you confirm. The check covers
+the security-deep-dive scans the threat-model fans out to, one per configured
+focus area or one unscoped scan, each against its own baseline. A deep-dive
+inherits the threat-model's mode, so when the threat-model falls back every
+deep-dive is listed as a full scan too. Scheduled and API diff rescans do not
+ask.
+
 ## Threat Models
 
 Diff-aware threat-model scans update the repository threat model only when the
@@ -69,7 +78,7 @@ other files that affect how untrusted input reaches security-sensitive code.
 
 ## Coverage Metadata
 
-The Scans page (`/scans`) displays coverage completeness separately from execution status. Filter by `complete`, `partial`, or `unknown` using the Completeness menu or, for example, `/scans?completeness=partial&status=done`. Skill and status filters combine with completeness, and the selection persists through sorting, pagination, live refresh, and **Retry all failed**. Pause and resume actions remain instance-wide, as their confirmations state.
+The Scans page (`/scans`) displays coverage completeness separately from execution status, in a Completeness column shown when a scan on the page is `complete` or `partial`, or when a completeness filter is active. Filter by `complete`, `partial`, or `unknown` using the Completeness menu or, for example, `/scans?completeness=partial&status=done`. Skill and status filters combine with completeness, and the selection persists through sorting, pagination, live refresh, and **Retry failed production scans**. Pause and resume actions remain instance-wide, as their confirmations state.
 
 Completeness is the worker's recorded assessment of the staged scope, not a claim that the repository is vulnerability-free. Legacy scans with no recorded verdict display as `unknown` and are included in the unknown filter. Full and focus-area scans also remain unknown until their scope can be independently reconciled. Invalid completeness filter values return HTTP 400.
 

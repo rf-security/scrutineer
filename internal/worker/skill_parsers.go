@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	mavenpom "github.com/git-pkgs/pom"
 	"github.com/git-pkgs/sbom"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"scrutineer/internal/db"
 	"scrutineer/internal/verification"
@@ -21,10 +24,22 @@ import (
 
 const insertBatchSize = 50
 
+// Longer than SQLite's busy_timeout, so an attempt that waits it out can
+// still be replayed.
+const ingestWriteTimeout = 15 * time.Second
+
+// ingestTransaction may run write more than once: rows it inserts must be
+// copied per attempt so a replay does not reuse ids from a rolled-back one.
+func (w *Worker) ingestTransaction(ctx context.Context, scan *db.Scan, operation string, write func(*gorm.DB) error) error {
+	return db.WriteTransaction(ctx, w.DB, ingestWriteTimeout, w.scanTransactionLog(scan, operation), write)
+}
+
 const (
-	findingDedupSkill = "finding-dedup"
-	verifySkillName   = "verify"
-	criticSkillName   = "critic"
+	findingDedupSkill    = "finding-dedup"
+	verifySkillName      = "verify"
+	minimizeSkillName    = "minimize"
+	criticSkillName      = "critic"
+	investigateSkillName = "investigate"
 )
 
 type verifyOutput struct {
@@ -130,7 +145,7 @@ func safeURL(u string) string {
 // delete all existing rows and insert whatever the skill produced, mirroring
 // the old Go handler which did the same: packages are a projection of the
 // upstream registry state, not an incrementally grown set.
-func (w *Worker) parsePackagesOutput(scan *db.Scan, report string, emit func(Event)) error {
+func (w *Worker) parsePackagesOutput(ctx context.Context, scan *db.Scan, report string, emit func(Event)) error {
 	var result struct {
 		Packages []struct {
 			Name                 string `json:"name"`
@@ -192,12 +207,13 @@ func (w *Worker) parsePackagesOutput(scan *db.Scan, report string, emit func(Eve
 	// Replace the prior row set atomically: a failed insert after the
 	// delete would otherwise leave the repository with zero packages
 	// until the next successful scan.
-	if err := w.DB.Transaction(func(tx *gorm.DB) error {
+	if err := w.ingestTransaction(ctx, scan, "ingest_packages", func(tx *gorm.DB) error {
 		if err := tx.Where("repository_id = ?", scan.RepositoryID).Delete(&db.Package{}).Error; err != nil {
 			return fmt.Errorf("delete old packages: %w", err)
 		}
 		if len(rows) > 0 {
-			if err := tx.CreateInBatches(&rows, insertBatchSize).Error; err != nil {
+			batch := slices.Clone(rows)
+			if err := tx.CreateInBatches(&batch, insertBatchSize).Error; err != nil {
 				return fmt.Errorf("save packages: %w", err)
 			}
 		}
@@ -227,7 +243,7 @@ func joinPackageRiskFlags(emit func(Event), name, ecosystem string, ids []string
 }
 
 // parseAdvisoriesOutput replaces Advisory rows for the scan's repository.
-func (w *Worker) parseAdvisoriesOutput(scan *db.Scan, report string, emit func(Event)) error {
+func (w *Worker) parseAdvisoriesOutput(ctx context.Context, scan *db.Scan, report string, emit func(Event)) error {
 	var result struct {
 		Advisories []struct {
 			UUID           string  `json:"uuid"`
@@ -268,12 +284,13 @@ func (w *Worker) parseAdvisoriesOutput(scan *db.Scan, report string, emit func(E
 	}
 	// Replace the prior row set atomically so a failed insert can't leave
 	// the repository with zero advisories.
-	if err := w.DB.Transaction(func(tx *gorm.DB) error {
+	if err := w.ingestTransaction(ctx, scan, "ingest_advisories", func(tx *gorm.DB) error {
 		if err := tx.Where("repository_id = ?", scan.RepositoryID).Delete(&db.Advisory{}).Error; err != nil {
 			return fmt.Errorf("delete old advisories: %w", err)
 		}
 		if len(rows) > 0 {
-			if err := tx.CreateInBatches(&rows, insertBatchSize).Error; err != nil {
+			batch := slices.Clone(rows)
+			if err := tx.CreateInBatches(&batch, insertBatchSize).Error; err != nil {
 				return fmt.Errorf("save advisories: %w", err)
 			}
 		}
@@ -371,7 +388,7 @@ func (w *Worker) parseAdvisoryAuditOutput(skill *db.Skill, scan *db.Scan, report
 // registry lookups (licences, vulnerabilities, latest-version, deprecation)
 // are not part of the envelope; scrutineer performs those once per package
 // outside the scan.
-func (w *Worker) parseDependenciesOutput(scan *db.Scan, report string, emit func(Event)) error {
+func (w *Worker) parseDependenciesOutput(ctx context.Context, scan *db.Scan, report string, emit func(Event)) error {
 	var env dependencyEnvelope
 	if err := json.Unmarshal([]byte(report), &env); err != nil {
 		return fmt.Errorf("parse dependencies: %w", err)
@@ -386,7 +403,7 @@ func (w *Worker) parseDependenciesOutput(scan *db.Scan, report string, emit func
 	// Per-sub-package snapshots are deferred until SBOMUpload/Dependency are
 	// keyed on sub-path.
 	if scan.SubPath != "" {
-		emit(Event{Kind: KindText, Text: "sub-path scan: repo-level dependency rows and SBOM snapshot unchanged"})
+		emit(Event{Kind: KindText, Text: "subpath scan: repo-level dependency rows and SBOM snapshot unchanged"})
 		return nil
 	}
 
@@ -419,13 +436,14 @@ func (w *Worker) parseDependenciesOutput(scan *db.Scan, report string, emit func
 	// Replace the prior row set and move the Current flag atomically so a
 	// failed insert can't leave the repository with zero dependencies or
 	// two current snapshots.
-	if err := w.DB.Transaction(func(tx *gorm.DB) error {
+	if err := w.ingestTransaction(ctx, scan, "ingest_dependencies", func(tx *gorm.DB) error {
 		if replaceInventory {
 			if err := tx.Where("repository_id = ?", scan.RepositoryID).Delete(&db.Dependency{}).Error; err != nil {
 				return fmt.Errorf("delete old dependencies: %w", err)
 			}
 			if len(rows) > 0 {
-				if err := tx.CreateInBatches(&rows, insertBatchSize).Error; err != nil {
+				batch := slices.Clone(rows)
+				if err := tx.CreateInBatches(&batch, insertBatchSize).Error; err != nil {
 					return fmt.Errorf("save dependencies: %w", err)
 				}
 			}
@@ -437,7 +455,9 @@ func (w *Worker) parseDependenciesOutput(scan *db.Scan, report string, emit func
 				Update("current", false).Error; err != nil {
 				return fmt.Errorf("clear current snapshot: %w", err)
 			}
-			if err := tx.Create(up).Error; err != nil {
+			snapshot := *up
+			snapshot.Packages = slices.Clone(up.Packages)
+			if err := tx.Session(&gorm.Session{CreateBatchSize: insertBatchSize}).Create(&snapshot).Error; err != nil {
 				return fmt.Errorf("save generated sbom: %w", err)
 			}
 		}
@@ -751,7 +771,7 @@ func realPathUnderRoot(path, root string) bool {
 // repository. Subprojects are a projection of the repo layout produced
 // by the subprojects skill; a fresh run reflects the current clone and
 // replaces any prior set.
-func (w *Worker) parseSubprojectsOutput(scan *db.Scan, report string, emit func(Event)) error {
+func (w *Worker) parseSubprojectsOutput(ctx context.Context, scan *db.Scan, report string, emit func(Event)) error {
 	var result struct {
 		Subprojects []struct {
 			Path        string `json:"path"`
@@ -784,7 +804,7 @@ func (w *Worker) parseSubprojectsOutput(scan *db.Scan, report string, emit func(
 	// any package/advisory that pointed at a pruned row back to repo-level.
 	// The whole set is rewritten in one transaction so a mid-way failure can't
 	// leave a half-updated projection.
-	if err := w.DB.Transaction(func(tx *gorm.DB) error {
+	if err := w.ingestTransaction(ctx, scan, "ingest_subprojects", func(tx *gorm.DB) error {
 		keep := make([]string, 0, len(rows))
 		for i := range rows {
 			row := rows[i]
@@ -922,6 +942,107 @@ func (w *Worker) parsePostureOutput(scan *db.Scan, report string, emit func(Even
 	return nil
 }
 
+// parseComplianceOutput replaces the repository's ComplianceControl rows with
+// the report's control verdicts and derives Repository.BaselineLevel from
+// them: the highest level whose applicable controls all passed, with every
+// lower level also passed. Anything other than PASS counts against a level
+// and NA controls are left out of it, darnit's per-level rule, chained here
+// so a level only counts once every lower level is attained.
+func (w *Worker) parseComplianceOutput(ctx context.Context, scan *db.Scan, report string, emit func(Event)) error {
+	var result struct {
+		Controls []struct {
+			ID      string `json:"id"`
+			Level   int    `json:"level"`
+			Status  string `json:"status"`
+			Details string `json:"details"`
+			Source  string `json:"source"`
+		} `json:"controls"`
+		Total int    `json:"total"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(report), &result); err != nil {
+		return fmt.Errorf("parse compliance: %w", err)
+	}
+	if result.Total != len(result.Controls) {
+		return fmt.Errorf("compliance report carries %d controls but total says %d", len(result.Controls), result.Total)
+	}
+	if scan.SubPath != "" {
+		emit(Event{Kind: KindText, Text: "subpath scan: repo-level compliance rows unchanged"})
+		return nil
+	}
+	if len(result.Controls) == 0 {
+		reason := result.Error
+		if reason == "" {
+			reason = "no controls in report"
+		}
+		emit(Event{Kind: KindText, Text: "compliance: " + reason + ", leaving repository unchanged"})
+		return nil
+	}
+	rows := make([]db.ComplianceControl, 0, len(result.Controls))
+	seen := make(map[string]bool, len(result.Controls))
+	for _, c := range result.Controls {
+		id := strings.TrimSpace(c.ID)
+		switch {
+		case id == "":
+			return fmt.Errorf("compliance control with empty id")
+		case seen[id]:
+			return fmt.Errorf("compliance control %s reported twice", id)
+		case c.Level < 1 || c.Level > 3:
+			return fmt.Errorf("compliance control %s level %d is not 1, 2 or 3", id, c.Level)
+		case !db.ComplianceStatuses[c.Status]:
+			return fmt.Errorf("compliance control %s status %q is not a compliance status", id, c.Status)
+		case c.Source != "darnit" && c.Source != "agent":
+			return fmt.Errorf("compliance control %s source %q is not darnit or agent", id, c.Source)
+		}
+		seen[id] = true
+		rows = append(rows, db.ComplianceControl{
+			RepositoryID: scan.RepositoryID,
+			ScanID:       scan.ID,
+			ControlID:    id,
+			Level:        c.Level,
+			Status:       c.Status,
+			Details:      strings.TrimSpace(c.Details),
+			Source:       c.Source,
+		})
+	}
+	level := baselineLevel(rows)
+	if err := w.ingestTransaction(ctx, scan, "ingest_compliance", func(tx *gorm.DB) error {
+		if err := tx.Where("repository_id = ?", scan.RepositoryID).Delete(&db.ComplianceControl{}).Error; err != nil {
+			return fmt.Errorf("prune compliance controls: %w", err)
+		}
+		batch := slices.Clone(rows)
+		if err := tx.Create(&batch).Error; err != nil {
+			return fmt.Errorf("create compliance controls: %w", err)
+		}
+		return tx.Model(&db.Repository{}).Where("id = ?", scan.RepositoryID).Update("baseline_level", level).Error
+	}); err != nil {
+		return err
+	}
+	emit(Event{Kind: KindText, Text: fmt.Sprintf("compliance: %d controls, baseline level %d", len(rows), level)})
+	return nil
+}
+
+func baselineLevel(rows []db.ComplianceControl) int {
+	level := 0
+	for lvl := 1; lvl <= 3; lvl++ {
+		applicable := 0
+		for _, r := range rows {
+			if r.Level != lvl || r.Status == "NA" {
+				continue
+			}
+			if r.Status != "PASS" {
+				return level
+			}
+			applicable++
+		}
+		if applicable == 0 {
+			return level
+		}
+		level = lvl
+	}
+	return level
+}
+
 // parseVerifyOutput records the outcome of a finding-scoped verification run.
 // Each scan gets an immutable rubric row, while the human-readable summary and
 // any lifecycle transition retain their existing finding audit trail entries.
@@ -954,7 +1075,13 @@ func (w *Worker) parseVerifyOutput(scan *db.Scan, report string, emit func(Event
 			calibration = calibrateFindingSeverity(controls, rubric.Criteria.ControlBypass, rubric.SeverityPrerequisites)
 		}
 	}
-	nextStatus, err := verifyNextStatus(f, scan, result, gradingError)
+	stub := false
+	if result.Status == "not_attempted" {
+		if stub, err = isStubFinding(w.DB, f); err != nil {
+			return err
+		}
+	}
+	nextStatus, err := verifyNextStatus(f, scan, result, gradingError, stub)
 	if err != nil {
 		return err
 	}
@@ -978,7 +1105,7 @@ func (w *Worker) parseVerifyOutput(scan *db.Scan, report string, emit func(Event
 // updates the finding's indexed latest projection. The raw report remains the
 // source of truth for preconditions, counterevidence, adjustments, and facts
 // that could change the result.
-func (w *Worker) parseCriticOutput(scan *db.Scan, report string, emit func(Event)) error {
+func (w *Worker) parseCriticOutput(ctx context.Context, scan *db.Scan, report string, emit func(Event)) error {
 	if scan.FindingID == nil {
 		return errors.New("critic scan has no finding_id")
 	}
@@ -990,7 +1117,7 @@ func (w *Worker) parseCriticOutput(scan *db.Scan, report string, emit func(Event
 		return err
 	}
 
-	err := w.DB.Transaction(func(tx *gorm.DB) error {
+	err := w.ingestTransaction(ctx, scan, "ingest_critic", func(tx *gorm.DB) error {
 		var f db.Finding
 		if err := tx.First(&f, *scan.FindingID).Error; err != nil {
 			return fmt.Errorf("load finding %d: %w", *scan.FindingID, err)
@@ -1086,7 +1213,7 @@ func decodeVerifyOutput(report string) (verifyOutput, *verification.Report, *flo
 	return result, &rubric, &score, "", nil
 }
 
-func verifyNextStatus(f db.Finding, scan *db.Scan, result verifyOutput, gradingError string) (db.FindingLifecycle, error) {
+func verifyNextStatus(f db.Finding, scan *db.Scan, result verifyOutput, gradingError string, stub bool) (db.FindingLifecycle, error) {
 	if !verifyStatusValid(result.Status) {
 		return "", fmt.Errorf("verify status %q is not one of confirmed|fixed|inconclusive|deferred|not_attempted", result.Status)
 	}
@@ -1104,13 +1231,94 @@ func verifyNextStatus(f db.Finding, scan *db.Scan, result verifyOutput, gradingE
 		if scan.Ref == "" {
 			return db.FindingFixed, nil
 		}
-	case "inconclusive", "not_attempted":
+	case "not_attempted":
+		// A stub can never be reproduced, so it is rejected instead of staying open.
+		if stub {
+			return db.FindingRejected, nil
+		}
+	case "inconclusive":
 	case "deferred":
 		if result.Preflight.Classification == "" || strings.TrimSpace(result.Preflight.Justification) == "" {
 			return "", fmt.Errorf("verify status \"deferred\" requires preflight.classification and preflight.justification")
 		}
 	}
 	return "", nil
+}
+
+func isStubFinding(tx *gorm.DB, f db.Finding) (bool, error) {
+	if !findingOpenForVerify(f.Status) {
+		return false, nil
+	}
+	return hasPlaceholderEvidence(tx, f)
+}
+
+// hasPlaceholderEvidence reports whether f lacks the evidence its originating skill's schema requires.
+func hasPlaceholderEvidence(tx *gorm.DB, f db.Finding) (bool, error) {
+	var schemas []string
+	err := tx.Model(&db.Skill{}).Joins("JOIN scans ON scans.skill_name = skills.name").
+		Where("scans.id = ?", f.ScanID).Limit(1).Pluck("skills.schema_json", &schemas).Error
+	if err != nil {
+		return false, fmt.Errorf("load originating skill of finding %d: %w", f.ID, err)
+	}
+	if len(schemas) == 0 || !schemaRequiresEvidence(schemas[0]) {
+		return false, nil
+	}
+	return isStubEvidence(f.Trace, f.Boundary, f.Validation), nil
+}
+
+// writeVerifyStatus writes verify's status move, rechecking a stub rejection or a fixed move against the locked row.
+func writeVerifyStatus(tx *gorm.DB, findingID uint, next db.FindingLifecycle) error {
+	if next == "" {
+		return nil
+	}
+	if next == db.FindingRejected {
+		applies, err := stubRejectionStillApplies(tx, findingID)
+		if err != nil || !applies {
+			return err
+		}
+	}
+	if next == db.FindingFixed {
+		dismissed, err := findingDismissed(tx, findingID)
+		if err != nil || dismissed {
+			return err
+		}
+	}
+	if err := db.WriteFindingField(tx, findingID, "status", string(next), db.SourceModel, "verify"); err != nil {
+		return fmt.Errorf("update status: %w", err)
+	}
+	return nil
+}
+
+// stubRejectionStillApplies rechecks a stub rejection against the finding row under a lock.
+func stubRejectionStillApplies(tx *gorm.DB, findingID uint) (bool, error) {
+	var cur db.Finding
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&cur, findingID).Error; err != nil {
+		return false, fmt.Errorf("reload finding %d: %w", findingID, err)
+	}
+	return isStubFinding(tx, cur)
+}
+
+// findingDismissed reports whether the locked finding row is rejected, duplicate or not_security, whether an analyst or an automatic writer set it.
+func findingDismissed(tx *gorm.DB, findingID uint) (bool, error) {
+	var cur db.Finding
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("status").First(&cur, findingID).Error; err != nil {
+		return false, fmt.Errorf("reload finding %d: %w", findingID, err)
+	}
+	switch cur.Status {
+	case db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity:
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func findingOpenForVerify(status db.FindingLifecycle) bool {
+	switch status {
+	case db.FindingNew, db.FindingEnriched, db.FindingTriaged:
+		return true
+	default:
+		return false
+	}
 }
 
 func verifyStatusValid(status string) bool {
@@ -1212,10 +1420,8 @@ func (w *Worker) recordVerifyOutput(scan *db.Scan, f db.Finding, record verifyRe
 		if lookup.RowsAffected > 0 {
 			return nil
 		}
-		if record.nextStatus != "" {
-			if err := db.WriteFindingField(tx, f.ID, "status", string(record.nextStatus), db.SourceModel, "verify"); err != nil {
-				return fmt.Errorf("update status: %w", err)
-			}
+		if err := writeVerifyStatus(tx, f.ID, record.nextStatus); err != nil {
+			return err
 		}
 		if calibration.Evaluated {
 			effectiveSeverity, err := db.ReconcileFindingSeverityCap(
@@ -1360,6 +1566,144 @@ func (w *Worker) parseMitigationOutput(scan *db.Scan, report string, emit func(E
 	}
 	emit(Event{Kind: KindText, Text: fmt.Sprintf("finding %d mitigation drafted (%d bytes, semgrep=%v)", *scan.FindingID, len(guidance), rule != "")})
 	return nil
+}
+
+// minimizeRun is either the original's baseline or the reduction's confirmation runs.
+type minimizeRun struct {
+	FailureClass       string `json:"failure_class"`
+	CrashSite          string `json:"crash_site"`
+	Lines              int    `json:"lines"`
+	AttemptsReproduced int    `json:"attempts_reproduced"`
+}
+
+// minimizeBug is a different failure a reduction hit; it only goes in the note.
+type minimizeBug struct {
+	FailureClass string `json:"failure_class"`
+	CrashSite    string `json:"crash_site"`
+	Evidence     string `json:"evidence"`
+	Reproducer   string `json:"reproducer"`
+}
+
+type minimizeOutput struct {
+	Status       string       `json:"status"`
+	Original     minimizeRun  `json:"original"`
+	Minimized    minimizeRun  `json:"minimized"`
+	Removed      string       `json:"removed"`
+	Reproducer   string       `json:"reproducer"`
+	DifferentBug *minimizeBug `json:"different_bug"`
+	Notes        string       `json:"notes"`
+}
+
+var minimizeStatuses = map[string]bool{
+	"minimized":      true,
+	"not_reduced":    true,
+	"not_reproduced": true,
+	"deferred":       true,
+	"not_attempted":  true,
+}
+
+const minimizeAttempts = 3
+
+// parseMinimizeOutput re-checks the schema's rules: a report that fails repair is still parsed.
+func (w *Worker) parseMinimizeOutput(scan *db.Scan, report string, emit func(Event)) error {
+	if scan.FindingID == nil {
+		return fmt.Errorf("minimize scan has no finding_id")
+	}
+	var result minimizeOutput
+	if err := json.Unmarshal([]byte(report), &result); err != nil {
+		return fmt.Errorf("parse minimize report: %w", err)
+	}
+	if !minimizeStatuses[result.Status] {
+		return fmt.Errorf("minimize report has unknown status %q", result.Status)
+	}
+	store, err := minimizedStorable(result)
+	if err != nil {
+		return err
+	}
+	err = db.FindingWriteTransaction(w.DB, *scan.FindingID, func(tx *gorm.DB) error {
+		if store {
+			reproducer := strings.TrimSpace(result.Reproducer)
+			if err := db.WriteFindingField(tx, *scan.FindingID, "minimized_reproducer", reproducer, db.SourceModel, minimizeSkillName); err != nil {
+				return fmt.Errorf("update minimized_reproducer: %w", err)
+			}
+		}
+		if _, err := db.AddFindingNote(tx, *scan.FindingID, minimizeNote(result, store), minimizeSkillName); err != nil {
+			return fmt.Errorf("add minimize note: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	emit(Event{Kind: KindText, Text: fmt.Sprintf("finding %d minimize: %s (stored=%v)", *scan.FindingID, result.Status, store)})
+	return nil
+}
+
+// minimizedStorable is false when the reduced run hit a different failure.
+func minimizedStorable(result minimizeOutput) (bool, error) {
+	if result.Status != "minimized" {
+		return false, nil
+	}
+	if strings.TrimSpace(result.Reproducer) == "" {
+		return false, fmt.Errorf("minimize report has status minimized but an empty reproducer")
+	}
+	if got := result.Minimized.AttemptsReproduced; got != minimizeAttempts {
+		return false, fmt.Errorf("minimize report has status minimized with attempts_reproduced %d, want %d", got, minimizeAttempts)
+	}
+	for _, v := range []string{result.Original.FailureClass, result.Original.CrashSite, result.Minimized.FailureClass, result.Minimized.CrashSite} {
+		if strings.TrimSpace(v) == "" {
+			return false, fmt.Errorf("minimize report has status minimized without failure_class and crash_site for both runs")
+		}
+	}
+	return sameMinimizeFailure(result.Original, result.Minimized), nil
+}
+
+// sameMinimizeFailure matches failure class ignoring case and crash site exactly.
+func sameMinimizeFailure(a, b minimizeRun) bool {
+	return strings.EqualFold(strings.TrimSpace(a.FailureClass), strings.TrimSpace(b.FailureClass)) &&
+		strings.TrimSpace(a.CrashSite) == strings.TrimSpace(b.CrashSite)
+}
+
+// minimizeNote renders the run's note; stored says whether the reduction was saved.
+func minimizeNote(result minimizeOutput, stored bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "minimize: %s", result.Status)
+	if result.Status == "minimized" && !stored {
+		b.WriteString(", not stored (different failure)")
+	}
+	switch {
+	case result.Original.Lines > 0 && result.Minimized.Lines > 0:
+		fmt.Fprintf(&b, " (%d → %d lines)", result.Original.Lines, result.Minimized.Lines)
+	case result.Original.Lines > 0:
+		fmt.Fprintf(&b, " (%d lines)", result.Original.Lines)
+	}
+	b.WriteString("\n")
+	if removed := strings.TrimSpace(result.Removed); removed != "" {
+		fmt.Fprintf(&b, "\n**Removed:**\n\n%s\n", removed)
+	}
+	if notes := strings.TrimSpace(result.Notes); notes != "" {
+		fmt.Fprintf(&b, "\n%s\n", notes)
+	}
+	if result.Status == "minimized" && !stored {
+		writeSeparateBug(&b, minimizeBug{
+			FailureClass: result.Minimized.FailureClass,
+			CrashSite:    result.Minimized.CrashSite,
+			Evidence: fmt.Sprintf("The original failed with `%s` at `%s`.",
+				strings.TrimSpace(result.Original.FailureClass), strings.TrimSpace(result.Original.CrashSite)),
+			Reproducer: result.Reproducer,
+		})
+	}
+	if bug := result.DifferentBug; bug != nil {
+		writeSeparateBug(&b, *bug)
+	}
+	return b.String()
+}
+
+func writeSeparateBug(b *strings.Builder, bug minimizeBug) {
+	fmt.Fprintf(b, "\n### Possible separate bug\n\nA reduced input triggered `%s` at `%s` instead of the original failure. "+
+		"It is not stored as the minimized reproducer. Review it and file a new finding if it is a separate issue.\n\n%s\n\n%s\n",
+		strings.TrimSpace(bug.FailureClass), strings.TrimSpace(bug.CrashSite),
+		strings.TrimSpace(bug.Evidence), strings.TrimSpace(bug.Reproducer))
 }
 
 // parseDiscloseOutput records the drafted GHSA summary on
@@ -1533,6 +1877,7 @@ func (w *Worker) parseRevalidateOutput(scan *db.Scan, report string, emit func(E
 		PrivilegeRequired      string `json:"privilege_required"`
 		AdjustedSeverity       string `json:"adjusted_severity"`
 		AdjustedSeverityReason string `json:"adjusted_severity_reason"`
+		AnalystFeedbackIDs     []uint `json:"analyst_feedback_ids"`
 	}
 	if err := json.Unmarshal([]byte(report), &result); err != nil {
 		return fmt.Errorf("parse revalidate report: %w", err)
@@ -1626,6 +1971,9 @@ func (w *Worker) parseRevalidateOutput(scan *db.Scan, report string, emit func(E
 	}
 
 	emit(Event{Kind: KindText, Text: "finding " + fmt.Sprint(f.ID) + " -> " + result.Verdict})
+	if result.Verdict == "false_positive" {
+		w.recordFeedbackConfirmations(scan, &f, result.AnalystFeedbackIDs, emit)
+	}
 
 	// Hand the verdict to the web layer for downstream chaining. The
 	// post-adjustment severity is what the chain reads: when revalidate
@@ -1665,14 +2013,18 @@ type dedupGroup struct {
 	HeadID    uint
 	MemberIDs []uint
 	Reason    string
+	// BetterID is the member whose evidence should replace the head's
+	// report body. Duplicates only; 0 means keep the head as is.
+	BetterID uint
 }
 
 func (w *Worker) parseFindingDedupOutput(scan *db.Scan, report string, emit func(Event)) error {
 	var result struct {
 		Duplicates []struct {
-			CanonicalID  uint   `json:"canonical_id"`
-			DuplicateIDs []uint `json:"duplicate_ids"`
-			Reason       string `json:"reason"`
+			CanonicalID      uint   `json:"canonical_id"`
+			DuplicateIDs     []uint `json:"duplicate_ids"`
+			BetterEvidenceID uint   `json:"better_evidence_id"`
+			Reason           string `json:"reason"`
 		} `json:"duplicates"`
 		Subsumed []struct {
 			ParentID    uint   `json:"parent_id"`
@@ -1691,24 +2043,48 @@ func (w *Worker) parseFindingDedupOutput(scan *db.Scan, report string, emit func
 		emit(Event{Kind: KindText, Text: "finding-dedup: no relations reported"})
 		return nil
 	}
+	if len(result.Duplicates)+len(result.Subsumed)+len(result.Chains) > maxDedupReportGroups {
+		return &SchemaValidationError{Skill: findingDedupSkill, Detail: fmt.Sprintf("report exceeds %d relation groups", maxDedupReportGroups)}
+	}
+	inputIDs, longReason := 0, false
+	for _, g := range result.Duplicates {
+		inputIDs += 1 + len(g.DuplicateIDs)
+		longReason = longReason || dedupReasonTooLong(g.Reason)
+	}
+	for _, g := range result.Subsumed {
+		inputIDs += 1 + len(g.SubsumedIDs)
+		longReason = longReason || dedupReasonTooLong(g.Reason)
+	}
+	for _, g := range result.Chains {
+		inputIDs += len(g.FindingIDs)
+		longReason = longReason || dedupReasonTooLong(g.Reason)
+	}
+	if inputIDs > maxDedupReportIDs {
+		return &SchemaValidationError{Skill: findingDedupSkill, Detail: fmt.Sprintf("report exceeds %d ID references", maxDedupReportIDs)}
+	}
+	if longReason {
+		return &SchemaValidationError{Skill: findingDedupSkill, Detail: fmt.Sprintf("report exceeds %d characters in a reason", maxDedupReasonChars)}
+	}
 
-	skipped := 0
+	skipped, promoted := 0, 0
 	marked, err := w.applyDedupHeaded(scan.RepositoryID, dedupHeaderDuplicate, true,
 		mapDedupGroups(result.Duplicates, func(g struct {
-			CanonicalID  uint   `json:"canonical_id"`
-			DuplicateIDs []uint `json:"duplicate_ids"`
-			Reason       string `json:"reason"`
+			CanonicalID      uint   `json:"canonical_id"`
+			DuplicateIDs     []uint `json:"duplicate_ids"`
+			BetterEvidenceID uint   `json:"better_evidence_id"`
+			Reason           string `json:"reason"`
 		}) dedupGroup {
-			return dedupGroup{HeadID: g.CanonicalID, MemberIDs: g.DuplicateIDs, Reason: g.Reason}
-		}), &skipped)
+			return dedupGroup{HeadID: g.CanonicalID, MemberIDs: g.DuplicateIDs, Reason: g.Reason, BetterID: g.BetterEvidenceID}
+		}), &skipped, &promoted)
 	if err != nil {
 		return err
 	}
 
 	// Subsumed findings do not change status: the bug is real and stays in
-	// the database, but disclose and report-upstream read the note marker
-	// and refuse to file it separately (the parent is what the maintainer
-	// should see). Same repo-and-open guards as duplicates apply.
+	// the database, but the API resolves the note marker into subsumed_by
+	// (db.SubsumingParent) and disclose and report-upstream refuse to file
+	// it separately (the parent is what the maintainer should see). Same
+	// repo-and-open guards as duplicates apply.
 	subsumed, err := w.applyDedupHeaded(scan.RepositoryID, dedupHeaderSubsumed, false,
 		mapDedupGroups(result.Subsumed, func(g struct {
 			ParentID    uint   `json:"parent_id"`
@@ -1716,7 +2092,7 @@ func (w *Worker) parseFindingDedupOutput(scan *db.Scan, report string, emit func
 			Reason      string `json:"reason"`
 		}) dedupGroup {
 			return dedupGroup{HeadID: g.ParentID, MemberIDs: g.SubsumedIDs, Reason: g.Reason}
-		}), &skipped)
+		}), &skipped, nil)
 	if err != nil {
 		return err
 	}
@@ -1733,8 +2109,8 @@ func (w *Worker) parseFindingDedupOutput(scan *db.Scan, report string, emit func
 	}
 
 	emit(Event{Kind: KindText, Text: fmt.Sprintf(
-		"finding-dedup: marked %d duplicate(s), noted %d subsumed, noted %d chain member(s), skipped %d",
-		marked, subsumed, chained, skipped)})
+		"finding-dedup: marked %d duplicate(s), took better evidence for %d, noted %d subsumed, noted %d chain member(s), skipped %d",
+		marked, promoted, subsumed, chained, skipped)})
 	return nil
 }
 
@@ -1749,37 +2125,72 @@ func mapDedupGroups[T any](in []T, f func(T) dedupGroup) []dedupGroup {
 // applyDedupHeaded handles the duplicate and subsumed shapes: one head
 // (canonical or parent) plus a list of members that each get a note
 // pointing at the head. When flipStatus is set the member's lifecycle
-// moves to duplicate; otherwise (subsumed) only the note lands.
-func (w *Worker) applyDedupHeaded(repoID uint, verb string, flipStatus bool, groups []dedupGroup, skipped *int) (int, error) {
+// moves to duplicate; otherwise (subsumed) only the note lands. A
+// duplicate named by BetterID also lends its evidence to the head, counted
+// in promoted when that is non-nil.
+func (w *Worker) applyDedupHeaded(repoID uint, verb string, flipStatus bool, groups []dedupGroup, skipped, promoted *int) (int, error) {
 	n := 0
 	for _, g := range groups {
-		head, ok := w.dedupFinding(repoID, g.HeadID)
-		if !ok || !dedupCandidateOpen(head.Status) {
-			*skipped += len(g.MemberIDs)
-			continue
-		}
-		for _, id := range g.MemberIDs {
-			if id == 0 || id == head.ID {
-				*skipped++
-				continue
-			}
-			member, ok := w.dedupFinding(repoID, id)
-			if !ok || !dedupCandidateOpen(member.Status) {
-				*skipped++
-				continue
-			}
-			if flipStatus {
-				if err := db.WriteFindingField(w.DB, member.ID, "status", string(db.FindingDuplicate), db.SourceModel, findingDedupSkill); err != nil {
-					return n, fmt.Errorf("mark finding %d duplicate: %w", member.ID, err)
-				}
-			}
-			if err := w.addRelationNote(member.ID, verb, []uint{head.ID}, g.Reason); err != nil {
-				return n, err
-			}
-			n++
+		applied, err := w.applyDedupHeadedGroup(repoID, verb, flipStatus, g, skipped, promoted)
+		n += applied
+		if err != nil {
+			return n, err
 		}
 	}
 	return n, nil
+}
+
+func (w *Worker) applyDedupHeadedGroup(repoID uint, verb string, flipStatus bool, g dedupGroup, skipped, promoted *int) (int, error) {
+	n := 0
+	ids := dedupMemberIDs(g.MemberIDs, skipped)
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	head, ok := w.dedupFinding(repoID, g.HeadID)
+	if !ok || !dedupCandidateOpen(head.Status) {
+		*skipped += len(ids)
+		return 0, nil
+	}
+	for _, id := range ids {
+		if id == 0 || id == head.ID {
+			*skipped++
+			continue
+		}
+		member, ok := w.dedupFinding(repoID, id)
+		if !ok || !dedupCandidateOpen(member.Status) {
+			*skipped++
+			continue
+		}
+		if flipStatus {
+			took, err := w.markDedupDuplicate(head, member, g)
+			if err != nil {
+				return n, err
+			}
+			if took && promoted != nil {
+				*promoted++
+			}
+		}
+		if err := w.addRelationNote(member.ID, verb, []uint{head.ID}, g.Reason); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
+// markDedupDuplicate flips member to duplicate of head and, when it is the
+// group's BetterID, moves its evidence onto head. Reports whether evidence moved.
+func (w *Worker) markDedupDuplicate(head, member db.Finding, g dedupGroup) (bool, error) {
+	if err := db.WriteFindingField(w.DB, member.ID, "status", string(db.FindingDuplicate), db.SourceModel, findingDedupSkill); err != nil {
+		return false, fmt.Errorf("mark finding %d duplicate: %w", member.ID, err)
+	}
+	if err := w.DB.Model(&db.Finding{}).Where("id = ?", member.ID).Update("duplicate_of_id", head.ID).Error; err != nil {
+		return false, fmt.Errorf("link finding %d to canonical %d: %w", member.ID, head.ID, err)
+	}
+	if member.ID != g.BetterID {
+		return false, nil
+	}
+	return w.promoteDedupEvidence(head, member, g.Reason)
 }
 
 // minChainMembers is the smallest chain worth recording after the
@@ -1787,22 +2198,63 @@ func (w *Worker) applyDedupHeaded(repoID uint, verb string, flipStatus bool, gro
 // nothing to compose with.
 const minChainMembers = 2
 
+// Each chain member gets a note listing every other member.
+const maxChainMembers = 16
+
+const (
+	maxDedupGroupInputIDs = 256
+	maxDedupReportGroups  = 256
+	maxDedupReportIDs     = 4096
+	// The reason is copied into every member's note.
+	maxDedupReasonChars = 4096
+)
+
+func dedupReasonTooLong(reason string) bool {
+	return len(reason) > maxDedupReasonChars && utf8.RuneCountInString(reason) > maxDedupReasonChars
+}
+
+func dedupMemberIDs(ids []uint, skipped *int) []uint {
+	if len(ids) > maxDedupGroupInputIDs {
+		*skipped += len(ids)
+		return nil
+	}
+	seen := make(map[uint]bool, len(ids))
+	var distinct []uint
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		distinct = append(distinct, id)
+	}
+	return distinct
+}
+
+func (w *Worker) chainMembers(repoID uint, ids []uint, skipped *int) []uint {
+	var members []uint
+	for _, id := range dedupMemberIDs(ids, skipped) {
+		f, ok := w.dedupFinding(repoID, id)
+		if !ok || !dedupCandidateOpen(f.Status) {
+			*skipped++
+			continue
+		}
+		members = append(members, f.ID)
+	}
+	return members
+}
+
 // applyDedupChains handles the chain shape: every member stays open and
 // each gets a note listing the OTHER members so disclose on any one of
 // them can fetch exactly the ids it needs to compose.
 func (w *Worker) applyDedupChains(repoID uint, groups []dedupGroup, skipped *int) (int, error) {
 	n := 0
 	for _, g := range groups {
-		var members []uint
-		for _, id := range g.MemberIDs {
-			f, ok := w.dedupFinding(repoID, id)
-			if !ok || !dedupCandidateOpen(f.Status) {
-				*skipped++
-				continue
-			}
-			members = append(members, f.ID)
-		}
+		members := w.chainMembers(repoID, g.MemberIDs, skipped)
 		if len(members) < minChainMembers {
+			continue
+		}
+		if len(members) > maxChainMembers {
+			*skipped += len(members)
 			continue
 		}
 		for _, m := range members {
@@ -1844,14 +2296,16 @@ func dedupCandidateOpen(status db.FindingLifecycle) bool {
 
 // dedupHeader* are the fixed first-line markers written to FindingNote by
 // finding-dedup, in the form "finding-dedup: <verb> finding #N[, #M...]".
-// disclose and report-upstream fetch GET /findings/{id}/notes and match on
-// these prefixes, so changing them is a coordinated change with those two
-// skills. The values are the human-readable verb, not an enum; the "#N"
-// suffix is what the reader parses.
+// disclose matches the chains prefix in GET /findings/{id}/notes while
+// db.SubsumedNotePrefix parses the subsumed one, so changing them is a
+// coordinated change with those readers. The values are the human-readable
+// verb, not an enum; the "#N" suffix is what the reader parses.
 const (
 	dedupHeaderDuplicate = "duplicates"
 	dedupHeaderSubsumed  = "subsumed by"
 	dedupHeaderChains    = "chains with"
+	// dedupHeaderEvidence is informational only; no skill parses it.
+	dedupHeaderEvidence = "took evidence from"
 )
 
 // addRelationNote records a finding-dedup relation on findingID as a note

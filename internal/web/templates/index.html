@@ -1,9 +1,5 @@
 {{template "head" .}}
 
-<h2 class="text-2xl font-semibold mb-6 flex items-center gap-2">
-  <i data-lucide="folder-git-2"></i> Repositories
-</h2>
-
 {{if .Sharing}}
 <section class="card p-4 mb-6" aria-labelledby="repository-access-heading">
   <h3 id="repository-access-heading" class="font-semibold flex items-center gap-2">
@@ -75,8 +71,8 @@
 </section>
 {{end}}
 
-{{template "repo_list.html" .}}
+{{if .Priorities}}{{template "repo_priorities.html" .}}{{else}}{{template "repo_list.html" .}}{{end}}
 
-{{template "live-table" (dict "URL" .SelfURL "Target" "#repos")}}
+{{if not .Priorities}}{{template "live-table" (dict "URL" .SelfURL "Target" "#repos")}}{{end}}
 
 {{template "foot" .}}

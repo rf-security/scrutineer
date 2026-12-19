@@ -16,12 +16,75 @@ import (
 func postForm(t *testing.T, s *Server, path string, form url.Values) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest("POST", path, strings.NewReader(form.Encode()))
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	return w
+}
+
+func TestSettingsShow_buildMetadata(t *testing.T) {
+	const revision = "0123456789abcdef0123456789abcdef01234567"
+	const commitDate = "2026-09-30T08:59:54Z"
+	for _, tt := range []struct {
+		name       string
+		version    string
+		commit     string
+		commitDate string
+		want       []string
+		absent     []string
+	}{
+		{
+			name: "release", version: "release", commit: revision, commitDate: commitDate,
+			want: []string{revision, "Commit date", commitDate}, absent: []string{"Build date", "-dirty"},
+		},
+		{
+			name: "checkout", commit: revision, commitDate: commitDate,
+			want: []string{revision, "Commit date", commitDate}, absent: []string{"Build date", "-dirty"},
+		},
+		{
+			name: "dirty checkout", commit: revision + "-dirty", commitDate: commitDate,
+			want: []string{revision + "-dirty", "Commit date", commitDate}, absent: []string{"Build date"},
+		},
+		{
+			name: "container", commit: revision,
+			want: []string{revision, "Commit date", ">unavailable</div>"}, absent: []string{"Build date", "-dirty"},
+		},
+		{
+			name: "unstamped", want: []string{"Commit date", `title="">unavailable</div>`},
+			absent: []string{"Build date", "-dirty"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, done := newTestServer(t)
+			defer done()
+			s.Version = "dev"
+			if tt.version != "" {
+				s.Version = tt.version
+			}
+			s.Commit, s.CommitDate = tt.commit, tt.commitDate
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, localReq("GET", "/settings"))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body)
+			}
+			_, about, ok := strings.Cut(w.Body.String(), "<h2>About</h2>")
+			if !ok {
+				t.Fatal("settings page missing About section")
+			}
+			for _, want := range append(tt.want, "Scrutineer commit", `title="`+s.Version+`">`+s.Version+`</div>`) {
+				if !strings.Contains(about, want) {
+					t.Errorf("About section missing %q", want)
+				}
+			}
+			for _, absent := range tt.absent {
+				if strings.Contains(about, absent) {
+					t.Errorf("About section contains %q", absent)
+				}
+			}
+		})
+	}
 }
 
 func TestSettingsShow_rendersRunnerControls(t *testing.T) {
@@ -33,7 +96,7 @@ func TestSettingsShow_rendersRunnerControls(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/settings", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
@@ -57,7 +120,7 @@ func TestSettingsShow_rendersStaleRunnerBanner(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/settings", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
@@ -82,7 +145,7 @@ func TestSettingsShow_noBannerWhenFresh(t *testing.T) {
 	// must not render.
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/settings", nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	s.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
@@ -313,5 +376,41 @@ func TestSettingsUpdateMaxTurns(t *testing.T) {
 	}
 	if got := db.SettingInt(s.DB, db.SettingDefaultMaxTurns); got != 50 {
 		t.Errorf("max_turns clobbered by invalid input = %d, want 50", got)
+	}
+}
+
+// TestSettingsUpdateModelTiersTogether pins saving every tier from one form
+// post, and an invalid pair leaving all tiers unchanged.
+func TestSettingsUpdateModelTiersTogether(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	w := postForm(t, s, "/settings/model", url.Values{
+		"tier":  {ModelTierMid, ModelTierHigh},
+		"model": {"claude-sonnet-5", "claude-opus-5"},
+	})
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	if got := ModelForTier(s.DB, ModelTierMid, s.DefaultModel()); got != "claude-sonnet-5" {
+		t.Errorf("mid tier model = %q, want claude-sonnet-5", got)
+	}
+	if got := ModelForTier(s.DB, ModelTierHigh, s.DefaultModel()); got != "claude-opus-5" {
+		t.Errorf("high tier model = %q, want claude-opus-5", got)
+	}
+
+	for _, form := range []url.Values{
+		{"tier": {ModelTierMid, ModelTierHigh}, "model": {"claude-opus-5", "not-a-model"}},
+		{"tier": {ModelTierMid, ModelTierHigh}, "model": {"claude-opus-5"}},
+	} {
+		if w := postForm(t, s, "/settings/model", form); w.Code != http.StatusUnprocessableEntity {
+			t.Errorf("form=%v: status %d, want 422", form, w.Code)
+		}
+	}
+	if got := ModelForTier(s.DB, ModelTierMid, s.DefaultModel()); got != "claude-sonnet-5" {
+		t.Errorf("rejected update changed mid tier to %q", got)
+	}
+	if got := ModelForTier(s.DB, ModelTierHigh, s.DefaultModel()); got != "claude-opus-5" {
+		t.Errorf("rejected update changed high tier to %q", got)
 	}
 }

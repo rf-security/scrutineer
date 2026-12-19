@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/git-pkgs/clone"
 
@@ -19,6 +20,24 @@ import (
 func (w *Worker) cacheMutex(url string) *sync.Mutex {
 	v, _ := w.cacheMu.LoadOrStore(url, &sync.Mutex{})
 	return v.(*sync.Mutex)
+}
+
+// cacheLockPoll is how often lockCacheContext retries a held cache lock.
+const cacheLockPoll = 50 * time.Millisecond
+
+// lockCacheContext takes the per-URL cache lock, or returns ctx's error once
+// ctx is done. A clone or fetch can hold the lock for minutes, and callers
+// serving a request must not outlive their deadline waiting for it.
+func (w *Worker) lockCacheContext(ctx context.Context, url string) (unlock func(), err error) {
+	mu := w.cacheMutex(url)
+	for !mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(cacheLockPoll):
+		}
+	}
+	return mu.Unlock, nil
 }
 
 // prepareDependentSrc updates the shared dependent cache for url under a
@@ -54,7 +73,7 @@ func (w *Worker) prepareDependentSrc(ctx context.Context, url, ref, workRoot str
 // CopyTree recursively copies src to dst, preserving permissions but not
 // ownership or timestamps. Symlinks are recreated; everything else is
 // copied byte-for-byte. Fast enough for git trees up to a few hundred MB.
-func CopyTree(src, dst string) error { return clone.CopyTree(src, dst) }
+func CopyTree(src, dst string) error { return clone.CopyTree(context.Background(), src, dst) }
 
 // doExposure runs the exposure skill for one (finding, dependent) pair.
 // The scan's Repository stays the library being audited; ./src in the
@@ -122,12 +141,14 @@ func (w *Worker) doExposure(ctx context.Context, scan *db.Scan, emit func(Event)
 	}
 
 	skillDir := w.Runner.SkillDir(workRoot, skill.Name)
-	// stageSkill clears skillDir, so it runs before stageContext, which
-	// writes context.json into that directory (#499).
 	if err := stageSkill(&skill, workRoot, skillDir); err != nil {
 		return "", fmt.Errorf("stage skill: %w", err)
 	}
-	if err := stageContext(workRoot, skillDir, w.apiBaseFor(skill.Name), w.ForkOrg, w.metadataDir(), scan, &scan.Repository); err != nil {
+	document, err := buildSkillContext(w.apiBaseFor(skill.Name), w.ForkOrg, w.metadataDir(), scan, &scan.Repository, nil, nil, nil)
+	if err != nil {
+		return "", fmt.Errorf("build context: %w", err)
+	}
+	if err := writeSkillContext(workRoot, skillDir, document); err != nil {
 		return "", fmt.Errorf("stage context: %w", err)
 	}
 
@@ -150,9 +171,11 @@ func (w *Worker) doExposure(ctx context.Context, scan *db.Scan, emit func(Event)
 		AllowedTools:    skill.AllowedTools,
 		SrcReady:        true,
 		Profile:         scan.Profile,
+		EgressPolicy:    scan.EgressPolicy,
 		RequiresProfile: skill.RequiresProfile,
 	}
 	w.applyResume(scan, &sj, emit)
+	w.configureCapabilityPreflight(ctx, scan, &skill, &sj, document)
 	res, err := w.Runner.RunSkill(ctx, sj, emit)
 	w.applySkillResult(scan, res)
 	if err != nil {
@@ -184,7 +207,7 @@ func (w *Worker) recordExposureResult(skill *db.Skill, scan *db.Scan, depID uint
 // back to under_investigation; invalid justification labels are dropped.
 func (w *Worker) parseExposureOutput(skill *db.Skill, scan *db.Scan, depID uint, report string, emit func(Event)) error {
 	if skill.SchemaJSON != "" {
-		if detail := ValidateSkillReport(skill.Name, skill.SchemaJSON, report); detail != "" {
+		if detail := ValidateSkillReport(skill.Name, skill.SchemaJSON, skill.PoCField, report); detail != "" {
 			emit(reportValidationEvent(skill, detail))
 			if w.SchemaStrict {
 				return &SchemaValidationError{Skill: skill.Name, Detail: detail}

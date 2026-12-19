@@ -16,6 +16,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -36,6 +38,7 @@ const (
 	dbFileName        = "scrutineer.db"
 	defaultDataDir    = "./data"
 	readHeaderTimeout = 10 * time.Second
+	innerTokenBytes   = 32
 )
 
 func main() {
@@ -82,16 +85,29 @@ func run(log *slog.Logger) error {
 	// (needed only to construct the web.Server) but never start it, and a
 	// worker value used only for construction; triage writes (status/notes)
 	// write straight to the DB and enqueue nothing.
-	q, err := queue.New(sqldb, log, 0)
+	q, err := queue.New(sqldb, log, 0, queue.SQLite)
 	if err != nil {
 		return fmt.Errorf("queue: %w", err)
 	}
-	srv, err := web.New(gdb, q, log, web.NewBroker(), &worker.Worker{DB: gdb})
+	// The portal renders its own template set (templates/sharing/), kept
+	// separate from the main UI so portal-specific markup can diverge without
+	// touching the operator templates.
+	srv, err := web.New(gdb, q, log, web.NewBroker(), &worker.Worker{DB: gdb},
+		web.WithTemplateGlob("templates/sharing/*.html"))
 	if err != nil {
 		return err
 	}
 
-	portal := sharing.New(shareCfg, gdb, log, srv.Handler())
+	// The reused handler gates every page on the operator token. The portal
+	// does its own GitHub auth and scoping, so give the in-process handler a
+	// per-process random token and present it on each forwarded request; it
+	// never leaves this process.
+	innerToken, err := randomToken()
+	if err != nil {
+		return err
+	}
+	srv.OperatorToken = innerToken
+	portal := sharing.New(shareCfg, gdb, log, withBearer(srv.Handler(), innerToken))
 	httpSrv := &http.Server{
 		Addr:              shareCfg.Addr,
 		Handler:           portal.Handler(),
@@ -99,4 +115,22 @@ func run(log *slog.Logger) error {
 	}
 	log.Info("scrutineer sharing portal listening", "addr", shareCfg.Addr, "base_url", shareCfg.BaseURL)
 	return httpSrv.ListenAndServe()
+}
+
+// randomToken returns a hex-encoded random token for the in-process handler.
+func randomToken() (string, error) {
+	b := make([]byte, innerTokenBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("operator token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// withBearer sets the in-process operator token on every request, replacing
+// any Authorization header the visitor sent.
+func withBearer(h http.Handler, token string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set("Authorization", "Bearer "+token)
+		h.ServeHTTP(w, r)
+	})
 }

@@ -24,30 +24,53 @@ import (
 	"scrutineer/internal/worker"
 )
 
-func newTestServer(t testing.TB) (*Server, func()) {
+func newTestServer(t testing.TB) (*Server, func()) { return newTestServerWith(t) }
+
+// newTestServerWith is newTestServer with New options — used to build a server
+// that renders the sharing portal's own template set.
+func newTestServerWith(t testing.TB, opts ...Option) (*Server, func()) {
 	t.Helper()
 	gdb := dbtest.Open(t)
 	sqldb, _ := gdb.DB()
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
-	q, err := queue.New(sqldb, log, 0)
+	q, err := queue.New(sqldb, log, 0, queue.SQLite)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := New(gdb, q, log, NewBroker(), &worker.Worker{DB: gdb})
+	s, err := New(gdb, q, log, NewBroker(), &worker.Worker{DB: gdb}, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.Backend = worker.HarnessName(worker.ClaudeHarness{})
 	s.resolvePURL = func(context.Context, string) string { return "" }
+	s.resolvePURLs = func(ctx context.Context, purls []string) (map[string]string, error) {
+		resolved := make(map[string]string, len(purls))
+		for _, purl := range purls {
+			resolved[purl] = s.resolvePURL(ctx, purl)
+		}
+		return resolved, nil
+	}
 	s.resolveSync = true
 	s.prefetchEcosystems = func(uint) {}
+	s.OperatorToken = testOperatorToken
 	return s, func() { _ = sqldb.Close() }
 }
 
+const testOperatorToken = "test-operator-token"
+
+var testOperatorCookie = operatorCookieName(testOperatorToken)
+
 func localReq(method, path string) *http.Request {
 	r := httptest.NewRequest(method, path, nil)
-	r.Host = "127.0.0.1:8080"
+	asOperator(r)
 	return r
+}
+
+// asOperator makes r a loopback request carrying the operator cookie, which
+// leaves the Authorization header free for scan bearer tokens.
+func asOperator(r *http.Request) {
+	r.Host = testHost
+	r.AddCookie(&http.Cookie{Name: testOperatorCookie, Value: testOperatorToken})
 }
 
 func requireRepoListRow(t *testing.T, body string, repoID uint) string {
@@ -165,9 +188,9 @@ func TestRepoList_batchedFindingsCountAcrossRepos(t *testing.T) {
 	// Every repo's count must be rendered correctly in the rendered
 	// table, even though they all come out of a single grouped query.
 	for _, want := range []struct{ repo, count string }{
-		{"alpha", `badge-destructive">3</span>`},
-		{"bravo", `badge-secondary">0</span>`},
-		{"charlie", `badge-destructive">7</span>`},
+		{"alpha", `badge-secondary">3</span>`},
+		{"bravo", `badge-outline">0</span>`},
+		{"charlie", `badge-secondary">7</span>`},
 	} {
 		if !strings.Contains(body, want.count) {
 			t.Errorf("missing %s count %q in body", want.repo, want.count)
@@ -195,6 +218,7 @@ func TestRepoList_findingsCountIgnoresClosedFindings(t *testing.T) {
 		db.FindingPublished,
 		db.FindingRejected,
 		db.FindingDuplicate,
+		db.FindingNotSecurity,
 	}
 	for i, status := range statuses {
 		s.DB.Create(&db.Finding{ScanID: scan.ID, RepositoryID: repo.ID,
@@ -207,10 +231,10 @@ func TestRepoList_findingsCountIgnoresClosedFindings(t *testing.T) {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
 	row := requireRepoListRow(t, w.Body.String(), repo.ID)
-	if !strings.Contains(row, `<span class="badge-destructive">6</span>`) {
+	if !strings.Contains(row, `<span class="badge-secondary">6</span>`) {
 		t.Errorf("expected only six open findings in repo row, row=%s", row)
 	}
-	if strings.Contains(row, `<span class="badge-destructive">10</span>`) {
+	if strings.Contains(row, `<span class="badge-secondary">11</span>`) {
 		t.Errorf("closed findings should not be counted, row=%s", row)
 	}
 }
@@ -243,7 +267,7 @@ func TestMaintainersIndex_rendersFindingsCountAndDNCBadge(t *testing.T) {
 
 	// Both maintainers share the one repo and its two findings, so both
 	// rows should render the "2" findings badge.
-	if strings.Count(body, `<span class="badge-destructive">2</span>`) < 2 {
+	if strings.Count(body, `<span class="badge-secondary">2</span>`) < 2 {
 		t.Errorf("expected two maintainer rows with findings=2 badge")
 	}
 	// Alice carries the DNC badge; Bob should not.
@@ -290,7 +314,7 @@ func TestMaintainersIndex_countsImportedFindings(t *testing.T) {
 	body := w.Body.String()
 	// deep-dive + import = 2; the semgrep scanner finding is excluded. Before
 	// the fix this rendered 1 (import dropped); a scanner leak would render 3.
-	if !strings.Contains(body, `<span class="badge-destructive">2</span>`) {
+	if !strings.Contains(body, `<span class="badge-secondary">2</span>`) {
 		t.Errorf("expected maintainer findings badge of 2 (deep-dive + import, scanner excluded); body=%s", body)
 	}
 }
@@ -350,7 +374,7 @@ func TestRepoNew_fallbackPages(t *testing.T) {
 		{"/sboms/new", "Upload SBOM"},
 	} {
 		req := httptest.NewRequest("GET", tc.path, nil)
-		req.Host = testHost
+		asOperator(req)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
@@ -368,7 +392,7 @@ func TestRepoCreate_htmxInvalidURL_rendersInlineAlert(t *testing.T) {
 
 	form := url.Values{"url": {"not-a-url"}}
 	r := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	r.Host = testHost
+	asOperator(r)
 	r.Header.Set("Sec-Fetch-Site", "same-origin")
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("HX-Request", "true")
@@ -412,8 +436,8 @@ func TestFlash_roundtrip(t *testing.T) {
 	setFlash(rec, Flash{Category: "success", Title: "Imported", Description: "3 added"})
 
 	req := httptest.NewRequest("GET", "/", nil)
-	req.Host = testHost
 	req.Header.Set("Cookie", rec.Header().Get("Set-Cookie"))
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 
@@ -442,6 +466,8 @@ func TestNavKey(t *testing.T) {
 		"/scans/1":        "scans",
 		"/sboms":          "sboms",
 		"/usage":          "usage",
+		"/experiments":    "experiments",
+		"/settings":       "settings",
 	}
 	for path, want := range cases {
 		if got := navKey(path); got != want {
@@ -455,7 +481,7 @@ func TestSidebar_rendersAriaCurrent(t *testing.T) {
 	defer done()
 
 	req := httptest.NewRequest("GET", "/findings", nil)
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -502,7 +528,7 @@ func TestMaintainerDoNotContactToggle(t *testing.T) {
 	post := func(value string) {
 		form := url.Values{"value": {value}}
 		r := httptest.NewRequest("POST", fmt.Sprintf("/maintainers/%d/do-not-contact", m.ID), strings.NewReader(form.Encode()))
-		r.Host = testHost
+		asOperator(r)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
@@ -533,7 +559,7 @@ func TestRepoDisclosureChannel_setAndClear(t *testing.T) {
 	post := func(v string) {
 		form := url.Values{"disclosure_channel": {v}}
 		r := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/disclosure-channel", repo.ID), strings.NewReader(form.Encode()))
-		r.Host = testHost
+		asOperator(r)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
@@ -582,10 +608,10 @@ func TestRepoList_findingsCountIsRepoWideNotLastScan(t *testing.T) {
 	// The row for this repo should show "2" in a findings badge — the
 	// repo-wide total — not "0" that a naive LastScan.FindingsCount
 	// read would have produced.
-	if !strings.Contains(body, `<span class="badge-destructive">2</span>`) {
+	if !strings.Contains(body, `<span class="badge-secondary">2</span>`) {
 		t.Errorf("expected findings badge showing 2, body=%s", body)
 	}
-	if strings.Contains(body, `<span class="badge-secondary">0</span>`) {
+	if strings.Contains(body, `<span class="badge-outline">0</span>`) {
 		t.Errorf("repo with two findings should not render a 0 badge")
 	}
 }
@@ -653,11 +679,11 @@ func TestRepoList_sortByFindings(t *testing.T) {
 		t.Errorf("repo with only closed findings sorted above open findings")
 	}
 	closedRow := requireRepoListRow(t, body, closed.ID)
-	if !strings.Contains(closedRow, `<span class="badge-secondary">0</span>`) {
+	if !strings.Contains(closedRow, `<span class="badge-outline">0</span>`) {
 		t.Errorf("expected closed-only repo to show zero findings, row=%s", closedRow)
 	}
 	oneRow := requireRepoListRow(t, body, one.ID)
-	if !strings.Contains(oneRow, `<span class="badge-destructive">1</span>`) {
+	if !strings.Contains(oneRow, `<span class="badge-secondary">1</span>`) {
 		t.Errorf("expected one open finding, row=%s", oneRow)
 	}
 }
@@ -943,6 +969,8 @@ func TestFindings_statusFilter(t *testing.T) {
 		Severity: "High", Status: db.FindingRejected})
 	s.DB.Create(&db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "duplicate finding",
 		Severity: "High", Status: db.FindingDuplicate})
+	s.DB.Create(&db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "not security finding",
+		Severity: "High", Status: db.FindingNotSecurity})
 
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, localReq("GET", "/findings"))
@@ -955,7 +983,7 @@ func TestFindings_statusFilter(t *testing.T) {
 			t.Errorf("default listing missing %q", title)
 		}
 	}
-	for _, title := range []string{"fixed finding", "published finding", "rejected finding", "duplicate finding"} {
+	for _, title := range []string{"fixed finding", "published finding", "rejected finding", "duplicate finding", "not security finding"} {
 		if strings.Contains(body, ">"+title+"</a>") {
 			t.Errorf("default listing should hide closed finding %q", title)
 		}
@@ -969,13 +997,14 @@ func TestFindings_statusFilter(t *testing.T) {
 		want    []string
 		missing []string
 	}{
-		{"all", []string{"fresh finding", "triaged finding", "fixed finding", "published finding", "rejected finding", "duplicate finding"}, nil},
-		{"new", []string{"fresh finding"}, []string{"triaged finding", "fixed finding", "published finding", "rejected finding", "duplicate finding"}},
-		{"triaged", []string{"triaged finding"}, []string{"fresh finding", "fixed finding", "published finding", "rejected finding", "duplicate finding"}},
-		{"fixed", []string{"fixed finding"}, []string{"fresh finding", "triaged finding", "published finding", "rejected finding", "duplicate finding"}},
-		{"published", []string{"published finding"}, []string{"fresh finding", "triaged finding", "fixed finding", "rejected finding", "duplicate finding"}},
-		{"rejected", []string{"rejected finding"}, []string{"fresh finding", "triaged finding", "fixed finding", "published finding", "duplicate finding"}},
-		{"duplicate", []string{"duplicate finding"}, []string{"fresh finding", "triaged finding", "fixed finding", "published finding", "rejected finding"}},
+		{"all", []string{"fresh finding", "triaged finding", "fixed finding", "published finding", "rejected finding", "duplicate finding", "not security finding"}, nil},
+		{"new", []string{"fresh finding"}, []string{"triaged finding", "fixed finding", "published finding", "rejected finding", "duplicate finding", "not security finding"}},
+		{"triaged", []string{"triaged finding"}, []string{"fresh finding", "fixed finding", "published finding", "rejected finding", "duplicate finding", "not security finding"}},
+		{"fixed", []string{"fixed finding"}, []string{"fresh finding", "triaged finding", "published finding", "rejected finding", "duplicate finding", "not security finding"}},
+		{"published", []string{"published finding"}, []string{"fresh finding", "triaged finding", "fixed finding", "rejected finding", "duplicate finding", "not security finding"}},
+		{"rejected", []string{"rejected finding"}, []string{"fresh finding", "triaged finding", "fixed finding", "published finding", "duplicate finding", "not security finding"}},
+		{"duplicate", []string{"duplicate finding"}, []string{"fresh finding", "triaged finding", "fixed finding", "published finding", "rejected finding", "not security finding"}},
+		{"not_security", []string{"not security finding"}, []string{"fresh finding", "triaged finding", "fixed finding", "published finding", "rejected finding", "duplicate finding"}},
 	}
 	for _, tc := range cases {
 		w := httptest.NewRecorder()
@@ -1066,8 +1095,8 @@ func TestOrgsList_aggregatesByOwner(t *testing.T) {
 	body := w.Body.String()
 
 	for _, want := range []string{"acme", "globex",
-		`<span class="badge-destructive">2</span>`,
-		`<span class="badge-destructive">1</span>`,
+		`<span class="badge-secondary">2</span>`,
+		`<span class="badge-secondary">1</span>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q", want)
@@ -1105,8 +1134,66 @@ func TestOrgsList_countsImportedFindings(t *testing.T) {
 	body := w.Body.String()
 	// deep-dive + import = 2; the zizmor scanner finding is excluded. Before
 	// the fix this rendered 1 (import dropped); a scanner leak would render 3.
-	if !strings.Contains(body, `<span class="badge-destructive">2</span>`) {
+	if !strings.Contains(body, `<span class="badge-secondary">2</span>`) {
 		t.Errorf("expected org findings total badge of 2 (deep-dive + import, scanner excluded); body=%s", body)
+	}
+}
+
+// The orgs index total leaves out closed lifecycles, like the per-repo counts
+// on /orgs/{login}, so the two pages agree (#1576).
+func TestOrgsList_excludesClosedFindings(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://example.com/acme/svc", Name: "svc", Owner: "acme"}
+	s.DB.Create(&repo)
+	dd := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+	s.DB.Create(&dd)
+	s.DB.Create(&db.Finding{ScanID: dd.ID, RepositoryID: repo.ID, Title: "open", Severity: "High", Status: db.FindingTriaged})
+	for _, status := range db.ClosedFindingLifecycles {
+		s.DB.Create(&db.Finding{ScanID: dd.ID, RepositoryID: repo.ID, Title: "closed " + string(status), Severity: "High", Status: status})
+	}
+
+	const oneOpen = `<span class="badge-secondary">1</span>`
+	for _, path := range []string{"/orgs", "/orgs/acme"} {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, localReq("GET", path))
+		if w.Code != 200 {
+			t.Fatalf("%s status %d: %s", path, w.Code, w.Body)
+		}
+		if !strings.Contains(w.Body.String(), oneOpen) {
+			t.Errorf("%s: expected a findings badge of 1 (closed lifecycles excluded); body=%s", path, w.Body)
+		}
+	}
+}
+
+// Sorting /orgs by findings uses the open total, so an org whose findings are
+// all closed does not sort above one with open work.
+func TestOrgsList_sortByFindingsIgnoresClosed(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	seed := func(owner string, statuses ...db.FindingLifecycle) {
+		repo := db.Repository{URL: "https://example.com/" + owner + "/svc", Name: "svc", Owner: owner}
+		s.DB.Create(&repo)
+		scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+		s.DB.Create(&scan)
+		for _, st := range statuses {
+			s.DB.Create(&db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "f", Severity: "High", Status: st})
+		}
+	}
+	seed("closedorg", db.FindingRejected, db.FindingFixed, db.FindingDuplicate)
+	seed("openorg", db.FindingTriaged)
+
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, localReq("GET", "/orgs?sort=findings"))
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	body := w.Body.String()
+	open, closed := strings.Index(body, "/orgs/openorg"), strings.Index(body, "/orgs/closedorg")
+	if open < 0 || closed < 0 || open > closed {
+		t.Errorf("openorg at %d, closedorg at %d; want the org with open findings first", open, closed)
 	}
 }
 
@@ -1147,7 +1234,7 @@ func TestIndexTotals_countVulnScanFindings(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("GET %s: status %d", path, w.Code)
 		}
-		if body := w.Body.String(); !strings.Contains(body, `<span class="badge-destructive">2</span>`) {
+		if body := w.Body.String(); !strings.Contains(body, `<span class="badge-secondary">2</span>`) {
 			t.Errorf("GET %s: want vuln-scan findings total badge of 2 (semgrep excluded); body=%s", path, body)
 		}
 	}
@@ -1318,7 +1405,7 @@ func TestOrgShow_excludesScannerFindings(t *testing.T) {
 		t.Error("org show should hide scanner findings; visit the repo Scanners tab instead")
 	}
 	// Per-repo Findings column should count 1 (audit-only), not 2.
-	if !strings.Contains(body, `<span class="badge-destructive">1</span>`) {
+	if !strings.Contains(body, `<span class="badge-secondary">1</span>`) {
 		t.Errorf("per-repo finding count should be 1 (deep-dive only); body=%s", body)
 	}
 }
@@ -2092,6 +2179,143 @@ func TestFindingStatus_readyRequiresDisclosureDraft(t *testing.T) {
 	}
 }
 
+// Pins the "Fixed upstream" shortcut: offered on every open status before
+// acknowledged, and posting it closes the finding as fixed.
+func TestFindingShow_fixedUpstreamFromOpenStatuses(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://github.com/foo/upstream-fixed", Name: "upstream-fixed"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+	s.DB.Create(&scan)
+
+	for _, status := range []db.FindingLifecycle{
+		db.FindingNew, db.FindingEnriched, db.FindingTriaged, db.FindingReady, db.FindingReported,
+	} {
+		f := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: string(status) + " finding",
+			Severity: "High", Status: status, DisclosureDraft: "## Summary"}
+		s.DB.Create(&f)
+
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, localReq("GET", fmt.Sprintf("/findings/%d", f.ID)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status %d: %s", status, w.Code, w.Body)
+		}
+		if !strings.Contains(w.Body.String(), "Fixed upstream") {
+			t.Errorf("%s finding page missing the Fixed upstream action", status)
+		}
+		if !strings.Contains(w.Body.String(), `name="status" value="fixed"`) {
+			t.Errorf("%s finding page has no action submitting the fixed status", status)
+		}
+
+		w = postForm(t, s, fmt.Sprintf("/findings/%d/status", f.ID), url.Values{"status": {string(db.FindingFixed)}})
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("%s -> fixed = %d, want 303; body=%s", status, w.Code, w.Body)
+		}
+		var got db.Finding
+		s.DB.First(&got, f.ID)
+		if got.Status != db.FindingFixed {
+			t.Errorf("%s -> fixed persisted %q", status, got.Status)
+		}
+	}
+}
+
+// Pins that "Fixed upstream" is hidden where "Mark fixed" already applies
+// and on closed statuses.
+func TestFindingShow_noFixedUpstreamOnAcknowledgedOrClosed(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://github.com/foo/closed", Name: "closed"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+	s.DB.Create(&scan)
+
+	cases := []struct {
+		status db.FindingLifecycle
+		want   string
+	}{
+		{db.FindingAcknowledged, "Mark fixed"},
+		{db.FindingFixed, "Fix available"},
+		{db.FindingPublished, "Closed out"},
+		{db.FindingRejected, "determined to be invalid"},
+		{db.FindingDuplicate, "duplicates an existing advisory"},
+		{db.FindingNotSecurity, "not a security issue"},
+	}
+	for _, tc := range cases {
+		f := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: string(tc.status) + " finding",
+			Severity: "High", Status: tc.status}
+		s.DB.Create(&f)
+
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, localReq("GET", fmt.Sprintf("/findings/%d", f.ID)))
+		body := w.Body.String()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s status %d: %s", tc.status, w.Code, body)
+		}
+		if !strings.Contains(body, tc.want) {
+			t.Errorf("%s finding page missing %q", tc.status, tc.want)
+		}
+		if strings.Contains(body, "Fixed upstream") {
+			t.Errorf("%s finding page should not offer Fixed upstream", tc.status)
+		}
+	}
+}
+
+// Pins the "Not a security bug" action: offered wherever Reject is, closing
+// the finding as not_security, which then offers Reopen instead.
+func TestFindingShow_notSecurityAction(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://github.com/foo/not-security", Name: "not-security"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: deepDiveSkillName}
+	s.DB.Create(&scan)
+	page := func(id uint) string {
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, localReq("GET", fmt.Sprintf("/findings/%d", id)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("finding %d status %d: %s", id, w.Code, w.Body)
+		}
+		return w.Body.String()
+	}
+
+	for _, status := range []db.FindingLifecycle{db.FindingNew, db.FindingEnriched, db.FindingTriaged} {
+		f := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: string(status) + " finding",
+			Severity: "High", Status: status}
+		s.DB.Create(&f)
+		if body := page(f.ID); !strings.Contains(body, "Not a security bug") || !strings.Contains(body, `value="not_security"`) {
+			t.Errorf("%s finding page missing the Not a security bug action", status)
+		}
+
+		w := postFindingStatus(t, s, f.ID, url.Values{statusKey: {string(db.FindingNotSecurity)}})
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("%s -> not_security = %d, want 303; body=%s", status, w.Code, w.Body)
+		}
+		if got := reloadFinding(t, s, f.ID); got.Status != db.FindingNotSecurity {
+			t.Fatalf("%s -> not_security persisted %q", status, got.Status)
+		}
+		body := page(f.ID)
+		if !strings.Contains(body, `name="status" value="new"`) {
+			t.Errorf("%s: not_security finding page missing Reopen", status)
+		}
+		if strings.Contains(body, `value="not_security"`) {
+			t.Errorf("%s: not_security finding page still offers the action", status)
+		}
+	}
+
+	for _, status := range []db.FindingLifecycle{db.FindingReady, db.FindingReported} {
+		f := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: string(status) + " finding",
+			Severity: "High", Status: status, DisclosureDraft: "## Summary"}
+		s.DB.Create(&f)
+		if strings.Contains(page(f.ID), `value="not_security"`) {
+			t.Errorf("%s finding page offers Not a security bug past triage", status)
+		}
+	}
+}
+
 func TestOrgReport_rendersFindingsAcrossRepos(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
@@ -2301,9 +2525,9 @@ func TestAdvisoriesIndex(t *testing.T) {
 		"advisory without upstream link",
 		"rails", "django",
 		"9.8", "5.4",
-		`badge-destructive">Critical`,
-		`badge-destructive">High`,
-		`badge-primary">Medium`,
+		`">Critical</span>`,
+		`">High</span>`,
+		`">Medium</span>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("body missing %q", want)
@@ -2599,7 +2823,7 @@ func TestCreateRepoEnqueuesTriageSkill(t *testing.T) {
 
 	form := url.Values{"url": {"https://github.com/foo/bar.git"}}
 	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
@@ -2638,7 +2862,7 @@ func TestFindingDiscloseEnqueuesDiscloseSkill(t *testing.T) {
 	s.DB.Create(&disclose)
 
 	req := httptest.NewRequest("POST", "/findings/1/disclose", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -2685,7 +2909,7 @@ func TestFindingPublicIssueEnqueuesPublicIssueSkill(t *testing.T) {
 	s.DB.Create(&publicIssue)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/findings/%d/public-issue", finding.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -2723,7 +2947,7 @@ func TestFindingVerifySkipsOpenVerifyScan(t *testing.T) {
 	s.DB.Create(&openScan)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/findings/%d/verify", finding.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -2756,7 +2980,7 @@ func TestFindingPatchRunEnqueuesPatchSkill(t *testing.T) {
 	s.DB.Create(&patch)
 
 	req := httptest.NewRequest("POST", "/findings/1/patch", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -2768,6 +2992,88 @@ func TestFindingPatchRunEnqueuesPatchSkill(t *testing.T) {
 	s.DB.Where("skill_id = ?", patch.ID).First(&row)
 	if row.FindingID == nil || *row.FindingID != finding.ID {
 		t.Errorf("scan FindingID = %v, want %d", row.FindingID, finding.ID)
+	}
+}
+
+func TestFindingMinimizeEnqueuesOnce(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://github.com/foo/bar", Name: "bar"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "security-deep-dive"}
+	s.DB.Create(&scan)
+	finding := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, FindingID: "F1", Title: "x", Severity: "High", Status: db.FindingTriaged}
+	s.DB.Create(&finding)
+	skill := db.Skill{Name: minimizeSkillName, Description: "m", Body: "b", OutputFile: "report.json", OutputKind: "minimize", Version: 1, Active: true, Source: "ui"}
+	s.DB.Create(&skill)
+
+	post := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", fmt.Sprintf("/findings/%d/minimize", finding.ID), nil)
+		asOperator(req)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, req)
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		return w
+	}
+	first := post()
+	var row db.Scan
+	if err := s.DB.Where("skill_id = ?", skill.ID).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.FindingID == nil || *row.FindingID != finding.ID {
+		t.Errorf("scan FindingID = %v, want %d", row.FindingID, finding.ID)
+	}
+	if got, want := first.Header().Get("Location"), fmt.Sprintf("/scans/%d", row.ID); got != want {
+		t.Errorf("redirect = %q, want %q", got, want)
+	}
+
+	// A second click while the first run is still queued reuses it.
+	if got, want := post().Header().Get("Location"), fmt.Sprintf("/scans/%d", row.ID); got != want {
+		t.Errorf("second redirect = %q, want the queued scan %q", got, want)
+	}
+	var count int64
+	s.DB.Model(&db.Scan{}).Where("finding_id = ? AND skill_id = ?", finding.ID, skill.ID).Count(&count)
+	if count != 1 {
+		t.Errorf("minimize scans = %d, want 1", count)
+	}
+}
+
+func TestFindingShowRendersMinimizedReproducer(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	repo := db.Repository{URL: "https://github.com/foo/bar", Name: "bar"}
+	s.DB.Create(&repo)
+	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "security-deep-dive"}
+	s.DB.Create(&scan)
+	finding := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "x", Severity: "High", Status: db.FindingTriaged,
+		Validation: "original steps", MinimizedReproducer: "```sh filename=run.sh\n./parse < tiny.bin\n```"}
+	s.DB.Create(&finding)
+
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, localReq("GET", fmt.Sprintf("/findings/%d", finding.ID)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d", w.Code)
+	}
+	body := w.Body.String()
+	for _, want := range []string{"Minimized reproducer", "<code>run.sh</code>", "./parse &lt; tiny.bin", "original steps", "three times out of three"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("finding page missing %q", want)
+		}
+	}
+
+	// A reproducer alone still counts as recorded analysis.
+	only := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, Title: "y", Severity: "High", Status: db.FindingTriaged,
+		MinimizedReproducer: "```sh filename=run.sh\n./parse\n```"}
+	s.DB.Create(&only)
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, localReq("GET", fmt.Sprintf("/findings/%d", only.ID)))
+	if body := w.Body.String(); strings.Contains(body, "No analysis recorded") {
+		t.Error("finding with only a minimized reproducer shows the no-analysis message")
 	}
 }
 
@@ -2789,7 +3095,7 @@ func TestFindingReattackRunPinsLatestRemediationAttempt(t *testing.T) {
 	s.DB.Create(&skill)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/findings/%d/reattack", finding.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -2816,7 +3122,7 @@ func TestFindingReattackRunRequiresGatedPatch(t *testing.T) {
 	s.DB.Create(&finding)
 	s.DB.Create(&db.Skill{Name: reattackSkillName, Body: "b", OutputFile: "report.json", OutputKind: "reattack", Active: true})
 	req := httptest.NewRequest("POST", fmt.Sprintf("/findings/%d/reattack", finding.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3126,7 +3432,7 @@ func TestRepoVerifyAll(t *testing.T) {
 		SkillName: "verify", SkillID: new(verify.ID), FindingID: new(skipF.ID)})
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/verify-all", repo.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 
@@ -3176,7 +3482,7 @@ func TestRepoVerifyAll_respectsCategoryFilter(t *testing.T) {
 
 	// The action enqueues only the filtered category's finding.
 	req := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/verify-all?category=Injection", repo.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 
@@ -3199,7 +3505,7 @@ func TestRepoVerifyAll_skillNotInstalled(t *testing.T) {
 		FindingID: "N1", Title: "x", Severity: "High", Status: db.FindingNew})
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/verify-all", repo.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 
@@ -3232,7 +3538,7 @@ func TestRepoScanAll(t *testing.T) {
 		SkillName: deepDiveSkillName, SkillID: new(deepDive.ID), SubPath: "skipme"})
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/scan-all", repo.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 
@@ -3274,7 +3580,7 @@ func TestRepoScan_setsScanGroup(t *testing.T) {
 	s.DB.Create(&deepDive)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/scan", repo.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	s.Handler().ServeHTTP(httptest.NewRecorder(), req)
 
 	var sc db.Scan
@@ -3292,15 +3598,15 @@ func TestRepoScan_diffRescanQueuesGroupedSkills(t *testing.T) {
 
 	repo := db.Repository{URL: "https://github.com/foo/bar", Name: "bar"}
 	s.DB.Create(&repo)
-	for _, name := range []string{reconSkillName, historySkillName, "embedded-native", threatModelSkillName, "semgrep", deepDiveSkillName} {
+	for _, name := range []string{reconSkillName, historySkillName, "embedded-native", threatModelSkillName, "semgrep", "betterleaks", deepDiveSkillName} {
 		s.DB.Create(&db.Skill{Name: name, Body: "b", OutputFile: "r.json",
 			OutputKind: "freeform", Version: 1, Active: true, Source: "ui"})
 	}
 
-	body := strings.NewReader("rescan_mode=diff")
+	body := strings.NewReader("rescan_mode=diff&confirm_full=1")
 	req := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/scan", repo.ID), body)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 
@@ -3308,8 +3614,8 @@ func TestRepoScan_diffRescanQueuesGroupedSkills(t *testing.T) {
 	if err := s.DB.Where("repository_id = ?", repo.ID).Order("skill_name").Find(&scans).Error; err != nil {
 		t.Fatal(err)
 	}
-	if len(scans) != 5 {
-		t.Fatalf("queued scans = %d, want 5", len(scans))
+	if len(scans) != 6 {
+		t.Fatalf("queued scans = %d, want 6", len(scans))
 	}
 	group := scans[0].ScanGroup
 	if group == "" {
@@ -3325,7 +3631,7 @@ func TestRepoScan_diffRescanQueuesGroupedSkills(t *testing.T) {
 			t.Errorf("%s ScanGroup = %q, want shared %q", sc.SkillName, sc.ScanGroup, group)
 		}
 	}
-	for _, name := range []string{reconSkillName, historySkillName, "embedded-native", threatModelSkillName, "semgrep"} {
+	for _, name := range []string{reconSkillName, historySkillName, "embedded-native", threatModelSkillName, "semgrep", "betterleaks"} {
 		if !gotNames[name] {
 			t.Errorf("missing queued %s scan", name)
 		}
@@ -3344,7 +3650,7 @@ func TestRepoScanAll_skillNotInstalled(t *testing.T) {
 	s.DB.Create(&db.Subproject{RepositoryID: repo.ID, Path: "a", Name: "a"})
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/scan-all", repo.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 
@@ -3382,7 +3688,7 @@ func TestFindingPatchDownload(t *testing.T) {
 	s.DB.Create(&patchScan)
 
 	req := httptest.NewRequest("GET", "/findings/1/patch.diff", nil)
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -3399,7 +3705,7 @@ func TestFindingPatchDownload(t *testing.T) {
 	}
 
 	req = httptest.NewRequest("GET", "/findings/1", nil)
-	req.Host = testHost
+	asOperator(req)
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	body := w.Body.String()
@@ -3417,26 +3723,6 @@ func TestFindingPatchDownload(t *testing.T) {
 	}
 }
 
-func TestFindingPatchDownload_404WhenNoPatch(t *testing.T) {
-	s, done := newTestServer(t)
-	defer done()
-
-	repo := db.Repository{URL: "https://github.com/foo/bar", Name: "bar"}
-	s.DB.Create(&repo)
-	scan := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "x"}
-	s.DB.Create(&scan)
-	finding := db.Finding{ScanID: scan.ID, RepositoryID: repo.ID, FindingID: "F1", Title: "x", Severity: "High", Status: db.FindingTriaged}
-	s.DB.Create(&finding)
-
-	req := httptest.NewRequest("GET", "/findings/1/patch.diff", nil)
-	req.Host = testHost
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, req)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("want 404, got %d: %s", w.Code, w.Body)
-	}
-}
-
 func TestFindingDisclose404WhenSkillMissing(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
@@ -3449,7 +3735,7 @@ func TestFindingDisclose404WhenSkillMissing(t *testing.T) {
 	s.DB.Create(&finding)
 
 	req := httptest.NewRequest("POST", "/findings/1/disclose", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3470,7 +3756,7 @@ func TestFindingPublicIssue404WhenSkillMissing(t *testing.T) {
 	s.DB.Create(&finding)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/findings/%d/public-issue", finding.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3753,7 +4039,7 @@ func TestDependentScan_dedupesAgainstNormalisedRepo(t *testing.T) {
 	s.DB.Create(&dep)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/dependents/%d/scan", dep.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusSeeOther {
@@ -3785,7 +4071,7 @@ func TestBulkImport_dedupesNormalisedURLs(t *testing.T) {
 	}, "\n")
 	form := url.Values{"urls": {urls}}
 	req := httptest.NewRequest("POST", "/repositories/bulk", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3814,7 +4100,7 @@ func TestBulkImport_createsAndEnqueues(t *testing.T) {
 	urls := "https://github.com/foo/one.git\nhttps://github.com/foo/two.git\n"
 	form := url.Values{"urls": {urls}}
 	req := httptest.NewRequest("POST", "/repositories/bulk", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3849,7 +4135,7 @@ func TestBulkImport_branchFromTreeURL(t *testing.T) {
 	urls := "https://github.com/symfony/symfony/tree/7.2\nhttps://github.com/spf13/cobra\n"
 	form := url.Values{"urls": {urls}}
 	req := httptest.NewRequest("POST", "/repositories/bulk", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3889,7 +4175,7 @@ func TestBulkImport_skipsDuplicates(t *testing.T) {
 
 	form := url.Values{"urls": {"https://github.com/foo/one.git\nhttps://github.com/foo/two.git"}}
 	req := httptest.NewRequest("POST", "/repositories/bulk", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3921,7 +4207,7 @@ func TestBulkImport_subPathQueuesOnExistingRepo(t *testing.T) {
 	// a scoped scan rather than being a no-op re-add.
 	form := url.Values{"urls": {"https://github.com/rails/rails#activesupport"}}
 	req := httptest.NewRequest("POST", "/repositories/bulk", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3956,7 +4242,7 @@ func TestBulkImport_rejectsNonHTTPS(t *testing.T) {
 		"ext::nope\n"
 	form := url.Values{"urls": {lines}}
 	req := httptest.NewRequest("POST", "/repositories/bulk", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -3980,7 +4266,7 @@ func TestBulkImport_emptyIs422(t *testing.T) {
 	defer done()
 	form := url.Values{"urls": {"  \n\n\t\n"}}
 	req := httptest.NewRequest("POST", "/repositories/bulk", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4019,7 +4305,7 @@ func TestCreateRepo_parsesGitHubTreeURL(t *testing.T) {
 
 	form := url.Values{"url": {"https://github.com/apache/airflow/tree/main/airflow-core"}}
 	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4056,7 +4342,7 @@ func TestCreateRepo_branchPrecedence(t *testing.T) {
 
 			form := url.Values{"url": {"https://github.com/symfony/symfony/tree/6.4"}, "ref": {c.ref}}
 			req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-			req.Host = testHost
+			asOperator(req)
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			w := httptest.NewRecorder()
 			s.Handler().ServeHTTP(w, req)
@@ -4147,6 +4433,53 @@ func TestRepoList_showsBranchTags(t *testing.T) {
 	// Exactly one tag: the default-only repo (empty Ref) must not get one.
 	if n := strings.Count(body, `data-lucide="git-branch"`); n != 1 {
 		t.Errorf("want exactly 1 branch tag, got %d", n)
+	}
+}
+
+func TestRepoList_shortensCommitRefTags(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	const sha = "7da997d28b1ac57dd3a7108a865b327493fd4239"
+	const branch = "feature/a-long-branch-name-that-is-not-a-commit"
+	ocaml := db.Repository{URL: "https://github.com/ocaml/ocaml", Name: "ocaml"}
+	s.DB.Create(&ocaml)
+	for _, ref := range []string{sha, branch} {
+		s.DB.Create(&db.Scan{RepositoryID: ocaml.ID, Kind: "skill", SkillName: "triage", Status: db.ScanDone, Ref: ref})
+	}
+
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, localReq("GET", "/"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `title="`+sha+`"`) || !strings.Contains(body, "</i>"+sha[:12]+"</span>") {
+		t.Errorf("commit ref should render shortened with the full sha as title; body=%q", body)
+	}
+	if strings.Contains(body, "</i>"+sha+"</span>") {
+		t.Error("full commit sha must not be the tag text")
+	}
+	if !strings.Contains(body, "</i>"+branch+"</span>") {
+		t.Error("branch names must render in full")
+	}
+	if !strings.Contains(body, `<div class="overflow-x-auto">`) {
+		t.Error("repo table should sit in a horizontal scroll container")
+	}
+}
+
+func TestShortRef(t *testing.T) {
+	for in, want := range map[string]string{
+		"":     "",
+		"main": "main",
+		"7da997d28b1ac57dd3a7108a865b327493fd4239":                         "7da997d28b1a",
+		"7DA997D28B1AC57DD3A7108A865B327493FD4239":                         "7DA997D28B1A",
+		"7da997d28b1ac57dd3a7108a865b327493fd42397da997d28b1ac57dd3a7108a": "7da997d28b1a",
+		"zda997d28b1ac57dd3a7108a865b327493fd4239":                         "zda997d28b1ac57dd3a7108a865b327493fd4239",
+		"7da997d28b1ac57dd3a7108a865b327493fd423":                          "7da997d28b1ac57dd3a7108a865b327493fd423",
+	} {
+		if got := shortRef(in); got != want {
+			t.Errorf("shortRef(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -4402,7 +4735,7 @@ func TestRetry_preservesScanFields(t *testing.T) {
 			s.DB.Create(&orig)
 
 			req := httptest.NewRequest("POST", fmt.Sprintf("/scans/%d/retry", orig.ID), nil)
-			req.Host = testHost
+			asOperator(req)
 			req.Header.Set("Sec-Fetch-Site", "same-origin")
 			w := httptest.NewRecorder()
 			s.Handler().ServeHTTP(w, req)
@@ -4433,7 +4766,7 @@ func TestRetry_maxTurnsDoneScanResumesSession(t *testing.T) {
 	s.DB.Create(&orig)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/scans/%d/retry", orig.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4475,7 +4808,7 @@ func TestRetry_preservesPinnedInputs(t *testing.T) {
 	s.DB.Create(&orig)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/scans/%d/retry", orig.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4496,7 +4829,7 @@ func TestRetry_preservesPinnedInputs(t *testing.T) {
 	// payload column too.
 	s.DB.Where("id != ?", orig.ID).Delete(&db.Scan{})
 	req = httptest.NewRequest("POST", "/scans/retry-failed", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4543,7 +4876,7 @@ func TestScansRetryFailed(t *testing.T) {
 	doneDeep := mk(db.ScanDone, "skill", "deep-dive", &skill.ID, "other")
 
 	req := httptest.NewRequest("POST", "/scans/retry-failed", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4596,9 +4929,28 @@ func TestScansRetryFailed_preservesScanFields(t *testing.T) {
 				t.Errorf("retry lost effort: got %q, want max", f.Effort)
 			}
 		}},
-		{"scan_group", func(_ *Server, sc *db.Scan) { sc.ScanGroup = "grp-7" }, func(t *testing.T, f db.Scan) {
-			if f.ScanGroup != "grp-7" {
-				t.Errorf("retry lost scan group: got %q, want grp-7", f.ScanGroup)
+		{"max_cost_usd", func(_ *Server, sc *db.Scan) { sc.MaxCostUSD = 4 }, func(t *testing.T, f db.Scan) {
+			if f.MaxCostUSD != 4 {
+				t.Errorf("retry MaxCostUSD = %v, want 4", f.MaxCostUSD)
+			}
+		}},
+		{"egress_policy", func(s *Server, sc *db.Scan) {
+			s.ScanEgressPolicies = []string{"net"}
+			sc.EgressPolicy = "net"
+		}, func(t *testing.T, f db.Scan) {
+			if f.EgressPolicy != "net" {
+				t.Errorf("retry EgressPolicy = %q, want net", f.EgressPolicy)
+			}
+		}},
+		{"scope_mode", func(_ *Server, sc *db.Scan) {
+			sc.SubPath = "activesupport"
+			sc.ScopeMode = "soft" // widened by the automatic fallback; a retry must reproduce it
+		}, func(t *testing.T, f db.Scan) {
+			if f.ScopeMode != "soft" {
+				t.Errorf("retried scope_mode = %q, want soft (reproduced on retry)", f.ScopeMode)
+			}
+			if f.SubPath != "activesupport" {
+				t.Errorf("retried sub_path = %q, want activesupport", f.SubPath)
 			}
 		}},
 	}
@@ -4620,7 +4972,7 @@ func TestScansRetryFailed_preservesScanFields(t *testing.T) {
 			s.DB.Create(&orig)
 
 			req := httptest.NewRequest("POST", "/scans/retry-failed", nil)
-			req.Host = testHost
+			asOperator(req)
 			req.Header.Set("Sec-Fetch-Site", "same-origin")
 			w := httptest.NewRecorder()
 			s.Handler().ServeHTTP(w, req)
@@ -4629,8 +4981,8 @@ func TestScansRetryFailed_preservesScanFields(t *testing.T) {
 			}
 
 			var fresh db.Scan
-			if err := s.DB.Where("id != ?", orig.ID).First(&fresh).Error; err != nil {
-				t.Fatal(err)
+			if err := s.DB.Where("parent_scan_id = ? AND status = ?", orig.ID, db.ScanQueued).First(&fresh).Error; err != nil {
+				t.Fatalf("no queued retry created: %v", err)
 			}
 			tc.check(t, fresh)
 		})
@@ -4693,7 +5045,7 @@ func TestScansRetryFailed_skipsAlreadyRetried(t *testing.T) {
 	}
 
 	req := httptest.NewRequest("POST", "/scans/retry-failed", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4748,7 +5100,7 @@ func TestScansRetryFailed_filtersBySkill(t *testing.T) {
 	mk("bravo", b.ID, "")
 
 	req := httptest.NewRequest("POST", "/scans/retry-failed?skill=alpha", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4776,7 +5128,7 @@ func TestScansRetryFailed_emptyAndButtonHidden(t *testing.T) {
 	defer done()
 
 	req := httptest.NewRequest("POST", "/scans/retry-failed", nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4786,13 +5138,13 @@ func TestScansRetryFailed_emptyAndButtonHidden(t *testing.T) {
 
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, localReq("GET", "/scans"))
-	if strings.Contains(w.Body.String(), "Retry all failed") {
+	if strings.Contains(w.Body.String(), "Retry failed production scans") {
 		t.Error("button should not appear without status=failed filter")
 	}
 
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, localReq("GET", "/scans?status=failed"))
-	if strings.Contains(w.Body.String(), "Retry all failed") {
+	if strings.Contains(w.Body.String(), "Retry failed production scans") {
 		t.Error("button should not appear when no failed scans exist")
 	}
 }
@@ -4814,7 +5166,7 @@ func TestScansRetryFailed_buttonVisibleWhenFiltered(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, localReq("GET", "/scans?status=failed"))
-	if !strings.Contains(w.Body.String(), "Retry all failed") {
+	if !strings.Contains(w.Body.String(), "Retry failed production scans") {
 		t.Error("button missing on failed-filtered view with failed scans")
 	}
 	if !strings.Contains(w.Body.String(), `action="/scans/retry-failed`) {
@@ -4908,7 +5260,7 @@ func TestScansRetryFailed_repositoryScopeRedirects(t *testing.T) {
 
 	req := httptest.NewRequest("POST",
 		fmt.Sprintf("/scans/retry-failed?repository=%d", rA.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -4979,7 +5331,7 @@ func TestScanCancel_queued(t *testing.T) {
 	s.DB.Create(&scan)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/scans/%d/cancel", scan.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -5010,49 +5362,12 @@ func TestScanCancel_terminalRejected(t *testing.T) {
 	s.DB.Create(&scan)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/scans/%d/cancel", scan.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("got %d, want 400", w.Code)
-	}
-}
-
-func TestScansPauseQueued(t *testing.T) {
-	s, done := newTestServer(t)
-	defer done()
-
-	repo := db.Repository{URL: "https://example.com/x.git", Name: "x"}
-	s.DB.Create(&repo)
-	queued := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanQueued, StatusPriority: db.StatusPriorityFor(db.ScanQueued)}
-	running := db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanRunning, StatusPriority: db.StatusPriorityFor(db.ScanRunning)}
-	s.DB.Create(&queued)
-	s.DB.Create(&running)
-
-	req := httptest.NewRequest("POST", "/scans/pause-queued", nil)
-	req.Host = testHost
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, req)
-	if w.Code != http.StatusSeeOther {
-		t.Fatalf("pause status %d: %s", w.Code, w.Body)
-	}
-	if loc := w.Header().Get("Location"); loc != "/scans?status=paused" {
-		t.Errorf("redirect = %q, want paused filter", loc)
-	}
-
-	var gotQueued, gotRunning db.Scan
-	s.DB.First(&gotQueued, queued.ID)
-	s.DB.First(&gotRunning, running.ID)
-	if gotQueued.Status != db.ScanPaused {
-		t.Errorf("queued status = %s, want paused", gotQueued.Status)
-	}
-	if gotQueued.StatusPriority != db.StatusPriorityFor(db.ScanPaused) {
-		t.Errorf("paused priority = %d", gotQueued.StatusPriority)
-	}
-	if gotRunning.Status != db.ScanRunning {
-		t.Errorf("running status = %s, want running", gotRunning.Status)
 	}
 }
 
@@ -5072,7 +5387,7 @@ func TestScanResumePaused(t *testing.T) {
 	s.DB.Create(&scan)
 
 	req := httptest.NewRequest("POST", fmt.Sprintf("/scans/%d/resume", scan.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -5132,7 +5447,7 @@ func TestSubprojectsRenderedOnRepoPage(t *testing.T) {
 	s.DB.Create(&db.Subproject{RepositoryID: repo.ID, Path: "providers/amazon", Kind: "python-package", Description: "AWS provider"})
 
 	req := httptest.NewRequest("GET", fmt.Sprintf("/repositories/%d", repo.ID), nil)
-	req.Host = testHost
+	asOperator(req)
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	body := w.Body.String()
@@ -5250,7 +5565,7 @@ func TestSettingsShow_rendersAboutAndScannerFindings(t *testing.T) {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
 	}
 	body := w.Body.String()
-	for _, want := range []string{"Scanner findings", "About", "Scrutineer version", "Backend (claude)", "Semgrep", "Zizmor", "Container runtime"} {
+	for _, want := range []string{"Scanner findings", "About", "Scrutineer version", "Backend (claude)", "Semgrep", "Zizmor", "Betterleaks", "Container runtime"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("settings page missing %q", want)
 		}
@@ -5266,7 +5581,7 @@ func TestSettingsUpdateTheme_setsCookie(t *testing.T) {
 
 	form := url.Values{"theme": {"catppuccin"}}
 	req := httptest.NewRequest("POST", "/settings/theme", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -5291,7 +5606,7 @@ func TestSettingsUpdateTheme_rejectsInvalid(t *testing.T) {
 
 	form := url.Values{"theme": {"nope"}}
 	req := httptest.NewRequest("POST", "/settings/theme", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5307,7 +5622,7 @@ func TestSettingsUpdateColorScheme_setsCookie(t *testing.T) {
 
 	form := url.Values{"color_scheme": {"dark"}}
 	req := httptest.NewRequest("POST", "/settings/color-scheme", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -5332,7 +5647,7 @@ func TestSettingsUpdateColorScheme_rejectsInvalid(t *testing.T) {
 
 	form := url.Values{"color_scheme": {"sepia"}}
 	req := httptest.NewRequest("POST", "/settings/color-scheme", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5387,7 +5702,7 @@ func TestSettingsUpdateEffort_setsDefault(t *testing.T) {
 
 	form := url.Values{"effort": {"max"}}
 	req := httptest.NewRequest("POST", "/settings/effort", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
@@ -5405,7 +5720,7 @@ func TestSettingsUpdateEffort_rejectsInvalid(t *testing.T) {
 
 	form := url.Values{"effort": {"extreme"}}
 	req := httptest.NewRequest("POST", "/settings/effort", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5428,12 +5743,6 @@ func TestThemeCookie_appliedToRenderedPage(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), `data-theme="ocean-breeze"`) {
 		t.Error("theme cookie not reflected in data-theme attribute")
-	}
-}
-
-func TestNavKey_settings(t *testing.T) {
-	if got := navKey("/settings"); got != "settings" {
-		t.Errorf("navKey(/settings) = %q, want settings", got)
 	}
 }
 
@@ -5636,7 +5945,7 @@ func TestRepoCreate_seedsOwnerAndFullNameFromURL(t *testing.T) {
 
 	form := url.Values{"url": {"https://github.com/simonw/datasette"}}
 	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5660,32 +5969,6 @@ func TestRepoCreate_seedsOwnerAndFullNameFromURL(t *testing.T) {
 	}
 }
 
-func TestRepoCreate_branchURLTriggersTriageWithRef(t *testing.T) {
-	s, done := newTestServer(t)
-	defer done()
-
-	s.DB.Create(&db.Skill{Name: "triage", Active: true, Source: "test", Body: "test", OutputFile: "report.json", OutputKind: "freeform", Version: 1})
-
-	form := url.Values{"url": {"https://github.com/apache/httpd/tree/2.4.x"}}
-	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	w := httptest.NewRecorder()
-	s.Handler().ServeHTTP(w, req)
-	if w.Code != http.StatusSeeOther {
-		t.Fatalf("status %d: %s", w.Code, w.Body)
-	}
-
-	var scan db.Scan
-	if err := s.DB.First(&scan).Error; err != nil {
-		t.Fatalf("no scan created: %v", err)
-	}
-	if scan.Ref != "2.4.x" {
-		t.Errorf("scan.Ref = %q, want %q", scan.Ref, "2.4.x")
-	}
-}
-
 func TestRepoCreate_localDirectoryStoredAsFileURL(t *testing.T) {
 	s, done := newTestServer(t)
 	defer done()
@@ -5695,7 +5978,7 @@ func TestRepoCreate_localDirectoryStoredAsFileURL(t *testing.T) {
 	dir := t.TempDir()
 	form := url.Values{"url": {dir}}
 	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5723,7 +6006,7 @@ func TestRepoCreate_localDirectorySkipsRequiresRemoteDefaultSkill(t *testing.T) 
 	dir := t.TempDir()
 	form := url.Values{"url": {dir}}
 	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5749,7 +6032,7 @@ func TestRepoCreate_missingLocalPathRejected(t *testing.T) {
 
 	form := url.Values{"url": {"/does/not/exist/scrutineer-test-xyz"}}
 	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5768,7 +6051,7 @@ func TestRepoCreate_existingRepoWithBranchEnqueuesScan(t *testing.T) {
 
 	form := url.Values{"url": {"https://github.com/apache/httpd/tree/2.4.x"}}
 	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5795,7 +6078,7 @@ func TestRepoCreate_existingRepoWithoutBranchDoesNotEnqueue(t *testing.T) {
 
 	form := url.Values{"url": {"https://github.com/apache/httpd"}}
 	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
-	req.Host = testHost
+	asOperator(req)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	w := httptest.NewRecorder()
@@ -5811,7 +6094,7 @@ func TestRepoCreate_existingRepoWithoutBranchDoesNotEnqueue(t *testing.T) {
 	}
 }
 
-// The workflow card must say which actions enqueue a model job and which only
+// The workflow card must say which actions enqueue a model scan and which only
 // record a decision, so a regression to the ambiguous Verify and Triage labels
 // fails here rather than on an operator's token bill.
 func TestFindingShow_workflowActionsStateTheirEffect(t *testing.T) {
@@ -5825,7 +6108,8 @@ func TestFindingShow_workflowActionsStateTheirEffect(t *testing.T) {
 	}
 	s.DB.Create(&db.Dependent{RepositoryID: lib.ID, Name: "downstream", Ecosystem: "npm"})
 
-	triagedCost := "Draft disclosure, Reassess viability, Propose patch and Draft mitigation each start a model job and use tokens"
+	triagedCost := "Draft disclosure, Reassess viability, Propose patch, Draft mitigation and Minimize reproducer each start a model scan and use tokens"
+	earlyDiscloseCost := "Draft disclosure also starts a model scan and writes a shorter Summary, Impact and Proof of concept to read before you decide."
 	cases := []struct {
 		name    string
 		repo    db.Repository
@@ -5834,16 +6118,16 @@ func TestFindingShow_workflowActionsStateTheirEffect(t *testing.T) {
 		want    []string
 		gone    []string
 	}{
-		{"new", app, db.FindingNew, []string{"verify", "status"},
-			[]string{"Run verification", "Mark triaged", "starts a model job to check this finding and uses tokens", "mark it triaged to save your review decision"},
+		{"new", app, db.FindingNew, []string{"verify", "status", "disclose"},
+			[]string{"Run verification", "Mark triaged", "starts a model scan to check this finding and uses tokens", "mark it triaged to save your review decision", earlyDiscloseCost},
 			[]string{"Skip to triage"}},
-		{"enriched", app, db.FindingEnriched, []string{"critic", "status"},
-			[]string{"Mark triaged", "Assess viability", "Mark triaged saves your review decision", "Assess viability starts a model job and uses tokens"},
+		{"enriched", app, db.FindingEnriched, []string{"critic", "status", "disclose"},
+			[]string{"Mark triaged", "Assess viability", "Mark triaged saves your review decision", "Assess viability starts a model scan and uses tokens", earlyDiscloseCost},
 			[]string{"</i> Triage\n"}},
-		{"triaged with dependents", lib, db.FindingTriaged, []string{"disclose", "critic", "patch", "mitigate"},
+		{"triaged with dependents", lib, db.FindingTriaged, []string{"disclose", "critic", "patch", "mitigate", "minimize"},
 			[]string{"Draft disclosure", "Review and edit the generated draft", triagedCost},
 			nil},
-		{"triaged without dependents", app, db.FindingTriaged, []string{"disclose", "critic", "patch", "mitigate"},
+		{"triaged without dependents", app, db.FindingTriaged, []string{"disclose", "critic", "patch", "mitigate", "minimize"},
 			[]string{"Draft disclosure", "patch or mitigation", triagedCost},
 			nil},
 	}
@@ -5874,5 +6158,140 @@ func TestFindingShow_workflowActionsStateTheirEffect(t *testing.T) {
 				t.Errorf("%s finding page still renders retired label %q", tc.name, gone)
 			}
 		}
+	}
+}
+
+func TestRepoList_filteredEmptyState(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	s.DB.Create(&db.Repository{URL: "https://x/a-dep", Name: "b", Origin: db.RepositoryOriginDependency})
+
+	body := getPage(t, s, "/?origin=user").Body.String()
+	if !strings.Contains(body, "No matches") || strings.Contains(body, "No repositories yet") {
+		t.Error("filtered empty list should say no matches")
+	}
+}
+
+func TestRepoList_originFilterAndBadge(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+	s.DB.Create(&db.Repository{URL: "https://x/by-hand", Name: "a"})
+	s.DB.Create(&db.Repository{URL: "https://x/a-dep", Name: "b", Origin: db.RepositoryOriginDependency})
+
+	const badge = "Added automatically from a dependency SBOM"
+	for _, tc := range []struct {
+		query         string
+		hand, dep, bg bool
+	}{
+		{"", true, true, true},
+		{"?origin=dependency", false, true, true},
+		{"?origin=user", true, false, false},
+		{"?origin=bogus", true, true, true},
+	} {
+		w := getPage(t, s, "/"+tc.query)
+		if w.Code != 200 {
+			t.Fatalf("%q: status %d", tc.query, w.Code)
+		}
+		body := w.Body.String()
+		if got := strings.Contains(body, "x/by-hand"); got != tc.hand {
+			t.Errorf("%q: by-hand listed = %v, want %v", tc.query, got, tc.hand)
+		}
+		if got := strings.Contains(body, "x/a-dep"); got != tc.dep {
+			t.Errorf("%q: dependency listed = %v, want %v", tc.query, got, tc.dep)
+		}
+		if got := strings.Contains(body, badge); got != tc.bg {
+			t.Errorf("%q: badge shown = %v, want %v", tc.query, got, tc.bg)
+		}
+	}
+}
+
+func postRepoCreate(t *testing.T, s *Server, repoURL string) {
+	t.Helper()
+	form := url.Values{"url": {repoURL}}
+	req := httptest.NewRequest("POST", "/repositories", strings.NewReader(form.Encode()))
+	asOperator(req)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+}
+
+func TestRepoCreate_promotedDependencyWithoutScansQueuesTriage(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	skill := db.Skill{Name: defaultSkillName, Active: true, Source: "test", Body: "test", OutputFile: "report.json", OutputKind: "freeform", Version: 1}
+	s.DB.Create(&skill)
+	repo := db.Repository{URL: "https://github.com/foo/dep", Name: "dep", Origin: db.RepositoryOriginDependency}
+	s.DB.Create(&repo)
+
+	postRepoCreate(t, s, repo.URL)
+
+	var got db.Repository
+	s.DB.First(&got, repo.ID)
+	if got.Origin != db.RepositoryOriginUser {
+		t.Errorf("origin = %q, want user", got.Origin)
+	}
+	var n int64
+	s.DB.Model(&db.Scan{}).Where("repository_id = ? AND skill_id = ?", repo.ID, skill.ID).Count(&n)
+	if n != 1 {
+		t.Errorf("triage scans = %d, want 1", n)
+	}
+}
+
+func TestRepoCreate_promotedDependencyWithScanDoesNotQueueTriage(t *testing.T) {
+	s, done := newTestServer(t)
+	defer done()
+
+	s.DB.Create(&db.Skill{Name: defaultSkillName, Active: true, Source: "test", Body: "test", OutputFile: "report.json", OutputKind: "freeform", Version: 1})
+	repo := db.Repository{URL: "https://github.com/foo/dep", Name: "dep", Origin: db.RepositoryOriginDependency}
+	s.DB.Create(&repo)
+	s.DB.Create(&db.Scan{RepositoryID: repo.ID, Kind: "skill", Status: db.ScanDone, SkillName: "other"})
+
+	postRepoCreate(t, s, repo.URL)
+
+	var got db.Repository
+	s.DB.First(&got, repo.ID)
+	if got.Origin != db.RepositoryOriginUser {
+		t.Errorf("origin = %q, want user", got.Origin)
+	}
+	var n int64
+	s.DB.Model(&db.Scan{}).Where("repository_id = ?", repo.ID).Count(&n)
+	if n != 1 {
+		t.Errorf("scans = %d, want the single existing one", n)
+	}
+}
+
+func TestRepoScan_promotesDependency(t *testing.T) {
+	for _, route := range []string{"scan", "scan-all"} {
+		t.Run(route, func(t *testing.T) {
+			s, done := newTestServer(t)
+			defer done()
+
+			repo := db.Repository{URL: "https://github.com/foo/dep", Name: "dep", Origin: db.RepositoryOriginDependency}
+			s.DB.Create(&repo)
+			s.DB.Create(&db.Skill{Name: deepDiveSkillName, Body: "b", OutputFile: "r.json",
+				OutputKind: "freeform", Version: 1, Active: true, Source: "ui"})
+			s.DB.Create(&db.Subproject{RepositoryID: repo.ID, Path: "a", Name: "a"})
+
+			req := httptest.NewRequest("POST", fmt.Sprintf("/repositories/%d/%s", repo.ID, route), nil)
+			asOperator(req)
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, req)
+
+			var n int64
+			s.DB.Model(&db.Scan{}).Where("repository_id = ?", repo.ID).Count(&n)
+			if n == 0 {
+				t.Fatalf("no scan queued, status %d: %s", w.Code, w.Body)
+			}
+			var got db.Repository
+			s.DB.First(&got, repo.ID)
+			if got.Origin != db.RepositoryOriginUser {
+				t.Errorf("origin = %q, want user", got.Origin)
+			}
+		})
 	}
 }

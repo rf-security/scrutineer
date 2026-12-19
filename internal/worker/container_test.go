@@ -3,12 +3,21 @@ package worker
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/alpha-omega-security/harness"
 )
 
 // buildRunArgs is the no-provider shorthand tests use so they don't all repeat
@@ -46,6 +55,10 @@ func TestBuildRunArgs_CodexAccountAuthMount(t *testing.T) {
 	d := ContainerRunner{
 		Harness:          h,
 		CodexAccountAuth: NewCodexAccountAuth("/secure/codex/auth.json"),
+	}
+	probe := strings.Join(d.buildContainerBaseArgs("/work/abs", hardenedNet{}, "/work"), " ")
+	if strings.Contains(probe, "auth.json") || strings.Contains(probe, "/harness-state") || strings.Contains(probe, "CODEX_HOME") {
+		t.Fatalf("capability probe received Codex credentials or state: %s", probe)
 	}
 	got := d.buildRunArgs("img:latest", hardenedNet{}, "/data/harness-state/scan-7")
 	if !hasAdjacent(got, "-v", "/secure/codex/auth.json:/harness-state/auth.json") {
@@ -223,6 +236,302 @@ func TestBuildRunArgs_SELinuxRelabel(t *testing.T) {
 	}
 }
 
+// TestBuildRunArgs_ModelProxy exercises harnessEnvArgs's -model-proxy branch: a
+// claude-like harness's own credential and base-url env must never reach the
+// container. The proxy's base URL and a bare passthrough take their place, so
+// containerProcessEnv (proved separately) is what fills that passthrough with
+// the scan's token rather than the host's real key.
+func TestBuildRunArgs_ModelProxy(t *testing.T) {
+	h := stubHarness{env: []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL=https://original.example"}}
+	proxyURL := "http://gw.internal:8080" + ModelProxyPathPrefix
+	d := ContainerRunner{Harness: h, ModelProxy: &ModelProxy{}, ModelProxyURL: proxyURL}
+	got := d.buildRunArgs("img:latest", hardenedNet{}, "")
+
+	if !hasAdjacent(got, "-e", "ANTHROPIC_BASE_URL="+proxyURL) {
+		t.Errorf("expected the model proxy base url in %v", got)
+	}
+	if !hasAdjacent(got, "-e", "ANTHROPIC_API_KEY") {
+		t.Errorf("expected a bare ANTHROPIC_API_KEY passthrough in %v", got)
+	}
+	for _, leaked := range []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL=https://original.example"} {
+		if hasAdjacent(got, "-e", leaked) {
+			t.Errorf("model proxy mode leaked %q into %v", leaked, got)
+		}
+	}
+}
+
+// TestBuildRunArgs_WithoutModelProxyUnchanged pins today's args when
+// ModelProxy is nil: -model-proxy must be strictly opt-in.
+func TestBuildRunArgs_WithoutModelProxyUnchanged(t *testing.T) {
+	h := stubHarness{env: []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}}
+	got := ContainerRunner{Harness: h}.buildRunArgs("img:latest", hardenedNet{}, "")
+	if !hasAdjacent(got, "-e", "ANTHROPIC_API_KEY") || !hasAdjacent(got, "-e", "CLAUDE_CODE_OAUTH_TOKEN") {
+		t.Errorf("expected the harness env unchanged without a model proxy, got %v", got)
+	}
+}
+
+func TestContainerProcessEnv(t *testing.T) {
+	providerEnv := map[string]string{"FOO": "bar"}
+
+	without := ContainerRunner{}
+	if got := without.containerProcessEnv(providerEnv); !reflect.DeepEqual(got, providerEnv) {
+		t.Errorf("no proxy: containerProcessEnv = %v, want the provider env unchanged", got)
+	}
+
+	withToken := ContainerRunner{ModelProxy: &ModelProxy{}, modelProxyToken: "scrutineer-scan-abc"}
+	got := withToken.containerProcessEnv(providerEnv)
+	if got["ANTHROPIC_API_KEY"] != "scrutineer-scan-abc" {
+		t.Errorf("token not injected: %v", got)
+	}
+	if got["FOO"] != "bar" {
+		t.Errorf("provider env dropped: %v", got)
+	}
+	if providerEnv["ANTHROPIC_API_KEY"] != "" {
+		t.Error("containerProcessEnv mutated the caller's provider env map")
+	}
+
+	withoutToken := ContainerRunner{ModelProxy: &ModelProxy{}}
+	got = withoutToken.containerProcessEnv(providerEnv)
+	if v, ok := got["ANTHROPIC_API_KEY"]; !ok || v != "" {
+		t.Errorf("an unissued token must still override to empty (fail closed), got %v", got)
+	}
+}
+
+func TestIssueModelProxyToken(t *testing.T) {
+	without := ContainerRunner{}
+	got, revoke, err := without.issueModelProxyToken(context.Background())
+	if err != nil || got.modelProxyToken != "" {
+		t.Fatalf("no proxy: got %+v, err %v, want a no-op passthrough", got, err)
+	}
+	revoke() // must not panic
+
+	mp, err := NewModelProxy("", "key", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noURL := ContainerRunner{ModelProxy: mp}
+	if _, _, err := noURL.issueModelProxyToken(context.Background()); err == nil {
+		t.Error("expected an error when ModelProxyURL is empty")
+	}
+
+	withURL := ContainerRunner{ModelProxy: mp, ModelProxyURL: "http://gw.internal:8080" + ModelProxyPathPrefix}
+	issued, revoke, err := withURL.issueModelProxyToken(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issued.modelProxyToken == "" {
+		t.Fatal("expected a non-empty token")
+	}
+	revoke()
+	req := httptest.NewRequest(http.MethodGet, ModelProxyPathPrefix+"/v1/models", nil)
+	req.Header.Set("X-Api-Key", issued.modelProxyToken)
+	w := httptest.NewRecorder()
+	mp.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("revoked token status = %d, want 401", w.Code)
+	}
+}
+
+// TestRunSkill_ModelProxyKeepsRealKeyOffRuntime proves the real
+// ANTHROPIC_API_KEY never reaches the runtime process's env or argv: a fake
+// runtime binary records both, standing in for what the docker/podman CLI
+// would otherwise inherit and copy into the container via the bare
+// "-e ANTHROPIC_API_KEY". It also proves the scan's token is revoked the
+// moment RunSkill returns.
+func TestRunSkill_ModelProxyKeepsRealKeyOffRuntime(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer upstream.Close()
+
+	const realKey = "sk-ant-REAL-SECRET-should-never-leak"
+	mp, err := NewModelProxy(upstream.URL, realKey, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyServer := httptest.NewServer(mp)
+	defer proxyServer.Close()
+
+	// The operator's real key is present in the host process environment,
+	// exactly as it would be for any claude scan; model-proxy mode is what
+	// must stop it flowing through to the runtime.
+	t.Setenv("ANTHROPIC_API_KEY", realKey)
+
+	recordDir := t.TempDir()
+	t.Setenv("RECORD_DIR", recordDir)
+	binDir := t.TempDir()
+	script := "#!/bin/sh\nenv > \"$RECORD_DIR/env.txt\"\nprintf '%s\\n' \"$*\" > \"$RECORD_DIR/argv.txt\"\nexit 0\n"
+	runtimePath := writeFakeBin(t, binDir, "runtime", script)
+
+	d := ContainerRunner{
+		Runtime:       ContainerRuntime{Bin: runtimePath},
+		Harness:       dockerNoopHarness{stubHarness{env: []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}}},
+		ModelProxy:    mp,
+		ModelProxyURL: proxyServer.URL + ModelProxyPathPrefix,
+	}
+
+	work := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(work, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := d.RunSkill(context.Background(), SkillJob{WorkRoot: work, SrcReady: true, Name: "noop"}, func(Event) {}); err != nil {
+		t.Fatalf("RunSkill: %v", err)
+	}
+
+	envData, err := os.ReadFile(filepath.Join(recordDir, "env.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	argvData, err := os.ReadFile(filepath.Join(recordDir, "argv.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(envData), realKey) {
+		t.Errorf("real ANTHROPIC_API_KEY reached the runtime process env:\n%s", envData)
+	}
+	if strings.Contains(string(argvData), realKey) {
+		t.Errorf("real ANTHROPIC_API_KEY reached the runtime argv:\n%s", argvData)
+	}
+
+	var issuedToken string
+	for _, line := range strings.Split(string(envData), "\n") {
+		if v, ok := strings.CutPrefix(line, "ANTHROPIC_API_KEY="); ok {
+			issuedToken = v
+		}
+	}
+	if !strings.HasPrefix(issuedToken, "scrutineer-scan-") {
+		t.Fatalf("expected a scan token in ANTHROPIC_API_KEY, got %q", issuedToken)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, ModelProxyPathPrefix+"/v1/models", nil)
+	req.Header.Set("X-Api-Key", issuedToken)
+	w := httptest.NewRecorder()
+	mp.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("token still valid after RunSkill returned: status = %d", w.Code)
+	}
+}
+
+// The scan container is named and force-removed once the run ends, whether the
+// runtime CLI exits or is killed by cancellation.
+func TestRunSkill_RemovesNamedScanContainer(t *testing.T) {
+	for name, hold := range map[string]bool{"exited": false, "cancelled": true} {
+		t.Run(name, func(t *testing.T) {
+			recordDir := t.TempDir()
+			t.Setenv("RECORD_DIR", recordDir)
+			script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$RECORD_DIR/calls\"\n"
+			if hold {
+				script += "[ \"$1\" = run ] && exec sleep 30\n"
+			}
+			runtimePath := writeFakeBin(t, t.TempDir(), "runtime", script+"exit 0\n")
+			d := ContainerRunner{Runtime: ContainerRuntime{Bin: runtimePath}, Harness: dockerNoopHarness{}}
+			work := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(work, "src"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			if hold {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+			}
+			_, err := d.RunSkill(ctx, SkillJob{WorkRoot: work, SrcReady: true, Name: "noop"}, func(Event) {})
+			if hold != (err != nil) {
+				t.Fatalf("RunSkill error = %v", err)
+			}
+
+			calls, err := os.ReadFile(filepath.Join(recordDir, "calls"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			container := runContainerName(string(calls))
+			if !strings.HasPrefix(container, "scrutineer-scan-") {
+				t.Fatalf("run call carried no scan container name:\n%s", calls)
+			}
+			if !strings.Contains(string(calls), "rm --force "+container+"\n") {
+				t.Errorf("%s was not force-removed:\n%s", container, calls)
+			}
+		})
+	}
+}
+
+// The scoped proxy port from a per-skill egress policy only reaches the Maven
+// settings because prepareScanConfig runs after prepareExecution.
+func TestRunSkill_MavenSettingsUseScopedPolicyProxy(t *testing.T) {
+	recordDir := t.TempDir()
+	t.Setenv("RECORD_DIR", recordDir)
+	script := `#!/bin/sh
+[ "$1" = run ] || exit 0
+for arg in "$@"; do
+	printf '%s\n' "$arg" >> "$RECORD_DIR/argv"
+	case "$arg" in
+	*:/scan-config:ro) cp "${arg%:/scan-config:ro}/maven/settings.xml" "$RECORD_DIR/settings.xml" ;;
+	esac
+done
+exit 0
+`
+	runtimePath := writeFakeBin(t, t.TempDir(), "runtime", script)
+	const stablePort = 41234
+	d := ContainerRunner{
+		Runtime:        ContainerRuntime{Bin: runtimePath, Version: "24.0.7"},
+		Harness:        dockerNoopHarness{},
+		Hardened:       true,
+		EgressPolicies: map[string][]EgressGrant{"meta": {{Host: "a.example.com", Ports: []string{"443"}}}},
+		ProviderProxy:  ScopedEgressProxyConfig{Allow: []string{"*.anthropic.com"}, APIPort: "8080", ContainerHost: "host.docker.internal"},
+		ProxyURL:       ProxyURLForHost("stabletok", "host.docker.internal", stablePort),
+		ScanConfigRoot: t.TempDir(),
+	}
+	work := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(work, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := d.RunSkill(ctx, SkillJob{WorkRoot: work, SrcReady: true, Name: "meta", ScanID: 1}, func(Event) {}); err != nil {
+		t.Fatalf("RunSkill: %v", err)
+	}
+	settings, err := os.ReadFile(filepath.Join(recordDir, "settings.xml"))
+	if err != nil {
+		t.Fatalf("settings.xml was not captured: %v", err)
+	}
+	argv, err := os.ReadFile(filepath.Join(recordDir, "argv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proxy *url.URL
+	for line := range strings.SplitSeq(string(argv), "\n") {
+		if v, ok := strings.CutPrefix(line, "HTTPS_PROXY="); ok {
+			if proxy, err = url.Parse(v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if proxy == nil {
+		t.Fatalf("no HTTPS_PROXY in run args:\n%s", argv)
+	}
+	if proxy.Port() == strconv.Itoa(stablePort) {
+		t.Fatalf("run used the stable proxy port %s, want the scoped one", proxy.Port())
+	}
+	if want := "<port>" + proxy.Port() + "</port>"; !strings.Contains(string(settings), want) {
+		t.Errorf("settings missing %q: %s", want, settings)
+	}
+}
+
+// runContainerName returns the --name of the last recorded run call.
+func runContainerName(calls string) string {
+	var name string
+	for line := range strings.SplitSeq(calls, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "run" {
+			continue
+		}
+		if i := slices.Index(fields, "--name"); i >= 0 && i+1 < len(fields) {
+			name = fields[i+1]
+		}
+	}
+	return name
+}
+
 func TestBuildRunArgs_ContainerHardening(t *testing.T) {
 	user := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
 	const tmpfs = "/tmp:rw,noexec,nosuid,size=256m"
@@ -265,14 +574,19 @@ func TestBuildRunArgs_ContainerHardening(t *testing.T) {
 		t.Errorf("default mode must set neither --read-only nor no-new-privileges: %v", def)
 	}
 
-	// The baseline -- --cap-drop ALL, non-root --user, the /tmp tmpfs -- is
-	// present in EVERY mode; the new flag must not disturb that invariant.
+	// The baseline -- --cap-drop ALL, the /tmp tmpfs and, except on Windows,
+	// the non-root --user -- is present in EVERY mode; the new flag must not
+	// disturb that invariant.
 	for _, mode := range []ContainerRunner{{}, {HardenedRuntimeOnly: true}, {Hardened: true}} {
 		args := mode.buildRunArgs("img:latest", hardenedNet{name: net}, "")
 		if !hasAdjacent(args, "--cap-drop", "ALL") {
 			t.Errorf("%+v: missing --cap-drop ALL: %v", mode, args)
 		}
-		if !hasAdjacent(args, "--user", user) {
+		if runtime.GOOS == "windows" {
+			if slices.Contains(args, "--user") {
+				t.Errorf("%+v: --user has no host uid to map on windows: %v", mode, args)
+			}
+		} else if !hasAdjacent(args, "--user", user) {
 			t.Errorf("%+v: missing --user %s: %v", mode, user, args)
 		}
 		if !hasAdjacent(args, "--tmpfs", tmpfs) {
@@ -632,10 +946,7 @@ func TestResolveProfile_DegradesToFallback(t *testing.T) {
 	// (no real build); anything else (e.g. resolveBaseDigest's `buildx`) exits
 	// non-zero, which the callers already treat as a soft miss.
 	binDir := t.TempDir()
-	stub := "#!/bin/sh\n[ \"$1\" = \"image\" ] && exit 0\nexit 1\n"
-	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(stub), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	writeFakeBin(t, binDir, "docker", "#!/bin/sh\n[ \"$1\" = \"image\" ] && exit 0\nexit 1\n")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	d := ContainerRunner{ProfilesDir: profiles} // default Bin "docker" resolves to the stub
@@ -657,30 +968,6 @@ func TestResolveProfile_DegradesToFallback(t *testing.T) {
 	}
 	if !loggedFallback {
 		t.Errorf("expected a %q log line; got events %v", "falling back to ruby", events)
-	}
-}
-
-func TestUsesEgressSidecar(t *testing.T) {
-	// Rootless podman and Docker Desktop need a sidecar under --hardened because
-	// their internal networks cannot reach the host proxy.
-	rootlessHardened := ContainerRunner{Hardened: true, Runtime: ContainerRuntime{Bin: "podman", Rootless: true}}
-	if !rootlessHardened.usesEgressSidecar() {
-		t.Error("rootless podman + --hardened must use the egress sidecar")
-	}
-	desktopHardened := ContainerRunner{Hardened: true, Runtime: ContainerRuntime{Bin: "docker", DockerDesktop: true, Version: "24.0.7"}}
-	if !desktopHardened.usesEgressSidecar() {
-		t.Error("Docker Desktop + --hardened must use the egress sidecar")
-	}
-	for _, d := range []ContainerRunner{
-		{Hardened: true, Runtime: ContainerRuntime{Bin: "docker", Version: "24.0.7"}},      // Docker Engine hardened
-		{Hardened: true, Runtime: ContainerRuntime{Bin: "podman"}},                         // rootful podman hardened
-		{Hardened: true, Runtime: ContainerRuntime{Bin: runtimeApple}},                     // apple hardened -> host proxy, NOT a sidecar
-		{Runtime: ContainerRuntime{Bin: "podman", Rootless: true}},                         // rootless but not hardened
-		{Runtime: ContainerRuntime{Bin: "docker", DockerDesktop: true, Version: "24.0.7"}}, // Desktop without hardened
-	} {
-		if d.usesEgressSidecar() {
-			t.Errorf("did not expect a sidecar for %+v", d)
-		}
 	}
 }
 
@@ -857,10 +1144,8 @@ func TestStartProxySidecar_ConnectsRuntimeBridge(t *testing.T) {
 			script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
 if [ "$1" = inspect ]; then printf '192.0.2.10\n'; fi
-`, logPath)
-			if err := os.WriteFile(filepath.Join(binDir, tc.runtime.Bin), []byte(script), 0o755); err != nil {
-				t.Fatal(err)
-			}
+`, filepath.ToSlash(logPath))
+			writeFakeBin(t, binDir, tc.runtime.Bin, script)
 			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			d := ContainerRunner{
 				Runtime:  tc.runtime,
@@ -1095,5 +1380,120 @@ func TestResolveProfile_refusesDetectionPathLeavingWorkspace(t *testing.T) {
 	want := []string{filepath.Join(src, "inside"), filepath.Join(src, "pkg", "missing")}
 	if !reflect.DeepEqual(seen, want) {
 		t.Errorf("detection paths = %q, want %q", seen, want)
+	}
+}
+
+func TestEgressPolicy_noPolicyScanArgsUnchanged(t *testing.T) {
+	base := ContainerRunner{
+		Hardened: true,
+		Runtime:  ContainerRuntime{Bin: "docker", Version: "24.0.7"},
+		ProxyURL: "http://scrutineer:tok@host.docker.internal:55000",
+	}
+	withPolicies := base
+	withPolicies.EgressPolicies = map[string][]EgressGrant{"other": {{Host: "a.example.com", Ports: []string{"443"}}}}
+	emit, events := collectEvents()
+	got, cleanup, err := withPolicies.applyEgressPolicy(SkillJob{Name: "plain"}, emit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	hn := hardenedNet{name: "scrutineer-hardened-1"}
+	if !slices.Equal(got.buildRunArgs("img", hn, ""), base.buildRunArgs("img", hn, "")) {
+		t.Error("a skill without a policy got different container args")
+	}
+	if len(events()) != 0 {
+		t.Errorf("unexpected events: %v", events())
+	}
+}
+
+func TestEgressSidecarEnv_grantsOnlyWhenSet(t *testing.T) {
+	cfg := EgressSidecarConfig{Token: "tok", Allow: []string{"x.test"}, APIPort: "8080", GatewayIP: "192.0.2.9"}
+	for _, kv := range EgressSidecarEnv(cfg, ":3128") {
+		if strings.HasPrefix(kv, "SCRUTINEER_PROXY_GRANTS=") {
+			t.Errorf("no-grant sidecar env carries %q", kv)
+		}
+	}
+	cfg.Grants = []EgressGrant{{Host: "a.example.com", Ports: []string{"443", "8443"}}}
+	if !slices.Contains(EgressSidecarEnv(cfg, ":3128"), "SCRUTINEER_PROXY_GRANTS=a.example.com:443|8443") {
+		t.Errorf("grants missing from env: %v", EgressSidecarEnv(cfg, ":3128"))
+	}
+}
+
+func TestProxySidecarRunArgs_requiredCapabilities(t *testing.T) {
+	d := ContainerRunner{Runtime: ContainerRuntime{Bin: "podman", Rootless: true}, Hardened: true, Egress: EgressSidecarConfig{Token: "tok", GatewayIP: "192.0.2.9"}}
+	args := d.proxySidecarRunArgs("p", "n")
+	if got := args[len(args)-1]; got != "--require-capability=deny-api-connect-v1" {
+		t.Errorf("no-grant capability arg = %q", got)
+	}
+	d.Egress.Grants = []EgressGrant{{Host: "a.example.com", Ports: []string{"443"}}}
+	args = d.proxySidecarRunArgs("p", "n")
+	if got := args[len(args)-1]; got != "--require-capability=deny-api-connect-v1,egress-port-grants-v1" {
+		t.Errorf("grant capability arg = %q", got)
+	}
+}
+
+func TestProxyBinaryCheckArgs_extraCapabilities(t *testing.T) {
+	rt := ContainerRuntime{Bin: "docker"}
+	if args := proxyBinaryCheckArgs(rt, "img"); !slices.Contains(args, "--require-capability=deny-api-connect-v1") {
+		t.Errorf("default check args: %v", args)
+	}
+	if args := proxyBinaryCheckArgs(rt, "img", ProxyCapabilityEgressPortGrants); !slices.Contains(args, "--require-capability=deny-api-connect-v1,egress-port-grants-v1") {
+		t.Errorf("grant check args: %v", args)
+	}
+}
+
+// resumeHarness asks the fake runtime to resume through its argv and reads
+// Claude's stream, so the runtime script decides whether a session loads.
+type resumeHarness struct{ dockerNoopHarness }
+
+func (resumeHarness) Args(j harness.Job) []string {
+	if j.ResumeSessionID != "" {
+		return []string{"resume-" + j.ResumeSessionID}
+	}
+	return []string{"fresh-" + j.Prompt}
+}
+
+func (resumeHarness) ParseStream(r io.Reader, emit func(Event)) { ClaudeHarness{}.ParseStream(r, emit) }
+
+// The fake runtime fails a resume before any init event and starts a fresh
+// run as session "fresh-sess".
+func TestRunSkill_ResumeFallsBackToFresh(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sj        SkillJob
+		wantFresh bool
+	}{
+		"fresh prompt":       {SkillJob{Prompt: "framing", ResumePrompt: "and then?"}, true},
+		"resume prompt only": {SkillJob{ResumePrompt: "repair report.json"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			recordDir := t.TempDir()
+			t.Setenv("RECORD_DIR", recordDir)
+			script := "#!/bin/sh\n" +
+				"case \"$*\" in\n" +
+				"  *resume-dead*) echo 'No conversation found with session ID: dead'; exit 1 ;;\n" +
+				"  *fresh-*) printf '%s\\n' \"$*\" >> \"$RECORD_DIR/fresh\"; echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fresh-sess\"}' ;;\n" +
+				"esac\n" +
+				"exit 0\n"
+			runtimePath := writeFakeBin(t, t.TempDir(), "runtime", script)
+			d := ContainerRunner{Runtime: ContainerRuntime{Bin: runtimePath}, Harness: resumeHarness{}}
+			work := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(work, "src"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sj := tc.sj
+			sj.WorkRoot, sj.SrcReady, sj.Name, sj.ResumeSessionID = work, true, "noop", "dead"
+
+			res, err := d.RunSkill(t.Context(), sj, func(Event) {})
+			_, statErr := os.Stat(filepath.Join(recordDir, "fresh"))
+			if tc.wantFresh {
+				if err != nil || res.SessionID != "fresh-sess" || statErr != nil {
+					t.Fatalf("RunSkill = %+v, %v, fresh run: %v", res, err, statErr)
+				}
+				return
+			}
+			if err == nil || res.SessionID != "" || statErr == nil {
+				t.Fatalf("RunSkill = %+v, %v, want the failed resume and no fresh run", res, err)
+			}
+		})
 	}
 }

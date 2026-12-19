@@ -1,11 +1,12 @@
 {{template "head" .}}
 
-<div class="flex items-start justify-between gap-4 mb-6">
-  <div>
+<div class="flex flex-wrap items-start justify-between gap-4 mb-6">
+  <div class="min-w-0">
     {{template "crumbs" (crumbs "Repositories" "/" .Repo.Name "")}}
     <h2 class="text-2xl font-semibold mt-1 flex items-center gap-2">
       <i data-lucide="folder-git-2"></i> {{.Repo.Name}}
       <span class="text-muted-foreground font-normal text-lg">#{{.Repo.ID}}</span>
+      {{if eq .Repo.Origin "dependency"}}<span class="badge-outline" data-tooltip="Added automatically from a dependency SBOM.">dependency</span>{{end}}
     </h2>
     {{if .Repo.IsLocal}}
     <span class="text-sm text-muted-foreground inline-flex items-center gap-1">
@@ -18,9 +19,16 @@
     </a>
     {{end}}
   </div>
-  <div class="flex items-center gap-2">
+  <div class="flex flex-wrap items-center justify-end gap-2">
     {{if and (not .Sharing) .Skills}}
-    <form method="post" action="/repositories/{{.Repo.ID}}/skill-scan">
+    <form method="post" action="/repositories/{{.Repo.ID}}/skill-scan" class="flex items-center gap-2">
+      {{if .ScanEgressPolicies}}
+      <select class="select text-xs" name="egress_policy" aria-label="Egress policy">
+        <option value="">No extra egress</option>
+        {{range .ScanEgressPolicies}}<option value="{{.}}">{{.}}</option>{{end}}
+      </select>
+      {{end}}
+      <input type="number" name="max_cost_usd" min="0" step="0.01" inputmode="decimal" class="input text-xs w-36" placeholder="Cost cap (USD)" aria-label="Cost cap in USD">
       <div class="dropdown-menu">
         <button class="btn-outline" type="button" aria-haspopup="menu" aria-expanded="false"
                 aria-controls="skill-menu">
@@ -30,8 +38,8 @@
           <div role="menu" id="skill-menu">
             {{range .Skills}}
               <button type="submit" role="menuitem" name="skill_id" value="{{.ID}}"
-                      data-tooltip="{{.Description}}">
-                {{.Name}}
+                      data-model-job data-tooltip="{{.Description}} Starts a model scan and uses tokens.">
+                {{.Name}} {{template "model_job_marker"}}
                 {{if .OutputKind}}<span class="text-muted-foreground ml-auto text-xs">{{.OutputKind}}</span>{{end}}
               </button>
             {{end}}
@@ -40,41 +48,64 @@
       </div>
     </form>
     {{end}}
-    <a href="/repositories/{{.Repo.ID}}/report.md" class="btn-outline" download="{{repoReportFilename .Repo false}}">
-      <i data-lucide="download"></i> Export report
-    </a>
-    <a href="/repositories/{{.Repo.ID}}/report.md?audience=upstream" class="btn-outline" download="{{repoReportFilename .Repo true}}"
-       data-tooltip="Trimmed report for an upstream maintainer: summary, threat model, findings and fixes only — no internal notes, communications, labels, or repo-wide inventory.">
-      <i data-lucide="share-2"></i> Export for upstream
-    </a>
     {{if not .Sharing}}
-    <form method="post" action="/repositories/{{.Repo.ID}}/delete"
-          hx-post="/repositories/{{.Repo.ID}}/delete" hx-swap="none"
-          hx-confirm="{{if .ActiveScans}}{{.ActiveScans}} scan(s) on {{.Repo.Name}} are still running or queued and will keep writing to disk until they finish; cancel them first. {{end}}Permanently delete {{.Repo.Name}}? This removes the repository, all its scans and findings, and its cached clone on disk. This cannot be undone.">
-      <button class="btn-destructive" type="submit"><i data-lucide="trash-2"></i> Delete</button>
+    <form method="post" action="/repositories/{{.Repo.ID}}/scan"
+          hx-post="/repositories/{{.Repo.ID}}/scan" hx-swap="none" class="flex items-center gap-2">
+      <input type="number" name="group_max_cost_usd" min="0" step="0.01" inputmode="decimal" class="input text-xs w-40" placeholder="Group cost cap (USD)" aria-label="Group cost cap in USD">
+      <button class="btn" type="submit" data-model-job data-tooltip="Starts a model scan and uses tokens."><i data-lucide="play"></i> New scan {{template "model_job_marker"}}</button>
     </form>
     <form method="post" action="/repositories/{{.Repo.ID}}/scan"
-          hx-post="/repositories/{{.Repo.ID}}/scan" hx-swap="none">
-      <button class="btn" type="submit"><i data-lucide="play"></i> New scan</button>
-    </form>
-    <form method="post" action="/repositories/{{.Repo.ID}}/scan"
-          hx-post="/repositories/{{.Repo.ID}}/scan" hx-swap="none">
+          hx-post="/repositories/{{.Repo.ID}}/scan" hx-swap="none" class="flex items-center gap-2">
       <input type="hidden" name="rescan_mode" value="diff">
-      <button class="btn-outline" type="submit"
-              data-tooltip="Scan changes since the latest compatible deep-dive baseline; falls back to a full scan when no usable baseline exists.">
-        <i data-lucide="git-compare-arrows"></i> Diff rescan
+      <input type="number" name="group_max_cost_usd" min="0" step="0.01" inputmode="decimal" class="input text-xs w-40" placeholder="Group cost cap (USD)" aria-label="Group cost cap in USD">
+      <button class="btn-outline" type="submit" data-model-job
+              data-tooltip="Scan changes since each scan's latest compatible baseline. Asks for confirmation first when a scan would run as a full scan instead: no usable baseline, no new commits, or a diff over the size limits. Starts a model scan and uses tokens.">
+        <i data-lucide="git-compare-arrows"></i> Diff rescan {{template "model_job_marker"}}
       </button>
     </form>
     {{end}}
+    <div class="dropdown-menu">
+      <button class="btn-outline" type="button" aria-haspopup="menu" aria-expanded="false"
+              aria-controls="repo-more-menu" aria-label="More actions">
+        More <i data-lucide="chevron-down"></i>
+      </button>
+      <div data-popover aria-hidden="true" data-align="end">
+        <div role="menu" id="repo-more-menu">
+          <a role="menuitem" href="/repositories/{{.Repo.ID}}/report.md" download="{{repoReportFilename .Repo false}}">
+            <i data-lucide="download"></i> Export report
+          </a>
+          <a role="menuitem" href="/repositories/{{.Repo.ID}}/report.md?audience=upstream" download="{{repoReportFilename .Repo true}}"
+             data-tooltip="Trimmed report for an upstream maintainer: summary, threat model, findings and fixes only — no internal notes, communications, labels, or repo-wide inventory." data-side="left">
+            <i data-lucide="share-2"></i> Export for upstream
+          </a>
+          {{if not .Sharing}}
+          {{if .EcosystemsRefresh}}
+          <form method="post" action="/repositories/{{.Repo.ID}}/ecosystems/refresh"
+                hx-post="/repositories/{{.Repo.ID}}/ecosystems/refresh" hx-swap="none">
+            <button type="submit" role="menuitem" class="w-full"
+                    data-tooltip="Refetch packages, advisories, dependents and other ecosyste.ms data now instead of waiting for the cache to expire." data-side="left"><i data-lucide="refresh-cw"></i> Refresh ecosyste.ms data</button>
+          </form>
+          {{end}}
+          <hr role="separator">
+          <form method="post" action="/repositories/{{.Repo.ID}}/delete"
+                hx-post="/repositories/{{.Repo.ID}}/delete" hx-swap="none"
+                hx-confirm="{{if .ActiveScans}}{{.ActiveScans}} scan(s) on {{.Repo.Name}} are still running or queued and will keep writing to disk until they finish; cancel them first. {{end}}{{if .PausedScans}}{{.PausedScans}} paused scan(s) will also be permanently removed. {{end}}Permanently delete {{.Repo.Name}}? This removes the repository, all its scans and findings, and its cached clone on disk. This cannot be undone.">
+            <button type="submit" role="menuitem" class="text-[var(--destructive)] w-full"><i data-lucide="trash-2"></i> Delete repository</button>
+          </form>
+          {{end}}
+        </div>
+      </div>
+    </div>
   </div>
 </div>
+<div id="diff-rescan-confirm"></div>
 
 <div class="tabs w-full" id="repo-tabs">
   <nav role="tablist" aria-orientation="horizontal">
     <button type="button" role="tab" id="rt1" aria-controls="rp1" aria-selected="true">Summary</button>
     {{if or .Findings .Category}}
       <button type="button" role="tab" id="rt4" aria-controls="rp4" aria-selected="false">
-        Findings <span class="badge-destructive ml-1">{{len .Findings}}</span>
+        Findings <span class="badge-secondary ml-1">{{len .Findings}}</span>
       </button>
     {{end}}
     {{if .ScannerFindings}}
@@ -100,6 +131,11 @@
     {{if .ThreatModel}}
     <button type="button" role="tab" id="rt10" aria-controls="rp10" aria-selected="false">
       Threat Model
+    </button>
+    {{end}}
+    {{if .Compliance}}
+    <button type="button" role="tab" id="rt16" aria-controls="rp16" aria-selected="false">
+      Compliance {{if .Repo.BaselineLevel}}<span class="badge-outline ml-1">L{{.Repo.BaselineLevel}}</span>{{end}}
     </button>
     {{end}}
     {{if not .Sharing}}
@@ -129,7 +165,7 @@
     </button>
     <button type="button" role="tab" id="rt2" aria-controls="rp2" aria-selected="false">Data</button>
     <button type="button" role="tab" id="rt3" aria-controls="rp3" aria-selected="false">Scans</button>
-    <button type="button" role="tab" id="rt15" aria-controls="rp15" aria-selected="false">
+    <button type="button" role="tab" id="rt17" aria-controls="rp17" aria-selected="false">
       Chat{{if .Conversations}} <span class="badge-outline ml-1">{{len .Conversations}}</span>{{end}}
     </button>
   </nav>
@@ -161,110 +197,113 @@
       </div>
     {{end}}
 
-    <div class="mb-4 max-w-3xl">
-      <h3 class="text-sm font-medium flex items-center gap-2">
-        <i data-lucide="send"></i>
-        Disclosure channel
-      </h3>
-      {{if .Repo.DisclosureChannel}}
-        <p class="text-sm mt-2 whitespace-pre-wrap">{{.Repo.DisclosureChannel}}</p>
-      {{else}}
-        <p class="text-sm mt-2 italic text-muted-foreground">not set</p>
-      {{end}}
-      {{if not .Sharing}}
-      <details class="mt-2">
-        <summary class="text-xs text-muted-foreground cursor-pointer hover:underline">Edit</summary>
-        <form method="post" action="/repositories/{{.Repo.ID}}/disclosure-channel" class="form grid grid-cols-[1fr_auto] gap-2 mt-2">
-          <input class="input text-xs" type="text" name="disclosure_channel"
-                 value="{{.Repo.DisclosureChannel}}"
-                 placeholder="security@example.org, https://…/security/advisories, …">
-          <button class="btn-sm" type="submit">Save</button>
-        </form>
-        <p class="text-xs text-muted-foreground mt-1">Auto-filled by the maintainers skill from <code>SECURITY.md</code>, registry owner data, or CODEOWNERS. Edit freely.</p>
-      </details>
-      {{end}}
-    </div>
+    <section class="mb-8">
+      <h3 class="text-base font-semibold flex items-center gap-2 mb-1"><i data-lucide="settings-2"></i> Repository settings</h3>
+      <dl class="divide-y border-y">
+        <div class="grid gap-x-6 gap-y-1 py-3 sm:grid-cols-[13rem_minmax(0,1fr)]">
+          <dt class="text-sm text-muted-foreground font-semibold flex items-center gap-2 self-start"><i data-lucide="send"></i> Disclosure channel</dt>
+          <dd class="text-sm min-w-0">
+          {{if .Repo.DisclosureChannel}}
+            <p class="whitespace-pre-wrap">{{.Repo.DisclosureChannel}}</p>
+          {{else}}
+            <p class="italic text-muted-foreground">not set</p>
+          {{end}}
+          {{if not .Sharing}}
+          <details class="mt-1">
+            <summary class="text-xs text-muted-foreground cursor-pointer hover:underline">Edit</summary>
+            <form method="post" action="/repositories/{{.Repo.ID}}/disclosure-channel" class="form grid grid-cols-[1fr_auto] gap-2 mt-2">
+              <input class="input text-xs" type="text" name="disclosure_channel"
+                     value="{{.Repo.DisclosureChannel}}"
+                     placeholder="security@example.org, https://…/security/advisories, …">
+              <button class="btn-sm-outline" type="submit">Save</button>
+            </form>
+            <p class="text-xs text-muted-foreground mt-1">Auto-filled by the maintainers skill from <code>SECURITY.md</code>, registry owner data, or CODEOWNERS. Edit freely.</p>
+          </details>
+          {{end}}
+          </dd>
+        </div>
 
-    <div class="mb-4 max-w-3xl">
-      <h3 class="text-sm font-medium flex items-center gap-2">
-        <i data-lucide="hand"></i>
-        Federation opt-out
-      </h3>
-      {{if .Repo.FederationOptOutAt}}
-        <p class="text-sm mt-2">Requested {{since .Repo.FederationOptOutAt}}. Scans in flight were stopped and new ones are refused, including scheduled runs, and this repository is withdrawn from the interchange feeds.</p>
-        {{if .Repo.FederationOptOutReason}}
-          <p class="text-sm mt-1 whitespace-pre-wrap">{{.Repo.FederationOptOutReason}}</p>
-        {{end}}
-      {{else}}
-        <p class="text-sm mt-2 italic text-muted-foreground">not requested</p>
-      {{end}}
-      <details class="mt-2">
-        <summary class="text-xs text-muted-foreground cursor-pointer hover:underline">Edit</summary>
-        <form method="post" action="/repositories/{{.Repo.ID}}/federation-opt-out" class="form mt-2">
-          <label class="text-xs flex items-center gap-2">
-            <input type="checkbox" name="opt_out" value="1" {{if .Repo.FederationOptOutAt}}checked{{end}}>
-            The maintainer asked not to be scanned or contacted
-          </label>
-          <div class="grid grid-cols-[1fr_auto] gap-2 mt-2">
-            <input class="input text-xs" type="text" name="reason"
-                   value="{{.Repo.FederationOptOutReason}}"
-                   placeholder="reason (optional, published with the opt-out)">
-            <button class="btn-sm" type="submit">Save</button>
-          </div>
-        </form>
-        <p class="text-xs text-muted-foreground mt-1">Cancels the scans queued, running and paused on this repository, then refuses every new one: a manual run, a scheduled one, and any automatic follow-up. Published on the public interchange feed, if this instance is configured with one, so other federated instances honour it too, and set here automatically when a peer feed carries an opt-out for this repository. See <code>docs/interchange.md</code>.</p>
-      </details>
-    </div>
+        <div class="grid gap-x-6 gap-y-1 py-3 sm:grid-cols-[13rem_minmax(0,1fr)]">
+          <dt class="text-sm text-muted-foreground font-semibold flex items-center gap-2 self-start"><i data-lucide="hand"></i> Federation opt-out</dt>
+          <dd class="text-sm min-w-0">
+          {{if .Repo.FederationOptOutAt}}
+            <p>Requested {{since .Repo.FederationOptOutAt}}. Scans in flight were stopped and new ones are refused, including scheduled runs, and this repository is withdrawn from the interchange feeds.</p>
+            {{if .Repo.FederationOptOutReason}}
+              <p class="mt-1 whitespace-pre-wrap">{{.Repo.FederationOptOutReason}}</p>
+            {{end}}
+          {{else}}
+            <p class="italic text-muted-foreground">not requested</p>
+          {{end}}
+          <details class="mt-1">
+            <summary class="text-xs text-muted-foreground cursor-pointer hover:underline">Edit</summary>
+            <form method="post" action="/repositories/{{.Repo.ID}}/federation-opt-out" class="form mt-2">
+              <label class="text-xs flex items-center gap-2">
+                <input type="checkbox" name="opt_out" value="1" {{if .Repo.FederationOptOutAt}}checked{{end}}>
+                The maintainer asked not to be scanned or contacted
+              </label>
+              <div class="grid grid-cols-[1fr_auto] gap-2 mt-2">
+                <input class="input text-xs" type="text" name="reason"
+                       value="{{.Repo.FederationOptOutReason}}"
+                       placeholder="reason (optional, published with the opt-out)">
+                <button class="btn-sm-outline" type="submit">Save</button>
+              </div>
+            </form>
+            <p class="text-xs text-muted-foreground mt-1">Cancels the scans queued, running and paused on this repository, then refuses every new one: a manual run, a scheduled one, and any automatic follow-up. Published on the public interchange feed, if this instance is configured with one, so other federated instances honour it too, and set here automatically when a peer feed carries an opt-out for this repository. See <code>docs/interchange.md</code>.</p>
+          </details>
+          </dd>
+        </div>
 
-    <div class="mb-4 max-w-3xl">
-      <h3 class="text-sm font-medium flex items-center gap-2">
-        <i data-lucide="calendar-clock"></i>
-        Scheduled scans
-      </h3>
-      {{$sched := .Repo.ScanSchedule}}
-      {{$effective := $sched}}{{if not $effective}}{{$effective = .GlobalScanSchedule}}{{end}}
-      {{if and $effective (ne $effective "off")}}
-        <p class="text-sm mt-2">
-          <code>{{$effective}}</code>{{if not $sched}} <span class="text-muted-foreground">(global default)</span>{{end}}
-          {{if .Repo.NextScheduledScanAt}}<span class="text-muted-foreground"> · next run {{until .Repo.NextScheduledScanAt}}</span>{{end}}
-        </p>
-      {{else}}
-        <p class="text-sm mt-2 italic text-muted-foreground">not scheduled</p>
-      {{end}}
-      <details class="mt-2">
-        <summary class="text-xs text-muted-foreground cursor-pointer hover:underline">Edit</summary>
-        {{$isCron := and $sched (ne $sched "off") (ne $sched "daily") (ne $sched "weekly")}}
-        <form method="post" action="/repositories/{{.Repo.ID}}/schedule" class="form grid grid-cols-[auto_1fr_auto] gap-2 mt-2 items-center">
-          <select class="select text-xs" name="scan_schedule">
-            <option value="" {{if not $sched}}selected{{end}}>Global default{{if .GlobalScanSchedule}} ({{.GlobalScanSchedule}}){{else}} (off){{end}}</option>
-            <option value="off" {{if eq $sched "off"}}selected{{end}}>Off</option>
-            <option value="daily" {{if eq $sched "daily"}}selected{{end}}>Daily</option>
-            <option value="weekly" {{if eq $sched "weekly"}}selected{{end}}>Weekly</option>
-            <option value="custom" {{if $isCron}}selected{{end}}>Custom cron</option>
-          </select>
-          <input class="input text-xs" type="text" name="scan_schedule_cron"
-                 value="{{if $isCron}}{{$sched}}{{end}}" placeholder="cron, e.g. 0 3 * * 1 (used when Custom cron is selected)">
-          <button class="btn-sm" type="submit">Save</button>
-          <label class="text-xs text-muted-foreground" for="upstream_url">Upstream</label>
-          <input class="input text-xs col-span-2" id="upstream_url" type="text" name="upstream_url"
-                 value="{{.Repo.UpstreamURL}}" placeholder="https://... (staging copies only: synced before each scheduled check)">
-        </form>
-        <p class="text-xs text-muted-foreground mt-1">Scheduled runs compare the remote HEAD against the last completed scan and enqueue a diff rescan when new commits landed; otherwise they log a skipped entry. Set Upstream when this repository is a pushed staging copy so it is force-synced from upstream first (a mirror push; local-only commits are overwritten).</p>
-      </details>
-    </div>
+        <div class="grid gap-x-6 gap-y-1 py-3 sm:grid-cols-[13rem_minmax(0,1fr)]">
+          <dt class="text-sm text-muted-foreground font-semibold flex items-center gap-2 self-start"><i data-lucide="calendar-clock"></i> Scheduled scans</dt>
+          <dd class="text-sm min-w-0">
+          {{$sched := .Repo.ScanSchedule}}
+          {{$effective := $sched}}{{if and (not $effective) (ne .Repo.Origin "dependency")}}{{$effective = .GlobalScanSchedule}}{{end}}
+          {{if and $effective (ne $effective "off")}}
+            <p>
+              <code>{{$effective}}</code>{{if not $sched}} <span class="text-muted-foreground">(global default)</span>{{end}}
+              {{if .Repo.NextScheduledScanAt}}<span class="text-muted-foreground"> · next run {{until .Repo.NextScheduledScanAt}}</span>{{end}}
+            </p>
+          {{else}}
+            <p class="italic text-muted-foreground">not scheduled</p>
+          {{end}}
+          <details class="mt-1">
+            <summary class="text-xs text-muted-foreground cursor-pointer hover:underline">Edit</summary>
+            {{$isCron := and $sched (ne $sched "off") (ne $sched "daily") (ne $sched "weekly")}}
+            <form method="post" action="/repositories/{{.Repo.ID}}/schedule" class="form grid grid-cols-[auto_1fr_auto] gap-2 mt-2 items-center">
+              <select class="select text-xs" name="scan_schedule">
+                <option value="" {{if not $sched}}selected{{end}}>{{if eq .Repo.Origin "dependency"}}Not scheduled{{else}}Global default{{if .GlobalScanSchedule}} ({{.GlobalScanSchedule}}){{else}} (off){{end}}{{end}}</option>
+                <option value="off" {{if eq $sched "off"}}selected{{end}}>Off</option>
+                <option value="daily" {{if eq $sched "daily"}}selected{{end}}>Daily</option>
+                <option value="weekly" {{if eq $sched "weekly"}}selected{{end}}>Weekly</option>
+                <option value="custom" {{if $isCron}}selected{{end}}>Custom cron</option>
+              </select>
+              <input class="input text-xs" type="text" name="scan_schedule_cron"
+                     value="{{if $isCron}}{{$sched}}{{end}}" placeholder="cron, e.g. 0 3 * * 1 (used when Custom cron is selected)">
+              <button class="btn-sm-outline" type="submit">Save</button>
+              <label class="text-xs text-muted-foreground" for="upstream_url">Upstream</label>
+              <input class="input text-xs col-span-2" id="upstream_url" type="text" name="upstream_url"
+                     value="{{.Repo.UpstreamURL}}" placeholder="https://... (staging copies only: synced before each scheduled check)">
+            </form>
+            <p class="text-xs text-muted-foreground mt-1">Scheduled runs compare the remote HEAD against the last completed scan and enqueue a diff rescan when new commits landed; otherwise they log a skipped entry. Set Upstream when this repository is a pushed staging copy so it is force-synced from upstream first (a mirror push; local-only commits are overwritten).</p>
+          </details>
+          </dd>
+        </div>
+      </dl>
+    </section>
 
     {{if .Subprojects}}
       <div class="flex items-center justify-between gap-2 mb-2">
-        <h3 class="font-medium">Subprojects <span class="text-muted-foreground text-xs">({{len .Subprojects}})</span></h3>
+        <h3 class="text-base font-semibold flex items-center gap-2"><i data-lucide="boxes"></i> Subprojects <span class="text-muted-foreground text-xs font-normal">({{len .Subprojects}})</span></h3>
         {{if not .Sharing}}
         <form method="post" action="/repositories/{{.Repo.ID}}/scan-all"
               hx-post="/repositories/{{.Repo.ID}}/scan-all" hx-swap="none"
-              hx-confirm="Enqueue a deep-dive scan for all {{len .Subprojects}} subproject(s)?">
-          <button type="submit" class="btn-sm-outline"><i data-lucide="play"></i> Scan all</button>
+              hx-confirm="Enqueue a deep-dive scan for all {{len .Subprojects}} subproject(s)?" class="flex items-center gap-2">
+          <input type="number" name="group_max_cost_usd" min="0" step="0.01" inputmode="decimal" class="input text-xs w-40" placeholder="Group cost cap (USD)" aria-label="Group cost cap in USD">
+          <button type="submit" class="btn-sm-outline" data-model-job data-tooltip="Starts a model scan and uses tokens."><i data-lucide="play"></i> Scan all {{template "model_job_marker"}}</button>
         </form>
         {{end}}
       </div>
-      <p class="text-sm text-muted-foreground mb-2">Detected scannable units inside this repository. Each can be scanned independently with its own findings stream.</p>
+      <p class="text-sm text-muted-foreground mb-2">Detected packages in this repository, including any root package with code outside its subprojects. Root scans retain the whole repository and its build configuration.</p>
       <table class="table w-full mb-6">
         <thead><tr>
           <th class="w-48">Path</th>
@@ -278,15 +317,15 @@
         {{$counts := .SubScanCount}}
         {{range .Subprojects}}
           <tr>
-            <td><a class="hover:underline" href="/repositories/{{$repoID}}/subprojects/{{.ID}}"><code class="text-xs">{{.Path}}</code></a>{{if and .Name (ne .Name .Path)}}<div class="text-xs text-muted-foreground">{{.Name}}</div>{{end}}</td>
+            <td><a class="hover:underline" href="/repositories/{{$repoID}}/subprojects/{{.ID}}"><code class="text-xs">{{if eq .Path "."}}root{{else}}{{.Path}}{{end}}</code></a>{{if and .Name (ne .Name .Path)}}<div class="text-xs text-muted-foreground">{{.Name}}</div>{{end}}</td>
             <td>{{if .Kind}}<span class="badge-outline text-xs">{{.Kind}}</span>{{end}}</td>
-            <td class="whitespace-normal text-sm text-muted-foreground">{{.Description}}</td>
-            <td class="text-right text-sm text-muted-foreground">{{index $counts .Path}}</td>
+            <td class="text-sm text-muted-foreground">{{.Description}}</td>
+            <td class="text-right text-sm text-muted-foreground">{{index $counts .ScanSubPath}}</td>
             <td>
               {{if not $.Sharing}}
               <form method="post" action="/repositories/{{$repoID}}/scan" hx-post="/repositories/{{$repoID}}/scan" hx-swap="none">
-                <input type="hidden" name="sub_path" value="{{.Path}}">
-                <button type="submit" class="btn-sm-outline"><i data-lucide="play"></i> Scan</button>
+                <input type="hidden" name="sub_path" value="{{.ScanSubPath}}">
+                <button type="submit" class="btn-sm-outline" data-model-job data-tooltip="Starts a model scan and uses tokens."><i data-lucide="play"></i> Scan {{template "model_job_marker"}}</button>
               </form>
               {{end}}
             </td>
@@ -296,8 +335,19 @@
       </table>
     {{end}}
 
+    <h3 class="text-base font-semibold flex items-center gap-2 mb-2"><i data-lucide="bug"></i> Open findings</h3>
+    {{if .OpenBySeverity}}
+      <div class="flex flex-wrap items-center gap-4 text-sm mb-2">
+        {{range .OpenBySeverity}}
+          <span class="inline-flex items-center gap-1.5">{{template "severity-badge" .Severity}}<span class="font-semibold">{{.Count}}</span></span>
+        {{end}}
+        <a href="/repositories/{{.Repo.ID}}#rt4" class="text-muted-foreground hover:text-foreground hover:underline">View in Findings</a>
+      </div>
+    {{else}}
+      <p class="text-sm text-muted-foreground mb-2">No open audit findings.</p>
+    {{end}}
     {{if .Latest}}
-      <h3 class="font-medium mb-2">Latest scan</h3>
+      <h3 class="text-base font-semibold flex items-center gap-2 mt-6 mb-2"><i data-lucide="history"></i> Findings from the latest scan</h3>
       <a href="/scans/{{.Latest.ID}}" class="text-sm text-muted-foreground mb-2 inline-flex items-center gap-1 hover:underline">
         #{{.Latest.ID}} &middot; {{.Latest.Model}} &middot; {{since .Latest.StartedAt}}
         &middot; {{template "status-badge" (status .Latest.Status)}}
@@ -311,15 +361,15 @@
           {{range .Latest.Findings}}
             <tr id="finding-{{.ID}}">
               <td>{{template "severity-badge" .Severity}}</td>
-              <td class="min-w-0 whitespace-normal"><a href="/findings/{{.ID}}">{{.Title}}</a></td>
+              <td class="min-w-0"><a href="/findings/{{.ID}}">{{.Title}}</a></td>
               <td>
                 {{template "finding-status" (fstatus .Status)}}
                 {{if $.ExpectedFindings}}
                   {{if index $.ExpectedFindingStatus .ID}}<span class="badge-outline text-xs mt-1">expected</span>{{else}}<span class="badge-outline text-xs mt-1">unexpected</span>{{end}}
                 {{end}}
               </td>
-              <td class="whitespace-normal">
-                {{template "loc-link" (dict "HTMLURL" $.Repo.HTMLURL "Commit" $.Latest.Commit "Location" .Location "Extra" .ExtraLocationCount)}}
+              <td>
+                {{template "loc-link" (dict "RepoID" $.Repo.ID "Commit" $.Latest.Commit "Location" .Location "Extra" .ExtraLocationCount)}}
               </td>
             </tr>
           {{end}}
@@ -336,7 +386,7 @@
     <div class="flex items-center justify-between mb-4 gap-2">
       <p class="text-sm text-muted-foreground">
         Open findings from the security-deep-dive audit.
-        Fixed, published, rejected, and duplicate findings are hidden.{{if .ScannerFindings}} See the
+        Fixed, published, rejected, duplicate, and not-security findings are hidden.{{if .ScannerFindings}} See the
         Scanners tab for zizmor/semgrep output.{{end}}
       </p>
       <div class="flex items-center gap-2 shrink-0">
@@ -345,9 +395,9 @@
               action="/repositories/{{.Repo.ID}}/verify-all{{if .Category}}?category={{.Category}}{{end}}"
               hx-post="/repositories/{{.Repo.ID}}/verify-all{{if .Category}}?category={{.Category}}{{end}}"
               hx-swap="none"
-              hx-confirm="Enqueue a verification job for {{.NewFindingCount}} finding(s) awaiting verification?">
-          <button type="submit" class="btn-outline">
-            <i data-lucide="shield-check"></i> Verify all new ({{.NewFindingCount}})
+              hx-confirm="Enqueue a verification scan for {{.NewFindingCount}} finding(s) awaiting verification?">
+          <button type="submit" class="btn-outline" data-model-job data-tooltip="Starts a model scan and uses tokens.">
+            <i data-lucide="shield-check"></i> Verify all new ({{.NewFindingCount}}) {{template "model_job_marker"}}
           </button>
         </form>
       {{end}}
@@ -386,15 +436,15 @@
                 {{if index $.ExpectedFindingStatus .ID}}<span class="badge-outline text-xs">expected</span>{{else}}<span class="badge-outline text-xs">unexpected</span>{{end}}
               {{end}}
               <h3><a href="/findings/{{.ID}}">{{.Title}}</a></h3>
-              {{if .CWE}}<span class="badge-outline ml-auto" data-tooltip="{{cwename .CWE}}">{{with cwecatid .CWE}}<span class="text-muted-foreground">{{.}} ›</span> {{end}}{{.CWE}}</span>{{end}}
+              {{if .CWE}}<span class="badge-outline ml-auto" data-tooltip="{{cwename .CWE}}">{{.CWE}}{{with cwecat .CWE}}<span class="text-muted-foreground">· {{.}}</span>{{end}}</span>{{end}}
             </div>
             <p>
-              {{template "loc-link" (dict "HTMLURL" $.Repo.HTMLURL "Commit" (index $commits .ScanID) "Location" .Location "Extra" .ExtraLocationCount)}}
+              {{template "loc-link" (dict "RepoID" $.Repo.ID "Commit" (index $commits .ScanID) "Location" .Location "Extra" .ExtraLocationCount)}}
               <span class="text-xs text-muted-foreground">&middot; scan <a class="hover:underline" href="/scans/{{.ScanID}}">#{{.ScanID}}</a></span>
             </p>
           </header>
           <section class="text-sm">
-            <p class="line-clamp-3">{{.Summary}}</p>
+            {{template "finding-summary" (dict "Text" .Excerpt "Class" "line-clamp-3")}}
           </section>
         </div>
       {{end}}
@@ -423,15 +473,15 @@
               {{end}}
               <h3><a href="/findings/{{.ID}}">{{.Title}}</a></h3>
               <span class="badge-outline ml-auto">{{index $skills .ScanID}}</span>
-              {{if .CWE}}<span class="badge-outline" data-tooltip="{{cwename .CWE}}">{{with cwecatid .CWE}}<span class="text-muted-foreground">{{.}} ›</span> {{end}}{{.CWE}}</span>{{end}}
+              {{if .CWE}}<span class="badge-outline" data-tooltip="{{cwename .CWE}}">{{.CWE}}{{with cwecat .CWE}}<span class="text-muted-foreground">· {{.}}</span>{{end}}</span>{{end}}
             </div>
             <p>
-              {{template "loc-link" (dict "HTMLURL" $.Repo.HTMLURL "Commit" (index $commits .ScanID) "Location" .Location "Extra" .ExtraLocationCount)}}
+              {{template "loc-link" (dict "RepoID" $.Repo.ID "Commit" (index $commits .ScanID) "Location" .Location "Extra" .ExtraLocationCount)}}
               <span class="text-xs text-muted-foreground">&middot; scan <a class="hover:underline" href="/scans/{{.ScanID}}">#{{.ScanID}}</a></span>
             </p>
           </header>
           <section class="text-sm">
-            <p class="line-clamp-3">{{.Summary}}</p>
+            {{template "finding-summary" (dict "Text" .Excerpt "Class" "line-clamp-3")}}
           </section>
         </div>
       {{end}}
@@ -451,7 +501,7 @@
       <tbody>
       {{range .Pkgs}}
         <tr id="package-{{.ID}}">
-          <td class="whitespace-normal"><a href="/packages/{{.ID}}" class="font-medium">{{.Name}}</a></td>
+          <td><a href="/packages/{{.ID}}" class="font-medium">{{.Name}}</a></td>
           <td><span class="badge-outline">{{.Ecosystem}}</span></td>
           <td class="text-muted-foreground">{{if .RegistryURL}}{{domain .RegistryURL}}{{end}}</td>
           <td class="text-muted-foreground">{{.LatestVersion}}</td>
@@ -478,9 +528,9 @@
           <tbody>
           {{range .Alternatives}}
             <tr>
-              <td class="whitespace-normal"><code class="text-sm break-all">{{.PURL}}</code></td>
+              <td><code class="text-sm break-all">{{.PURL}}</code></td>
               <td><span class="badge-outline">{{.Kind}}</span></td>
-              <td class="text-muted-foreground whitespace-normal">{{.Note}}</td>
+              <td class="text-muted-foreground">{{.Note}}</td>
               <td>
                 <form method="post" action="/repositories/{{$.Repo.ID}}/alternatives/{{.ID}}/delete"
                       hx-post="/repositories/{{$.Repo.ID}}/alternatives/{{.ID}}/delete" hx-swap="none"
@@ -519,7 +569,7 @@
             <input class="input" type="text" name="note" placeholder="Why this is a credible migration target">
           </label>
           <div class="md:col-span-2">
-            <button class="btn-sm" type="submit">Save alternative</button>
+            <button class="btn-sm-outline" type="submit">Save alternative</button>
           </div>
         </form>
       </section>
@@ -549,12 +599,12 @@
         <tbody>
         {{range .Deps}}
           <tr>
-            <td class="whitespace-normal font-medium"><code class="text-sm break-all">{{.Name}}</code></td>
+            <td class="font-medium"><code class="text-sm break-all">{{.Name}}</code></td>
             <td><span class="badge-outline">{{.Ecosystem}}</span></td>
-            <td class="text-muted-foreground whitespace-normal break-all">{{if .Requirement}}{{.Requirement}}{{else}}-{{end}}{{if .RequirementUnresolved}} <span class="badge-outline" data-tooltip="{{if .RequirementResolution}}{{.RequirementResolution}}{{else}}Requirement contains an unresolved manifest expression{{end}}">unresolved</span>{{end}}</td>
+            <td class="text-muted-foregroundbreak-all">{{if .Requirement}}{{.Requirement}}{{else}}-{{end}}{{if .RequirementUnresolved}} <span class="badge-outline" data-tooltip="{{if .RequirementResolution}}{{.RequirementResolution}}{{else}}Requirement contains an unresolved manifest expression{{end}}">unresolved</span>{{end}}</td>
             <td class="text-muted-foreground">{{.DependencyType}}</td>
-            <td class="whitespace-normal text-muted-foreground text-xs">{{range $i, $m := .Manifests}}{{if $i}}, {{end}}{{$u := locurl $.Repo.ID $.DepsCommit $m}}{{if $u}}<a href="{{$u}}" class="hover:underline break-all">{{$m}}</a>{{else}}{{$m}}{{end}}{{end}}</td>
-            <td>{{if .PURL}}{{$rid := lookup $.KnownPURLs .PURL}}{{if $rid}}<a href="/repositories/{{$rid}}" class="btn-sm-ghost" aria-label="View repository" data-tooltip="View repository"><i data-lucide="external-link"></i></a>{{else if not $.Sharing}}<form method="post" action="/dependencies/{{.ID}}/scan" hx-post="/dependencies/{{.ID}}/scan" hx-swap="none"><button type="submit" class="btn-sm-ghost" aria-label="Import repository" data-tooltip="Import repository"><i data-lucide="import"></i></button></form>{{end}}{{end}}</td>
+            <td class="text-muted-foreground text-xs">{{range $i, $m := .Manifests}}{{if $i}}, {{end}}{{$u := locurl $.Repo.ID $.DepsCommit $m}}{{if $u}}<a href="{{$u}}" class="hover:underline break-all">{{$m}}</a>{{else}}{{$m}}{{end}}{{end}}</td>
+            <td>{{if .PURL}}{{$rid := lookup $.KnownPURLs .PURL}}{{if $rid}}<a href="/repositories/{{$rid}}" class="btn-sm-ghost" aria-label="View repository" data-tooltip="View repository"><i data-lucide="external-link"></i></a>{{else if not $.Sharing}}<form method="post" action="/dependencies/{{.ID}}/scan" hx-post="/dependencies/{{.ID}}/scan" hx-swap="none"><button type="submit" class="btn-sm-ghost" aria-label="Import repository (uses model tokens)" data-model-job data-tooltip="Import repository. Starts a model scan and uses tokens."><i data-lucide="import"></i>{{template "model_job_marker"}}</button></form>{{end}}{{end}}</td>
           </tr>
         {{end}}
         </tbody>
@@ -576,6 +626,29 @@
   </div>
   {{end}}
 
+  {{if .Compliance}}
+  <div role="tabpanel" id="rp16" aria-labelledby="rt16" hidden>
+    <p class="text-sm mb-4">
+      {{if .Repo.BaselineLevel}}OpenSSF Baseline level {{.Repo.BaselineLevel}} attained.{{else}}No OpenSSF Baseline level attained.{{end}}
+      A level counts as attained only when every applicable control at that level and below passed.
+    </p>
+    <table class="table w-full">
+      <thead><tr><th>Control</th><th>Level</th><th>Status</th><th>Details</th><th>Source</th></tr></thead>
+      <tbody>
+      {{range .Compliance}}
+        <tr id="control-{{.ID}}">
+          <td class="font-medium"><code>{{.ControlID}}</code></td>
+          <td>{{.Level}}</td>
+          <td>{{if eq .Status "PASS"}}<span class="badge-secondary">PASS</span>{{else if eq .Status "FAIL"}}<span class="badge-destructive">FAIL</span>{{else}}<span class="badge-outline">{{.Status}}</span>{{end}}</td>
+          <td class="text-sm">{{.Details}}</td>
+          <td class="text-xs text-muted-foreground">{{.Source}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{end}}
+
   {{if not .Sharing}}
   <div role="tabpanel" id="rp12" aria-labelledby="rt12" hidden>
     {{template "threat_workbench" .}}
@@ -590,21 +663,21 @@
       <form method="post" action="/repositories/{{.Repo.ID}}/expected" class="form grid grid-cols-1 md:grid-cols-[1fr_8rem_10rem_1fr_auto] gap-2 items-end">
         <label class="grid gap-1">
           <span class="text-xs text-muted-foreground">File</span>
-          <input class="input" name="file" placeholder="src/parser.go" required>
+          <input type="text" class="input" name="file" placeholder="src/parser.go" required>
         </label>
         <label class="grid gap-1">
           <span class="text-xs text-muted-foreground">CWE</span>
-          <input class="input" name="cwe" placeholder="CWE-79" required>
+          <input type="text" class="input" name="cwe" placeholder="CWE-79" required>
         </label>
         <label class="grid gap-1">
           <span class="text-xs text-muted-foreground">CVE</span>
-          <input class="input" name="cve" placeholder="CVE-2026-0001">
+          <input type="text" class="input" name="cve" placeholder="CVE-2026-0001">
         </label>
         <label class="grid gap-1">
           <span class="text-xs text-muted-foreground">Note</span>
-          <input class="input" name="note" placeholder="Known vulnerable sink">
+          <input type="text" class="input" name="note" placeholder="Known vulnerable sink">
         </label>
-        <button type="submit" class="btn"><i data-lucide="plus"></i> Add</button>
+        <button type="submit" class="btn-outline"><i data-lucide="plus"></i> Add</button>
       </form>
       {{if .ExpectedFindings}}
         <table class="table w-full">
@@ -617,10 +690,10 @@
               <td>
                 {{if .Matched}}<span class="badge-outline">matched</span>{{else}}<span class="badge-destructive">missed</span>{{end}}
               </td>
-              <td class="whitespace-normal"><code class="text-xs break-all">{{.Expected.File}}</code></td>
+              <td><code class="text-xs break-all">{{.Expected.File}}</code></td>
               <td><span class="badge-outline">{{.Expected.CWE}}</span></td>
               <td class="text-muted-foreground">{{.Expected.CVE}}</td>
-              <td class="whitespace-normal text-sm text-muted-foreground">{{.Expected.Note}}</td>
+              <td class="text-sm text-muted-foreground">{{.Expected.Note}}</td>
               <td class="text-right">
                 {{if .FindingID}}<a href="/findings/{{.FindingID}}" class="btn-sm-ghost" aria-label="View matched finding" data-tooltip="View matched finding"><i data-lucide="external-link"></i></a>{{end}}
                 <form method="post" action="/repositories/{{$.Repo.ID}}/expected/{{.Expected.ID}}/delete" class="inline">
@@ -649,7 +722,7 @@
         <tr>
           <td>{{template "severity-badge" .Severity}}</td>
           <td class="text-muted-foreground">{{if .CVSSScore}}{{printf "%.1f" .CVSSScore}}{{end}}</td>
-          <td class="whitespace-normal">
+          <td>
             <div class="font-medium">{{.Title}}</div>
             {{if .WithdrawnAt}}<span class="badge-outline text-xs">withdrawn</span>{{end}}
             {{$a := .}}{{with index $.AdvisoryAudits .ID}}
@@ -658,7 +731,7 @@
               {{else}}<span class="badge-outline text-xs">fix audit: {{.}}</span>{{end}}
             {{end}}
           </td>
-          <td class="whitespace-normal text-muted-foreground text-xs">{{.Packages}}</td>
+          <td class="text-muted-foreground text-xs">{{.Packages}}</td>
           <td class="text-muted-foreground">{{if .PublishedAt}}{{since .PublishedAt}}{{end}}</td>
           <td>{{if .URL}}<a href="{{.URL}}" target="_blank" rel="noopener" class="btn-sm-ghost"
               aria-label="View advisory" data-tooltip="View advisory"><i data-lucide="external-link"></i></a>{{end}}</td>
@@ -680,12 +753,12 @@
       <tbody>
       {{range .Dependents}}
         <tr>
-          <td class="whitespace-normal font-medium">{{.Name}}</td>
+          <td class="font-medium">{{.Name}}</td>
           <td><span class="badge-outline">{{.Ecosystem}}</span></td>
           <td class="text-muted-foreground">{{.LatestVersion}}</td>
           <td class="text-muted-foreground">{{bignum .Downloads}}</td>
           <td class="text-muted-foreground">{{bignum .DependentRepos}} repos</td>
-          <td>{{if .RepositoryURL}}{{$rid := lookup $.KnownURLs .RepositoryURL}}{{if $rid}}<a href="/repositories/{{$rid}}" class="btn-sm-ghost" aria-label="View repository" data-tooltip="View repository"><i data-lucide="external-link"></i></a>{{else if not $.Sharing}}<form method="post" action="/dependents/{{.ID}}/scan" hx-post="/dependents/{{.ID}}/scan" hx-swap="none"><button type="submit" class="btn-sm-ghost" aria-label="Import repository" data-tooltip="Import repository"><i data-lucide="import"></i></button></form>{{end}}{{end}}</td>
+          <td>{{if .RepositoryURL}}{{$rid := lookup $.KnownURLs .RepositoryURL}}{{if $rid}}<a href="/repositories/{{$rid}}" class="btn-sm-ghost" aria-label="View repository" data-tooltip="View repository"><i data-lucide="external-link"></i></a>{{else if not $.Sharing}}<form method="post" action="/dependents/{{.ID}}/scan" hx-post="/dependents/{{.ID}}/scan" hx-swap="none"><button type="submit" class="btn-sm-ghost" aria-label="Import repository (uses model tokens)" data-model-job data-tooltip="Import repository. Starts a model scan and uses tokens."><i data-lucide="import"></i>{{template "model_job_marker"}}</button></form>{{end}}{{end}}</td>
         </tr>
       {{end}}
       </tbody>
@@ -730,7 +803,7 @@
     {{template "repo_scans.html" .}}
   </div>
 
-  <div role="tabpanel" id="rp15" aria-labelledby="rt15" hidden>
+  <div role="tabpanel" id="rp17" aria-labelledby="rt17" hidden>
     {{template "chat-panel" (dict "Action" (printf "/repositories/%d/conversations" .Repo.ID) "Conversations" .Conversations "Placeholder" "Ask about this repository's code or findings...")}}
   </div>
 
@@ -756,11 +829,13 @@
 {{define "scan-row"}}{{with .S}}
   <tr id="scan-{{.ID}}"{{if $.OOB}} hx-swap-oob="true"{{end}}>
     <td><a href="/scans/{{.ID}}">{{.ID}}</a></td>
-    <td>{{if .SkillName}}{{.SkillName}}{{else}}{{.Kind}}{{end}} {{template "branch-tag" .Ref}}{{if eq .RescanMode "diff"}} <span class="badge-outline text-xs">diff</span>{{end}}</td>
-    <td>{{template "status-badge" (status .Status)}} {{if .MaxTurnsHit}}<span class="badge-outline"><i data-lucide="timer-off"></i> max turns</span>{{end}}{{if .RefusalAuditWarning}} <span class="badge-outline" data-tooltip="The deep-dive reported refused or skipped analysis"><i data-lucide="triangle-alert"></i> analysis incomplete</span>{{end}}</td>
+    <td>{{if .SkillName}}{{.SkillName}}{{else}}{{.Kind}}{{end}} {{template "branch-tag" .Ref}}{{if eq .RescanMode "diff"}} <span class="badge-outline text-xs">diff</span>{{end}} {{template "focus-tag" (focus .)}}
+      {{if .SubPath}}<div class="text-xs text-muted-foreground">Subpath: <code>{{.SubPath}}</code></div>{{end}}
+    </td>
+    <td>{{template "status-badge" (status .Status)}} {{if .MaxTurnsHit}}<span class="badge-outline"><i data-lucide="timer-off"></i> max turns</span>{{end}}{{if .CostCapped}} <span class="badge-outline"><i data-lucide="circle-dollar-sign"></i> cost cap</span>{{end}}{{if .RefusalAuditWarning}} <span class="badge-outline" data-tooltip="The deep-dive reported refused or skipped analysis"><i data-lucide="triangle-alert"></i> analysis incomplete</span>{{end}}</td>
     <td>{{if gt .FindingsCount 0}}{{template "findings-badge" .FindingsCount}}{{end}}</td>
     <td class="text-muted-foreground">{{if .Model}}{{.Model}}{{else}}-{{end}}</td>
-    <td class="text-muted-foreground">{{if gt .CostUSD 0.0}}{{usd .CostUSD}}{{else}}-{{end}}</td>
+    <td class="text-muted-foreground">{{template "scan-cost" .}}</td>
     <td><code>{{short .Commit}}</code></td>
     <td>{{if .StartedAt}}{{since .StartedAt}}{{end}}</td>
     <td>{{if .FinishedAt}}{{dur .Duration}}{{end}}</td>

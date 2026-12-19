@@ -9,11 +9,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
+	"scrutineer/internal/coverage"
 	"scrutineer/internal/db"
+	"scrutineer/internal/db/dbtest"
 	"scrutineer/internal/queue"
 	"scrutineer/internal/repoconfig"
 )
@@ -48,10 +51,7 @@ func TestStageThreatModel(t *testing.T) {
 }
 
 func TestApplySkillResultPersistsProviderImageProvenance(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "provider.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/provider", Name: "provider"}
 	if err := gdb.Create(&repo).Error; err != nil {
 		t.Fatal(err)
@@ -63,6 +63,7 @@ func TestApplySkillResultPersistsProviderImageProvenance(t *testing.T) {
 	w := Worker{DB: gdb}
 	w.applySkillResult(&scan, SkillResult{
 		Backend:           "opencode",
+		BackendVersion:    "1.2.3",
 		Provider:          "kiro",
 		RunnerImage:       "registry.example/kiro:1",
 		RunnerImageDigest: "sha256:abc",
@@ -71,8 +72,32 @@ func TestApplySkillResultPersistsProviderImageProvenance(t *testing.T) {
 	if err := gdb.First(&got, scan.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if got.Provider != "kiro" || got.RunnerImage != "registry.example/kiro:1" || got.RunnerImageDigest != "sha256:abc" {
+	if got.Provider != "kiro" || got.RunnerImage != "registry.example/kiro:1" || got.RunnerImageDigest != "sha256:abc" || got.BackendVersion != "1.2.3" {
 		t.Errorf("persisted provider provenance = %+v", got)
+	}
+}
+
+// A container run replaces the stored version even when it could not read
+// one, and a run without a runner image leaves it alone.
+func TestApplySkillResultBackendVersionFollowsContainerRun(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://example.com/resumed", Name: "resumed"}
+	if err := gdb.Create(&repo).Error; err != nil {
+		t.Fatal(err)
+	}
+	for image, want := range map[string]string{"": "1.0.0", "runner:1": ""} {
+		scan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanRunning, RunnerImage: "runner:1", BackendVersion: "1.0.0"}
+		if err := gdb.Create(&scan).Error; err != nil {
+			t.Fatal(err)
+		}
+		(&Worker{DB: gdb}).applySkillResult(&scan, SkillResult{RunnerImage: image})
+		var got db.Scan
+		if err := gdb.First(&got, scan.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got.BackendVersion != want {
+			t.Errorf("after a run with runner image %q: backend_version = %q, want %q", image, got.BackendVersion, want)
+		}
 	}
 }
 
@@ -96,10 +121,7 @@ func (*embeddedNativeCaptureRunner) SkillDir(workRoot, name string) string {
 }
 
 func TestDoSkill_findingsKind(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "s.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	skill := db.Skill{
@@ -162,10 +184,7 @@ func TestDoSkill_findingsKind(t *testing.T) {
 }
 
 func TestDoSkill_passesSubmoduleOptionFromSkill(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "submodules.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/native", Name: "native"}
 	if err := gdb.Create(&repo).Error; err != nil {
 		t.Fatal(err)
@@ -198,10 +217,10 @@ func TestDoSkill_passesSubmoduleOptionFromSkill(t *testing.T) {
 		PrepareRepoSrcWithOptions: func(
 			_ context.Context,
 			_, _, workRoot string,
-			recurse bool,
+			options RepoSrcOptions,
 			_ func(Event),
 		) (string, error) {
-			recurseSubmodules = recurse
+			recurseSubmodules = options.RecurseSubmodules
 			return "abc", os.MkdirAll(filepath.Join(workRoot, "src"), 0o755)
 		},
 	}
@@ -225,12 +244,129 @@ func TestDoSkill_passesSubmoduleOptionFromSkill(t *testing.T) {
 	}
 }
 
-func TestDoSkillStagesEmbeddedNativeComponentIdentity(t *testing.T) {
-	url := newEmbeddedNativeOrigin(t)
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "embedded-native-components.db"))
+func TestDoSkill_passesFullHistoryOptionFromSkill(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://example.com/hist", Name: "hist"}
+	if err := gdb.Create(&repo).Error; err != nil {
+		t.Fatal(err)
+	}
+	skill := db.Skill{
+		Name: "history", Description: "Mine history", Body: "Run.",
+		OutputFile: "report.json", OutputKind: "freeform", FullHistory: true,
+		Version: 1, Active: true, Source: "test",
+	}
+	if err := gdb.Create(&skill).Error; err != nil {
+		t.Fatal(err)
+	}
+	scan := db.Scan{
+		RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanQueued,
+		Model: "fake", SkillID: &skill.ID,
+	}
+	if err := gdb.Create(&scan).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	var got RepoSrcOptions
+	w := &Worker{
+		DB:      gdb,
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir: t.TempDir(),
+		Runner: fakeRunner{skillRes: SkillResult{
+			Commit: "abc",
+			Report: `{"partial":true,"gaps":["shallow clone: only 1 commit available in history"],"findings":[]}`,
+		}},
+		PrepareRepoSrcWithOptions: func(
+			_ context.Context,
+			_, _, workRoot string,
+			options RepoSrcOptions,
+			_ func(Event),
+		) (string, error) {
+			got = options
+			return "abc", os.MkdirAll(filepath.Join(workRoot, "src"), 0o755)
+		},
+	}
+	body, err := json.Marshal(queue.Payload{ScanID: scan.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := w.wrap(w.doSkill)(context.Background(), body); err != nil {
+		t.Fatal(err)
+	}
+	if !got.FullHistory || got.RecurseSubmodules {
+		t.Errorf("options = %+v, want FullHistory only", got)
+	}
+	var stored db.Scan
+	if err := gdb.First(&stored, scan.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != db.ScanDone || stored.Completeness != coverage.CompletenessPartial {
+		t.Errorf("status %s completeness %q, want done/partial", stored.Status, stored.Completeness)
+	}
+	if !strings.Contains(stored.Coverage, "only 1 commit available") {
+		t.Errorf("coverage = %q, want the history gap as reason", stored.Coverage)
+	}
+}
+
+// The global clone setting applies to skill workspaces even when a skill does
+// not request full history itself. A skill can still opt in on its own.
+func TestDoSkill_globalCloneMode(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		globalFull, skillFull bool
+		wantFull              bool
+	}{
+		{name: "default shallow"},
+		{name: "global full", globalFull: true, wantFull: true},
+		{name: "skill full", skillFull: true, wantFull: true},
+		{name: "both full", globalFull: true, skillFull: true, wantFull: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gdb := dbtest.Open(t)
+			repo := db.Repository{URL: "https://example.com/hist", Name: "hist"}
+			if err := gdb.Create(&repo).Error; err != nil {
+				t.Fatal(err)
+			}
+			skill := db.Skill{
+				Name: "history", Body: "Run.", OutputFile: "report.json",
+				OutputKind: "freeform", FullHistory: tc.skillFull,
+				Version: 1, Active: true, Source: "test",
+			}
+			if err := gdb.Create(&skill).Error; err != nil {
+				t.Fatal(err)
+			}
+			scan := db.Scan{RepositoryID: repo.ID, Kind: JobSkill, Status: db.ScanQueued,
+				Model: "fake", SkillID: &skill.ID}
+			if err := gdb.Create(&scan).Error; err != nil {
+				t.Fatal(err)
+			}
+			var got RepoSrcOptions
+			w := &Worker{
+				DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+				DataDir: t.TempDir(), FullClone: tc.globalFull,
+				Runner: fakeRunner{skillRes: SkillResult{Commit: "abc", Report: `{"ok":true}`}},
+				PrepareRepoSrcWithOptions: func(_ context.Context, _, _, workRoot string,
+					options RepoSrcOptions, _ func(Event)) (string, error) {
+					got = options
+					return "abc", os.MkdirAll(filepath.Join(workRoot, "src"), 0o755)
+				},
+			}
+			body, err := json.Marshal(queue.Payload{ScanID: scan.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.wrap(w.doSkill)(context.Background(), body); err != nil {
+				t.Fatal(err)
+			}
+			if got.FullHistory != tc.wantFull || got.RecurseSubmodules {
+				t.Errorf("options = %+v, want FullHistory=%v without submodules", got, tc.wantFull)
+			}
+		})
+	}
+}
+
+func TestDoSkillStagesEmbeddedNativeComponentIdentity(t *testing.T) {
+	url := newEmbeddedNativeOrigin(t)
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: url, Name: "native"}
 	if err := gdb.Create(&repo).Error; err != nil {
 		t.Fatal(err)
@@ -254,7 +390,7 @@ func TestDoSkillStagesEmbeddedNativeComponentIdentity(t *testing.T) {
 	runner := &embeddedNativeCaptureRunner{}
 	w := &Worker{
 		DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		DataDir: t.TempDir(), Runner: runner,
+		DataDir: shortTempDir(t), Runner: runner,
 	}
 	body, err := json.Marshal(queue.Payload{ScanID: scan.ID})
 	if err != nil {
@@ -279,10 +415,7 @@ func TestDoSkillStagesEmbeddedNativeComponentIdentity(t *testing.T) {
 }
 
 func TestDoSkill_maintainersKind(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "m.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	skill := db.Skill{
@@ -342,10 +475,7 @@ func TestDoSkill_maintainersKind(t *testing.T) {
 }
 
 func TestDoSkill_cloneErrorFlagsRepo(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "ce.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/gone", Name: "gone"}
 	gdb.Create(&repo)
 	skill := db.Skill{
@@ -395,11 +525,56 @@ func TestDoSkill_cloneErrorFlagsRepo(t *testing.T) {
 	}
 }
 
-func TestDoSkill_successClearsCloneError(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "cc.db"))
-	if err != nil {
+func TestDoSkill_missingRefFailsScanWithoutFlaggingRepo(t *testing.T) {
+	gdb := dbtest.Open(t)
+	origin := t.TempDir()
+	url := newRefOrigin(t, origin)
+	testGit(t, origin, "init", "--quiet", "-b", "main")
+	testGit(t, origin, "commit", "--quiet", "--allow-empty", "-m", "init")
+	repo := db.Repository{URL: url, Name: "ref-origin"}
+	gdb.Create(&repo)
+	skill := db.Skill{
+		Name: "metadata", Description: "d", Body: "b",
+		OutputFile: "report.json", OutputKind: "freeform",
+		Version: 1, Active: true, Source: "ui",
+	}
+	gdb.Create(&skill)
+	scan := db.Scan{
+		RepositoryID: repo.ID, Kind: JobSkill, Ref: "ffb6ecf7cc328b85d40f18dfd2faa641245a38bf",
+		Status: db.ScanQueued, Model: "fake", SkillID: &skill.ID,
+	}
+	gdb.Create(&scan)
+
+	w := &Worker{
+		DB:      gdb,
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir: t.TempDir(),
+		Runner:  fakeRunner{},
+	}
+
+	body, _ := json.Marshal(queue.Payload{ScanID: scan.ID})
+	_ = w.wrap(w.doSkill)(context.Background(), body)
+
+	var got db.Scan
+	gdb.First(&got, scan.ID)
+	if got.Status != db.ScanFailed {
+		t.Errorf("status = %s, want failed", got.Status)
+	}
+	if !strings.Contains(got.Error, "ref "+scan.Ref+" not found") {
+		t.Errorf("error should name the missing ref: %q", got.Error)
+	}
+
+	var fresh db.Repository
+	if err := gdb.First(&fresh, repo.ID).Error; err != nil {
 		t.Fatal(err)
 	}
+	if fresh.CloneError != "" {
+		t.Errorf("CloneError = %q, want empty for a missing ref", fresh.CloneError)
+	}
+}
+
+func TestDoSkill_successClearsCloneError(t *testing.T) {
+	gdb := dbtest.Open(t)
 	repo := db.Repository{
 		URL: "https://example.com/back", Name: "back",
 		CloneError: "previously unreachable",
@@ -447,7 +622,11 @@ func TestStageContext_writesRepoFacts(t *testing.T) {
 		DefaultBranch: "main",
 	}
 	scan := &db.Scan{ID: 7, RepositoryID: 3, APIToken: "tok"}
-	if err := stageContext(dir, "", "http://127.0.0.1:8080/api", "", "", scan, repo); err != nil {
+	document, err := buildSkillContext("http://127.0.0.1:8080/api", "", "", scan, repo, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkillContext(dir, "", document); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "context.json"))
@@ -480,7 +659,11 @@ attack_surface: stdin is attacker controlled
 skip: [tests/**]`,
 	}
 	scan := &db.Scan{ID: 7, RepositoryID: 3, APIToken: "tok"}
-	if err := stageContext(dir, "", "http://127.0.0.1:8080/api", "", "", scan, repo); err != nil {
+	document, err := buildSkillContext("http://127.0.0.1:8080/api", "", "", scan, repo, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkillContext(dir, "", document); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "context.json"))
@@ -509,9 +692,11 @@ func TestStageContext_includesReconFocusAreas(t *testing.T) {
 		}},
 		Notes: []string{"Examples excluded."},
 	}
-	if err := stageContextWithInputs(
-		dir, "", "http://127.0.0.1:8080/api", "", "", scan, repo, recon, nil, nil,
-	); err != nil {
+	document, err := buildSkillContext("http://127.0.0.1:8080/api", "", "", scan, repo, recon, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkillContext(dir, "", document); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "context.json"))
@@ -537,7 +722,11 @@ func TestStageContext_includesFocusArea(t *testing.T) {
 		t.Fatal(err)
 	}
 	scan := &db.Scan{ID: 7, RepositoryID: 3, APIToken: "tok", FocusArea: raw}
-	if err := stageContext(dir, "", "http://127.0.0.1:8080/api", "", "", scan, repo); err != nil {
+	document, err := buildSkillContext("http://127.0.0.1:8080/api", "", "", scan, repo, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkillContext(dir, "", document); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "context.json"))
@@ -562,10 +751,7 @@ type reconContextFixture struct {
 
 func newReconContextFixture(t *testing.T) reconContextFixture {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "recon.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/recon", Name: "recon"}
 	if err := gdb.Create(&repo).Error; err != nil {
 		t.Fatal(err)
@@ -756,7 +942,7 @@ func TestStageSkill_mirrorsScriptsToWorkRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm()&0o100 == 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o100 == 0 {
 		t.Errorf("run.sh executable bit lost: %v", info.Mode())
 	}
 }
@@ -830,14 +1016,18 @@ func TestStageSkill_noScriptsDirIsNoop(t *testing.T) {
 }
 
 func TestStageContext_writesToWorkRootAndSkillDir(t *testing.T) {
-	// stageContext owns context.json, so it writes both copies itself: the
+	// writeSkillContext owns context.json, so it writes both copies itself: the
 	// workspace root and the skill directory, where ./context.json must also
 	// resolve. Byte-identical, so the two can never disagree (#499).
 	work := t.TempDir()
 	skillDir := filepath.Join(work, ".claude", "skills", "s")
 	repo := &db.Repository{URL: "https://example.com/r", Name: "r"}
 	scan := &db.Scan{ID: 7, RepositoryID: 1, APIToken: "t"}
-	if err := stageContext(work, skillDir, "http://127.0.0.1:8080/api", "", "", scan, repo); err != nil {
+	document, err := buildSkillContext("http://127.0.0.1:8080/api", "", "", scan, repo, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkillContext(work, skillDir, document); err != nil {
 		t.Fatal(err)
 	}
 	atRoot, err := os.ReadFile(filepath.Join(work, "context.json"))
@@ -866,7 +1056,11 @@ func TestStageContext_emptySkillDirWritesWorkRootOnly(t *testing.T) {
 	work := t.TempDir()
 	repo := &db.Repository{URL: "https://example.com/r", Name: "r"}
 	scan := &db.Scan{ID: 1, RepositoryID: 1, APIToken: "t"}
-	if err := stageContext(work, "", "http://127.0.0.1:8080/api", "", "", scan, repo); err != nil {
+	document, err := buildSkillContext("http://127.0.0.1:8080/api", "", "", scan, repo, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkillContext(work, "", document); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(work, "context.json")); err != nil {
@@ -914,7 +1108,11 @@ func TestStageContext_includesRef(t *testing.T) {
 	dir := t.TempDir()
 	repo := &db.Repository{URL: "https://example.com/x", Name: "x"}
 	scan := &db.Scan{ID: 1, RepositoryID: 1, APIToken: "t", Ref: "2.4.x"}
-	if err := stageContext(dir, "", "http://127.0.0.1:8080/api", "", "", scan, repo); err != nil {
+	document, err := buildSkillContext("http://127.0.0.1:8080/api", "", "", scan, repo, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkillContext(dir, "", document); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "context.json"))
@@ -934,7 +1132,11 @@ func TestStageContext_omitsRefWhenEmpty(t *testing.T) {
 	dir := t.TempDir()
 	repo := &db.Repository{URL: "https://example.com/x", Name: "x"}
 	scan := &db.Scan{ID: 1, RepositoryID: 1, APIToken: "t"}
-	if err := stageContext(dir, "", "http://127.0.0.1:8080/api", "", "", scan, repo); err != nil {
+	document, err := buildSkillContext("http://127.0.0.1:8080/api", "", "", scan, repo, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkillContext(dir, "", document); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "context.json"))
@@ -949,43 +1151,39 @@ func TestStageContext_omitsRefWhenEmpty(t *testing.T) {
 	}
 }
 
-func TestStageContext_includesForkOrg(t *testing.T) {
-	dir := t.TempDir()
-	repo := &db.Repository{URL: "https://github.com/o/r", Name: "r"}
-	scan := &db.Scan{ID: 1, RepositoryID: 1, APIToken: "t"}
-	if err := stageContext(dir, "", "http://127.0.0.1:8080/api", "fork-central", "", scan, repo); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "context.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got skillContext
-	if err := json.Unmarshal(b, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Scrutineer.ForkOrg != "fork-central" {
-		t.Errorf("fork_org = %q, want fork-central", got.Scrutineer.ForkOrg)
-	}
-}
-
-func TestStageContext_includesMetadataDir(t *testing.T) {
-	dir := t.TempDir()
-	repo := &db.Repository{URL: "https://github.com/o/r", Name: "r"}
-	scan := &db.Scan{ID: 1, RepositoryID: 1, APIToken: "t"}
-	if err := stageContext(dir, "", "http://127.0.0.1:8080/api", "", ".ossprey/", scan, repo); err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "context.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got skillContext
-	if err := json.Unmarshal(b, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Scrutineer.MetadataDir != ".ossprey/" {
-		t.Errorf("metadata_dir = %q, want .ossprey/", got.Scrutineer.MetadataDir)
+func TestStageContext_includesWorkerSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, forkOrg, metadataDir string
+	}{
+		{"fork organization", "fork-central", ""},
+		{"metadata directory", "", ".ossprey/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			repo := &db.Repository{URL: "https://github.com/o/r", Name: "r"}
+			scan := &db.Scan{ID: 1, RepositoryID: 1, APIToken: "t"}
+			document, err := buildSkillContext("http://127.0.0.1:8080/api", tc.forkOrg, tc.metadataDir, scan, repo, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writeSkillContext(dir, "", document); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(filepath.Join(dir, "context.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got skillContext
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Scrutineer.ForkOrg != tc.forkOrg {
+				t.Errorf("fork_org = %q, want %q", got.Scrutineer.ForkOrg, tc.forkOrg)
+			}
+			if got.Scrutineer.MetadataDir != tc.metadataDir {
+				t.Errorf("metadata_dir = %q, want %q", got.Scrutineer.MetadataDir, tc.metadataDir)
+			}
+		})
 	}
 }
 
@@ -1073,21 +1271,31 @@ func TestApplyRepositoryPathFilters_layersRepositorySkip(t *testing.T) {
 	assertGone(t, src, "tests/main.go")
 }
 
-func TestApplyFocusAreaPathFilter(t *testing.T) {
+func TestPrepareSkillSourceKeepsFullTreeForFocusArea(t *testing.T) {
 	work := t.TempDir()
 	src := filepath.Join(work, "src")
 	writeFiles(t, src, map[string]string{
-		"lib/xmlparse.c": "x",
-		"lib/xmlrole.c":  "x",
-		"cmd/tool.c":     "x",
-		".git/HEAD":      "ref: refs/heads/main",
+		"Cargo.toml":        "[package]",
+		"build.rs":          "fn main() {}",
+		"src/lib.rs":        "mod parser;",
+		"src/parser/mod.rs": "x",
+		"src/cli/main.rs":   "x",
+		"Cargo.lock":        "x",
+		".git/HEAD":         "ref: refs/heads/main",
 	})
-	area := repoconfig.FocusArea{Name: "XML parser", Paths: []string{"lib/xml*.c"}, Surface: "untrusted XML"}
-	if err := applyFocusAreaPathFilter(work, area, func(Event) {}); err != nil {
+	raw, err := repoconfig.EncodeFocusAreaJSON(repoconfig.FocusArea{Name: "parser", Paths: []string{"src/parser/**"}, Surface: "untrusted input"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	assertExists(t, src, "lib/xmlparse.c", "lib/xmlrole.c", ".git/HEAD")
-	assertGone(t, src, "cmd/tool.c")
+	scan := &db.Scan{FocusArea: raw}
+	if _, err := (&Worker{}).prepareSkillSource(context.Background(), work, scan, &db.Skill{Name: "security-deep-dive"}, func(Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	// The manifest, build script and crate root outside the area stay so the
+	// code still builds; the area narrows the audit through context.json.
+	assertExists(t, src, "Cargo.toml", "build.rs", "src/lib.rs", "src/parser/mod.rs", "src/cli/main.rs", ".git/HEAD")
+	// Builtin skips still apply to focus-area scans.
+	assertGone(t, src, "Cargo.lock")
 }
 
 func TestApplyPathFilters_gitPreserved(t *testing.T) {
@@ -1218,10 +1426,7 @@ func (r *workspaceInspectingRunner) RunSkill(ctx context.Context, sj SkillJob, e
 }
 
 func TestDoSkill_resetsReusedWorkspace(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "s.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	gdb := dbtest.Open(t)
 	repo := db.Repository{URL: "https://example.com/x", Name: "x"}
 	gdb.Create(&repo)
 	skill := db.Skill{

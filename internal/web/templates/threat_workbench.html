@@ -10,16 +10,17 @@
 </p>
 
 <form method="post" action="/repositories/{{.Repo.ID}}/threat-model" class="form mb-6">
-  <textarea name="threat_model" rows="24" spellcheck="false"
+  <label class="label mb-2" for="threat-model-json">Threat model (JSON)</label>
+  <textarea id="threat-model-json" name="threat_model" rows="24" spellcheck="false"
             class="input w-full font-mono text-xs"
             placeholder="No threat-model scan has run yet. Run the threat-model skill to seed this editor, or paste a model here.">{{prettyjson $wb.Model}}</textarea>
   <div class="flex items-center gap-2 mt-2">
     <button type="submit" class="btn-outline">
       <i data-lucide="save"></i> Save
     </button>
-    <button type="submit" class="btn"
+    <button type="submit" class="btn" data-model-job data-tooltip="Starts a model scan and uses tokens."
             formaction="/repositories/{{.Repo.ID}}/threat-model/run">
-      <i data-lucide="play"></i> Save &amp; run deep-dive
+      <i data-lucide="play"></i> Save &amp; run deep-dive {{template "model_job_marker"}}
     </button>
     {{if $wb.HasOverride}}
       <button type="submit" class="btn-outline ml-auto"
@@ -38,7 +39,7 @@
 </form>
 
 {{if $wb.Runs}}
-<h3 class="font-medium mb-2">Recent deep-dive runs</h3>
+<h3 class="text-base font-semibold mb-2">Recent deep-dive runs</h3>
 <table class="table w-full mb-6">
   <thead><tr>
     <th class="w-16">#</th><th class="w-24">Status</th><th class="w-24">Findings</th>
@@ -53,7 +54,7 @@
       <td><code>{{short $r.Commit}}</code></td>
       <td>{{if $r.StartedAt}}{{since $r.StartedAt}}{{end}}</td>
       <td>{{if $r.FinishedAt}}{{dur $r.Duration}}{{end}}</td>
-      <td class="text-muted-foreground">{{if gt $r.CostUSD 0.0}}{{usd $r.CostUSD}}{{end}}</td>
+      <td class="text-muted-foreground">{{template "scan-cost" $r}}</td>
     </tr>
   {{end}}
   </tbody>
@@ -61,7 +62,7 @@
 {{end}}
 
 {{if ge (len $wb.Runs) 2}}
-<h3 class="font-medium mb-2">
+<h3 class="text-base font-semibold mb-2">
   Diff
   <span class="text-xs text-muted-foreground font-normal">
     scan <a class="hover:underline" href="/scans/{{(index $wb.Runs 1).ID}}">#{{(index $wb.Runs 1).ID}}</a>
@@ -80,7 +81,7 @@
 {{else}}
 
 {{with $wb.Diff.NowReported}}
-  <h4 class="text-sm font-medium mt-4 mb-1 flex items-center gap-2">
+  <h4 class="text-sm font-semibold mt-4 mb-1 flex items-center gap-2">
     <i data-lucide="alert-triangle"></i> Now reported <span class="badge-destructive">{{len .}}</span>
   </h4>
   <p class="text-xs text-muted-foreground mb-2">Sinks that were ruled out previously but are findings under the current model.</p>
@@ -88,7 +89,7 @@
 {{end}}
 
 {{with $wb.Diff.NowSuppressed}}
-  <h4 class="text-sm font-medium mt-4 mb-1 flex items-center gap-2">
+  <h4 class="text-sm font-semibold mt-4 mb-1 flex items-center gap-2">
     <i data-lucide="shield-check"></i> Now suppressed <span class="badge-outline">{{len .}}</span>
   </h4>
   <p class="text-xs text-muted-foreground mb-2">Sinks that were findings previously but are ruled out under the current model.</p>
@@ -96,7 +97,7 @@
 {{end}}
 
 {{with $wb.Diff.ReasonChanged}}
-  <h4 class="text-sm font-medium mt-4 mb-1 flex items-center gap-2">
+  <h4 class="text-sm font-semibold mt-4 mb-1 flex items-center gap-2">
     <i data-lucide="diff"></i> Reason changed <span class="badge-outline">{{len .}}</span>
   </h4>
   <p class="text-xs text-muted-foreground mb-2">Ruled out in both runs but with a different disposition label.</p>
@@ -125,8 +126,8 @@
     <tr>
       <td><code class="text-xs break-all">{{.Location}}</code></td>
       <td><span class="badge-outline text-xs">{{.Class}}</span></td>
-      <td class="whitespace-normal text-xs text-muted-foreground">{{.Before}}</td>
-      <td class="whitespace-normal text-xs">{{.After}}</td>
+      <td class="text-xs text-muted-foreground">{{.Before}}</td>
+      <td class="text-xs">{{.After}}</td>
     </tr>
   {{end}}
   </tbody>

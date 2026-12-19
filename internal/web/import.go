@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -20,6 +21,7 @@ import (
 
 	"scrutineer/internal/db"
 	"scrutineer/internal/ingest"
+	"scrutineer/internal/poc"
 )
 
 // importMaxBody caps the upload size. SARIF from large monorepo scans
@@ -152,7 +154,13 @@ func (s *Server) importFallback(w http.ResponseWriter, r *http.Request, body []b
 // ensureImportRepo resolves a repository URL from an import request to a
 // Repository row, creating it on first sight.
 func (s *Server) ensureImportRepo(repoURL string) (db.Repository, error) {
-	return ensureImportRepoWith(s.DB, repoURL)
+	var repo db.Repository
+	err := s.DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		repo, err = ensureImportRepoWith(tx, repoURL)
+		return err
+	})
+	return repo, err
 }
 
 func ensureImportRepoWith(database *gorm.DB, repoURL string) (db.Repository, error) {
@@ -177,11 +185,12 @@ func ensureImportRepoWith(database *gorm.DB, repoURL string) (db.Repository, err
 		Name:    input.Name,
 		Owner:   input.Owner,
 		HTMLURL: DefaultHTMLURL(input.CloneURL),
+		Origin:  db.RepositoryOriginUser,
 	}
 	if input.Owner != "" {
 		repo.FullName = input.Owner + "/" + input.Name
 	}
-	if err := database.Where(db.Repository{URL: input.CloneURL}).FirstOrCreate(&repo).Error; err != nil {
+	if _, _, err := insertRepositoryWithAudit(database, &repo); err != nil {
 		return db.Repository{}, err
 	}
 	return repo, nil
@@ -216,7 +225,11 @@ func (s *Server) importResults(results []ingest.Result, format ingest.Format, re
 	if err != nil {
 		return nil, err
 	}
+	return s.finishImport(imported, revalidate), nil
+}
 
+// finishImport runs after the import transaction commits.
+func (s *Server) finishImport(imported []importedResult, revalidate bool) []map[string]any {
 	out := make([]map[string]any, 0, len(imported))
 	for _, result := range imported {
 		s.enqueueImportedRepoMetadata(context.Background(), result.repo)
@@ -265,7 +278,7 @@ func (s *Server) importResults(results []ingest.Result, format ingest.Format, re
 			"finding_ids":       ids,
 		})
 	}
-	return out, nil
+	return out
 }
 
 func (s *Server) importResultWith(tx *gorm.DB, res ingest.Result, repoOverride string) (importedResult, error) {
@@ -366,12 +379,22 @@ func (s *Server) importFindings(tx *gorm.DB, scan *db.Scan, res ingest.Result) (
 		rels importFindingRelations
 	}
 	var observedIDs []uint
+	observedByCommit := map[string][]uint{}
 	var observedRels []observedRel
 	var history []db.FindingHistory
 	var createdRels []importFindingRelations
+	var observations []db.FindingObservation
 	for i, f := range incoming {
 		if prev, ok := existing[f.Fingerprint]; ok {
+			// Every OSS-CRS candidate lands in the run's one import scan, and a
+			// finding an earlier candidate recorded keeps that candidate's
+			// observation, as it keeps its revision.
+			if prev.LastSeenScanID != scan.ID {
+				f.ID = prev.ID
+				observations = append(observations, importObservation(scan, &f))
+			}
 			observedIDs = append(observedIDs, prev.ID)
+			observedByCommit[f.LastSeenCommit] = append(observedByCommit[f.LastSeenCommit], prev.ID)
 			history = append(history, db.FindingHistory{
 				FindingID: prev.ID,
 				Field:     "observed",
@@ -396,10 +419,11 @@ func (s *Server) importFindings(tx *gorm.DB, scan *db.Scan, res ingest.Result) (
 			if err := attachFindingRelations(tx, created[i].ID, createdRels[i], false); err != nil {
 				return nil, 0, err
 			}
+			observations = append(observations, importObservation(scan, &created[i]))
 		}
 	}
 	if len(observedIDs) > 0 {
-		if err := updateObservedFindings(tx, scan, observedIDs); err != nil {
+		if err := updateObservedFindings(tx, scan, observedByCommit); err != nil {
 			return nil, 0, fmt.Errorf("update observed findings: %w", err)
 		}
 		if err := tx.CreateInBatches(&history, importBatchSize).Error; err != nil {
@@ -414,21 +438,40 @@ func (s *Server) importFindings(tx *gorm.DB, scan *db.Scan, res ingest.Result) (
 			}
 		}
 	}
+	if err := db.RecordFindingObservation(tx, observations...); err != nil {
+		return nil, 0, fmt.Errorf("record finding observations: %w", err)
+	}
 	return created, len(observedIDs), nil
 }
 
-func updateObservedFindings(tx *gorm.DB, scan *db.Scan, observedIDs []uint) error {
-	for start := 0; start < len(observedIDs); start += importBatchSize {
-		end := min(start+importBatchSize, len(observedIDs))
-		err := tx.Model(&db.Finding{}).Where("id IN ?", observedIDs[start:end]).Updates(map[string]any{
-			"last_seen_scan_id":   scan.ID,
-			"last_seen_commit":    scan.Commit,
-			"seen_count":          gorm.Expr("seen_count + 1"),
-			"missed_count":        0,
-			"last_missed_scan_id": 0,
-		}).Error
-		if err != nil {
-			return err
+// importObservation records what the import reported for f at the revision and
+// model f carries, which a bundle or an OSS-CRS candidate can set apart from
+// the import scan's.
+func importObservation(scan *db.Scan, f *db.Finding) db.FindingObservation {
+	obs := db.ObservationFromFinding(scan, f)
+	obs.Commit = f.Commit
+	obs.Model = f.Model
+	return obs
+}
+
+// updateObservedFindings bumps findings an import saw again, keyed by the
+// revision each was seen at, which can differ from the scan's when a candidate
+// carries its own.
+func updateObservedFindings(tx *gorm.DB, scan *db.Scan, byCommit map[string][]uint) error {
+	for _, commit := range slices.Sorted(maps.Keys(byCommit)) {
+		ids := byCommit[commit]
+		for start := 0; start < len(ids); start += importBatchSize {
+			end := min(start+importBatchSize, len(ids))
+			err := tx.Model(&db.Finding{}).Where("id IN ?", ids[start:end]).Updates(map[string]any{
+				"last_seen_scan_id":   scan.ID,
+				"last_seen_commit":    commit,
+				"seen_count":          gorm.Expr("seen_count + 1"),
+				"missed_count":        0,
+				"last_missed_scan_id": 0,
+			}).Error
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -573,6 +616,7 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 			Trace:          appendFixDescription(in.Description, in.SuggestedFix, in.FixCommit),
 			Boundary:       in.Boundary,
 			Validation:     in.Validation,
+			Summary:        in.Summary,
 			PriorArt:       in.PriorArt,
 			Reach:          in.Reach,
 			Rating:         in.Rating,
@@ -590,6 +634,10 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 		f.GHSAID = in.GHSAID
 		f.Mitigation = in.Mitigation
 		f.MitigationSemgrep = in.MitigationSemgrep
+		// A reproducer that breaks the PoC fence rules is dropped, like an invalid CVSS vector.
+		if poc.Validate(in.MinimizedReproducer) == nil {
+			f.MinimizedReproducer = in.MinimizedReproducer
+		}
 		f.BreakingChange = in.BreakingChange
 		f.BreakingChangeRationale = in.BreakingChangeRationale
 		f.DupCheck = in.DupCheck
@@ -601,6 +649,9 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 		// The real upstream fix commit lands in FixCommit; the bundle's legacy
 		// fix_commit (the SuggestedFix base) was already folded into Trace above.
 		f.FixCommit = in.UpstreamFixCommit
+		f.Rule = in.Rule
+		f.Anchor = in.Anchor
+		f.Instance = in.Instance
 		// CVSS scores are derived, never carried: recompute from the vector so a
 		// hand-edited or stale bundle score cannot stick. An empty/invalid
 		// vector yields a zero score, matching syncCVSSScore.
@@ -611,7 +662,7 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 		// Include the sub-path so two findings at the same CWE/location/title
 		// in different monorepo sub-projects do not collide on one fingerprint.
 		// Other formats leave SubPath empty, so their fingerprint is unchanged.
-		f.Fingerprint = db.FingerprintFinding(res.Tool, f.SubPath, f.CWE, f.Location, f.Title)
+		f.Fingerprint = importFingerprint(res.Tool, in)
 		if seen[f.Fingerprint] {
 			continue
 		}
@@ -621,6 +672,10 @@ func buildImportFindings(scan *db.Scan, res ingest.Result) ([]db.Finding, []impo
 		fingerprints = append(fingerprints, f.Fingerprint)
 	}
 	return incoming, relations, fingerprints
+}
+
+func importFingerprint(tool string, in ingest.Finding) string {
+	return db.FingerprintFinding(tool, in.SubPath, in.CWE, in.Location, in.Title)
 }
 
 // importFindingRelations holds the child records an import carries for one
@@ -683,7 +738,7 @@ func existingByFingerprint(tx *gorm.DB, repoID uint, fingerprints []string) (map
 	for start := 0; start < len(fingerprints); start += importBatchSize {
 		end := min(start+importBatchSize, len(fingerprints))
 		var rows []db.Finding
-		err := tx.Select("id", "fingerprint").
+		err := tx.Select("id", "fingerprint", "commit", "last_seen_scan_id").
 			Where("repository_id = ? AND fingerprint IN ?", repoID, fingerprints[start:end]).
 			Order("id").Find(&rows).Error
 		if err != nil {

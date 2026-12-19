@@ -24,7 +24,7 @@ const (
 	vinceAttachmentNone   = "none"
 )
 
-type vinceFindingContext struct {
+type disclosureFindingContext struct {
 	Finding        db.Finding
 	Repository     db.Repository
 	Scan           db.Scan
@@ -32,6 +32,8 @@ type vinceFindingContext struct {
 	References     []db.FindingReference
 	Communications []db.FindingCommunication
 	Notes          []db.FindingNote
+	// SubsumedBy is the finding that currently subsumes this one, or 0.
+	SubsumedBy uint
 }
 
 type vinceAttachmentOption struct {
@@ -62,6 +64,14 @@ type vincePageData struct {
 	AttachmentSHA256      string
 	AttachmentOptions     []vinceAttachmentOption
 	Confirmations         map[string]bool
+	// Prior lists earlier VINCE submissions. SentBefore also covers a VINCE
+	// reference recorded before submissions were kept.
+	Prior      []db.DisclosureSubmission
+	SentBefore bool
+}
+
+func (p vincePageData) title() string {
+	return "Submit to CERT/CC VINCE · " + p.Finding.Title
 }
 
 func (s *Server) findingVINCEPreview(w http.ResponseWriter, r *http.Request) {
@@ -69,11 +79,11 @@ func (s *Server) findingVINCEPreview(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	ctx, ok := s.loadVINCEFinding(w, r)
+	ctx, ok := s.loadDisclosureFinding(w, r)
 	if !ok {
 		return
 	}
-	if err := vinceEligibility(ctx.Finding, ctx.Notes, ctx.References); err != nil {
+	if err := vinceEligibility(ctx.Finding, ctx.SubsumedBy); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -86,7 +96,7 @@ func (s *Server) findingVINCEPreview(w http.ResponseWriter, r *http.Request) {
 	report := s.mapVINCEReport(ctx, packageID, selectedRefs)
 	page := s.vincePage(ctx, report, packageID, selectedRefs, vinceAttachmentBundle,
 		time.Now().UTC(), nil, nil)
-	s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page})
+	s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page, pageTitleKey: page.title()})
 }
 
 func (s *Server) findingVINCESubmit(w http.ResponseWriter, r *http.Request) {
@@ -105,11 +115,11 @@ func (s *Server) findingVINCESubmit(w http.ResponseWriter, r *http.Request) {
 	s.vinceSubmitMu.Lock()
 	defer s.vinceSubmitMu.Unlock()
 
-	ctx, ok := s.loadVINCEFinding(w, r)
+	ctx, ok := s.loadDisclosureFinding(w, r)
 	if !ok {
 		return
 	}
-	if err := vinceEligibility(ctx.Finding, ctx.Notes, ctx.References); err != nil {
+	if err := vinceEligibility(ctx.Finding, ctx.SubsumedBy); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
@@ -135,12 +145,20 @@ func (s *Server) findingVINCESubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	attachment := s.vinceFormAttachment(r, ctx, attachmentChoice, fieldErrors)
+	prior, err := db.FindingDisclosureSubmissions(s.DB, ctx.Finding.ID, db.DisclosureChannelVINCE)
+	if err != nil {
+		http.Error(w, "could not load VINCE submissions", http.StatusInternalServerError)
+		return
+	}
+	if err := disclosureResendError(r, len(prior) > 0 || slices.ContainsFunc(ctx.References, vinceReference), "VINCE"); err != nil {
+		addVINCEError(fieldErrors, "resend", err.Error())
+	}
 
 	if len(fieldErrors) > 0 {
 		page := s.vincePage(ctx, report, packageID, selectedRefs, attachmentChoice,
 			time.Now().UTC(), fieldErrors, confirmations)
 		w.WriteHeader(http.StatusUnprocessableEntity)
-		s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page})
+		s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page, pageTitleKey: page.title()})
 		return
 	}
 
@@ -159,7 +177,7 @@ func (s *Server) findingVINCESubmit(w http.ResponseWriter, r *http.Request) {
 		page.Error = "A federation peer already holds this finding: " + claims +
 			". Coordinate through that contact, then submit again to send it anyway."
 		w.WriteHeader(http.StatusConflict)
-		s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page})
+		s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page, pageTitleKey: page.title()})
 		return
 	}
 
@@ -183,12 +201,21 @@ func (s *Server) findingVINCESubmit(w http.ResponseWriter, r *http.Request) {
 				ambiguous = true
 			}
 		}
+		if ambiguous {
+			recipient, _ := s.VINCE.Endpoint()
+			if err := s.DB.Create(&db.DisclosureSubmission{
+				FindingID: ctx.Finding.ID, Channel: db.DisclosureChannelVINCE, Endpoint: recipient,
+				Status: "uncertain", LastError: message, Actor: "analyst", Request: vinceRequest(report, attachment),
+			}).Error; err != nil {
+				s.Log.Error("record uncertain VINCE submission", "finding", ctx.Finding.ID, "err", err)
+			}
+		}
 		page := s.vincePage(ctx, report, packageID, selectedRefs, attachmentChoice,
 			time.Now().UTC(), fieldErrors, confirmations)
 		page.Error = message
 		page.Ambiguous = ambiguous
 		w.WriteHeader(status)
-		s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page})
+		s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page, pageTitleKey: page.title()})
 		return
 	}
 
@@ -197,13 +224,13 @@ func (s *Server) findingVINCESubmit(w http.ResponseWriter, r *http.Request) {
 	if attachment != nil {
 		attachmentName = attachment.Name
 	}
-	if err := s.persistVINCESubmission(ctx.Finding.ID, vrfID, reportsURL, attachmentName); err != nil {
+	if err := s.persistVINCESubmission(ctx.Finding, vrfID, reportsURL, attachmentName, report, attachment); err != nil {
 		page := s.vincePage(ctx, report, packageID, selectedRefs, attachmentChoice,
 			time.Now().UTC(), nil, confirmations)
 		page.Error = "VINCE returned " + vrfID + " but Scrutineer could not save the result. Record the ID and reconcile it manually. Do not submit the report again."
 		page.ReconciliationVRFID = vrfID
 		w.WriteHeader(http.StatusInternalServerError)
-		s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page})
+		s.render(w, r, "finding_vince.html", map[string]any{"VINCE": page, pageTitleKey: page.title()})
 		return
 	}
 
@@ -216,8 +243,8 @@ func (s *Server) findingVINCESubmit(w http.ResponseWriter, r *http.Request) {
 	s.redirect(w, r, fmt.Sprintf("/findings/%d", ctx.Finding.ID))
 }
 
-func (s *Server) loadVINCEFinding(w http.ResponseWriter, r *http.Request) (vinceFindingContext, bool) {
-	var out vinceFindingContext
+func (s *Server) loadDisclosureFinding(w http.ResponseWriter, r *http.Request) (disclosureFindingContext, bool) {
+	var out disclosureFindingContext
 	id, err := strconv.Atoi(r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
@@ -250,32 +277,30 @@ func (s *Server) loadVINCEFinding(w http.ResponseWriter, r *http.Request) (vince
 			return out, false
 		}
 	}
+	if out.SubsumedBy, err = db.SubsumingParent(s.DB, out.Finding, out.Notes); err != nil {
+		http.Error(w, "could not load finding relations", http.StatusInternalServerError)
+		return out, false
+	}
 	return out, true
 }
 
-func vinceEligibility(f db.Finding, notes []db.FindingNote, refs []db.FindingReference) error {
+// vinceEligibility takes subsumedBy from db.SubsumingParent.
+func vinceEligibility(f db.Finding, subsumedBy uint) error {
 	if db.FindingDisclosureBlocked(f) {
 		return db.ErrFindingNonViable
 	}
 	if strings.TrimSpace(f.DisclosureDraft) == "" {
 		return fmt.Errorf("a reviewed disclosure draft is required before VINCE submission")
 	}
+	// A reported finding can still go to another recipient.
 	switch f.Status {
-	case db.FindingReported, db.FindingAcknowledged, db.FindingFixed, db.FindingPublished:
-		return fmt.Errorf("finding status %q has already reached or passed reported", f.Status)
-	case db.FindingRejected, db.FindingDuplicate:
+	case db.FindingFixed, db.FindingPublished:
+		return fmt.Errorf("finding status %q has already been fixed or published", f.Status)
+	case db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity:
 		return fmt.Errorf("finding status %q cannot be submitted", f.Status)
 	}
-	for _, note := range notes {
-		firstLine, _, _ := strings.Cut(note.Body, "\n")
-		if strings.HasPrefix(strings.TrimSpace(firstLine), "finding-dedup: subsumed by finding #") {
-			return fmt.Errorf("this finding is subsumed by another finding")
-		}
-	}
-	for _, ref := range refs {
-		if vinceReference(ref) {
-			return fmt.Errorf("finding already has a VINCE reference")
-		}
+	if subsumedBy != 0 {
+		return fmt.Errorf("this finding is subsumed by finding #%d; submit that finding instead", subsumedBy)
 	}
 	return nil
 }
@@ -289,7 +314,7 @@ func vinceReference(ref db.FindingReference) bool {
 	return false
 }
 
-func vinceSelections(values url.Values, ctx vinceFindingContext) (uint, map[uint]bool, error) {
+func vinceSelections(values url.Values, ctx disclosureFindingContext) (uint, map[uint]bool, error) {
 	var packageID uint
 	if raw := strings.TrimSpace(values.Get("package_id")); raw != "" {
 		id, err := strconv.ParseUint(raw, 10, 64)
@@ -317,7 +342,7 @@ func vinceSelections(values url.Values, ctx vinceFindingContext) (uint, map[uint
 	return packageID, selected, nil
 }
 
-func (s *Server) mapVINCEReport(ctx vinceFindingContext, packageID uint, selectedRefs map[uint]bool) vince.Report {
+func (s *Server) mapVINCEReport(ctx disclosureFindingContext, packageID uint, selectedRefs map[uint]bool) vince.Report {
 	productName := firstNonEmpty(ctx.Repository.Name, ctx.Repository.FullName, ctx.Repository.URL)
 	if packageID != 0 {
 		for _, pkg := range ctx.Packages {
@@ -507,7 +532,7 @@ func addVINCEError(errs vince.ValidationErrors, field, message string) {
 }
 
 func (s *Server) vincePage(
-	ctx vinceFindingContext,
+	ctx disclosureFindingContext,
 	report vince.Report,
 	packageID uint,
 	selectedRefs map[uint]bool,
@@ -527,6 +552,7 @@ func (s *Server) vincePage(
 	}
 	recipient, _ := s.VINCE.Endpoint()
 	reportsURL, _ := s.VINCE.ReportsURL()
+	prior, _ := db.FindingDisclosureSubmissions(s.DB, ctx.Finding.ID, db.DisclosureChannelVINCE)
 	attachmentChoices := []string{vinceAttachmentBundle, vinceAttachmentReport, vinceAttachmentNone}
 	options := make([]vinceAttachmentOption, 0, len(attachmentChoices))
 	var selectedAttachment *vince.Attachment
@@ -575,11 +601,13 @@ func (s *Server) vincePage(
 		AttachmentSHA256:      hash,
 		AttachmentOptions:     options,
 		Confirmations:         confirmations,
+		Prior:                 prior,
+		SentBefore:            len(prior) > 0 || slices.ContainsFunc(ctx.References, vinceReference),
 	}
 }
 
 func (s *Server) vinceAttachment(
-	ctx vinceFindingContext,
+	ctx disclosureFindingContext,
 	choice string,
 	generatedAt time.Time,
 ) (*vince.Attachment, []string, error) {
@@ -622,7 +650,7 @@ func (s *Server) vinceAttachment(
 // the preview, or a selection that changed to none while a preview hash was
 // still posted. A returned attachment is only safe to send when fieldErrors
 // came back empty.
-func (s *Server) vinceFormAttachment(r *http.Request, ctx vinceFindingContext, choice string, fieldErrors vince.ValidationErrors) *vince.Attachment {
+func (s *Server) vinceFormAttachment(r *http.Request, ctx disclosureFindingContext, choice string, fieldErrors vince.ValidationErrors) *vince.Attachment {
 	generatedAt, err := time.Parse(time.RFC3339Nano, r.FormValue("attachment_generated_at"))
 	if err != nil {
 		addVINCEError(fieldErrors, "user_file", "attachment preview expired; review it again")
@@ -656,26 +684,34 @@ func attachmentHash(attachment *vince.Attachment) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (s *Server) persistVINCESubmission(findingID uint, vrfID, reportsURL, attachmentName string) error {
-	return db.FindingWriteTransaction(s.DB, findingID, func(tx *gorm.DB) error {
-		var refs []db.FindingReference
-		if err := tx.Where("finding_id = ?", findingID).Find(&refs).Error; err != nil {
-			return err
-		}
-		for _, ref := range refs {
-			if vinceReference(ref) {
-				return fmt.Errorf("finding already has a VINCE reference")
-			}
-		}
-		if _, err := db.AddFindingReference(tx, findingID, reportsURL, "vince,coordinator",
-			"CERT/CC VINCE report "+vrfID); err != nil {
-			return err
-		}
-		body := "Submitted vulnerability report " + vrfID + " to CERT/CC VINCE.\nAttachment: " + attachmentName
-		if _, err := db.AddFindingCommunication(tx, findingID, "vince", "outbound",
-			"CERT/CC", body, "", time.Now()); err != nil {
-			return err
-		}
-		return db.WriteFindingField(tx, findingID, "status", string(db.FindingReported), db.SourceSystem, "vince")
+// persistVINCESubmission records the submission, with the report and
+// attachment as sent, in one transaction with the disclosure.vince_submitted
+// event. The event keeps whether a file was attached but never its name.
+func (s *Server) persistVINCESubmission(finding db.Finding, vrfID, reportsURL, attachmentName string, report vince.Report, attachment *vince.Attachment) error {
+	recipient, _ := s.VINCE.Endpoint()
+	submission := db.DisclosureSubmission{
+		FindingID: finding.ID, Channel: db.DisclosureChannelVINCE, Endpoint: recipient,
+		ExternalID: vrfID, URL: reportsURL, Status: "submitted", Actor: "analyst",
+		Request: vinceRequest(report, attachment),
+	}
+	return db.RecordDisclosureSubmission(s.DB, &submission, db.DisclosureOutreach{
+		ReferenceURL: reportsURL, ReferenceTags: "vince,coordinator", ReferenceSummary: "CERT/CC VINCE report " + vrfID,
+		CommunicationChannel: db.DisclosureChannelVINCE,
+		CommunicationActor:   "CERT/CC",
+		CommunicationBody:    "Submitted vulnerability report " + vrfID + " to CERT/CC VINCE.\nAttachment: " + attachmentName,
+		AuditKind:            db.AuditEventDisclosureVINCESubmitted, AuditSource: db.SourceAnalyst,
+		AuditPayload: map[string]any{
+			"repository_id": finding.RepositoryID,
+			"vrf_id":        vrfID,
+			"attachment":    attachment != nil,
+		},
 	})
+}
+
+// vinceRequest records the report fields and attachment bytes as sent.
+func vinceRequest(report vince.Report, attachment *vince.Attachment) string {
+	return disclosureRequest(struct {
+		Report     vince.Report      `json:"report"`
+		Attachment *vince.Attachment `json:"attachment,omitempty"`
+	}{report, attachment})
 }

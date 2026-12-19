@@ -8,6 +8,8 @@ import (
 
 	"scrutineer/internal/coverage"
 	"scrutineer/internal/db"
+	"scrutineer/internal/feedbackpromotion"
+	"scrutineer/internal/reflection"
 )
 
 const materialThreatModelFileThreshold = 10
@@ -46,7 +48,20 @@ func (s *Server) autoUpdateThreatModel(scan *db.Scan) {
 		s.Log.Warn("threat-model update: invalid report", "scan", scan.ID, "err", err)
 		return
 	}
-	if err := s.DB.Model(&db.Repository{}).Where("id = ?", scan.RepositoryID).Update("threat_model", model).Error; err != nil {
+	if err := db.UpdateThreatModel(s.DB, scan.RepositoryID, func(previous string) (string, error) {
+		kept, err := reflection.Preserve(previous, model)
+		if err != nil {
+			return "", err
+		}
+		// Carry over only promotions whose decision is still eligible, so a
+		// reopened or superseded one leaves the stored contract here.
+		eligible, err := db.EligibleFeedbackReviewIDs(s.DB, scan.RepositoryID)
+		if err != nil {
+			return "", err
+		}
+		active := feedbackpromotion.Filter(previous, func(id uint) bool { return eligible[id] })
+		return feedbackpromotion.Preserve(active, kept)
+	}); err != nil {
 		s.markThreatModelUpdate(scan, "skipped_update_error", false, err.Error())
 		s.Log.Warn("threat-model update: save repository model", "scan", scan.ID, "repo", scan.RepositoryID, "err", err)
 		return

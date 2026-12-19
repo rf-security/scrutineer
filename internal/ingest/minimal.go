@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"scrutineer/internal/findingnorm"
 )
 
 // minimalReport is the hand-written ingest shape for findings that came
@@ -38,6 +40,7 @@ type minimalFinding struct {
 	QualityTier  string `json:"quality_tier"`
 	Boundary     string `json:"boundary"`
 	Validation   string `json:"validation"`
+	Summary      string `json:"summary"`
 	PriorArt     string `json:"prior_art"`
 	Reach        string `json:"reach"`
 	Rating       string `json:"rating"`
@@ -58,6 +61,7 @@ type minimalFinding struct {
 	CVSSv4Vector            string `json:"cvss_v4_vector"`
 	Mitigation              string `json:"mitigation"`
 	MitigationSemgrep       string `json:"mitigation_semgrep"`
+	MinimizedReproducer     string `json:"minimized_reproducer"`
 	BreakingChange          string `json:"breaking_change"`
 	BreakingChangeRationale string `json:"breaking_change_rationale"`
 	DupCheck                string `json:"dup_check"`
@@ -69,6 +73,9 @@ type minimalFinding struct {
 	// UpstreamFixCommit is the real upstream fix commit; a new key because the
 	// legacy `fix_commit` above already carries the SuggestedFix base.
 	UpstreamFixCommit string `json:"upstream_fix_commit"`
+	Rule              string `json:"rule"`
+	Anchor            string `json:"anchor"`
+	Instance          string `json:"instance"`
 
 	Notes          []minimalNote          `json:"notes"`
 	Communications []minimalCommunication `json:"communications"`
@@ -132,6 +139,7 @@ func parseMinimal(data []byte) ([]Result, error) {
 			QualityTier:             strings.ToLower(strings.TrimSpace(f.QualityTier)),
 			Boundary:                f.Boundary,
 			Validation:              f.Validation,
+			Summary:                 f.Summary,
 			PriorArt:                f.PriorArt,
 			Reach:                   f.Reach,
 			Rating:                  f.Rating,
@@ -147,6 +155,7 @@ func parseMinimal(data []byte) ([]Result, error) {
 			CVSSv4Vector:            f.CVSSv4Vector,
 			Mitigation:              f.Mitigation,
 			MitigationSemgrep:       f.MitigationSemgrep,
+			MinimizedReproducer:     f.MinimizedReproducer,
 			BreakingChange:          f.BreakingChange,
 			BreakingChangeRationale: f.BreakingChangeRationale,
 			DupCheck:                f.DupCheck,
@@ -156,6 +165,11 @@ func parseMinimal(data []byte) ([]Result, error) {
 			ExploitedInWild:         f.ExploitedInWild,
 			ExploitedInWildEvidence: f.ExploitedInWildEvidence,
 			UpstreamFixCommit:       f.UpstreamFixCommit,
+			// Imported text skips the skill schemas, so the identity gets the
+			// same normalization as a scan's report.
+			Rule:     findingnorm.Rule(f.Rule),
+			Anchor:   findingnorm.Anchor(f.Anchor),
+			Instance: findingnorm.Instance(f.Instance),
 		}
 		// The minimal* wire types mirror their ingest counterparts field-for-
 		// field, so a direct conversion suffices (and breaks the build if the two

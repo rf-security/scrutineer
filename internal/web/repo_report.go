@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"gorm.io/gorm"
 
@@ -134,7 +135,7 @@ func writeReportMetadata(b *strings.Builder, repo *db.Repository) {
 // the repo plus its parsed report JSON (if any).
 func latestDeepDive(gdb *gorm.DB, repoID uint) (*db.Scan, map[string]any) {
 	var scan db.Scan
-	if err := gdb.Where("repository_id = ? AND skill_name = ? AND status = ?",
+	if err := db.ProductionScans(gdb).Where("repository_id = ? AND skill_name = ? AND status = ?",
 		repoID, deepDiveSkillName, db.ScanDone).
 		Order("id desc").First(&scan).Error; err != nil {
 		return nil, nil
@@ -684,10 +685,10 @@ func writeReportDependencies(b *strings.Builder, gdb *gorm.DB, repoID uint) {
 }
 
 func writeReportMaintainers(b *strings.Builder, gdb *gorm.DB, repoID uint) {
-	var rows []db.Maintainer
-	gdb.Joins("JOIN repository_maintainers rm ON rm.maintainer_id = maintainers.id").
-		Where("rm.repository_id = ?", repoID).
-		Order("maintainers.login").Find(&rows)
+	rows, err := db.RepositoryMaintainers(gdb, repoID)
+	if err != nil {
+		return
+	}
 	if len(rows) == 0 {
 		return
 	}
@@ -800,6 +801,25 @@ func shortCommit(c string) string {
 		return c[:n]
 	}
 	return c
+}
+
+const (
+	sha1HexLen   = 40
+	sha256HexLen = 64
+)
+
+// shortRef abbreviates a ref that is a full SHA-1 or SHA-256 commit id and
+// returns branch and tag names unchanged.
+func shortRef(ref string) string {
+	if len(ref) != sha1HexLen && len(ref) != sha256HexLen {
+		return ref
+	}
+	for _, c := range ref {
+		if !unicode.Is(unicode.ASCII_Hex_Digit, c) {
+			return ref
+		}
+	}
+	return shortCommit(ref)
 }
 
 func formatScanDate(s *db.Scan) string {

@@ -10,7 +10,7 @@
 </div>
 
 <p class="text-sm text-muted-foreground mb-6 max-w-3xl">
-  A sample of findings the automation has bucketed as not worth pursuing: low-severity, rejected, or marked by <code>revalidate</code> as false positive, already fixed, or uncertain. Spot-check these to keep the heuristics calibrated. Findings that already have a recorded review drop out of the queue.
+  The most recently updated findings (50 by default) the automation has bucketed as not worth pursuing: low-severity, rejected, or marked by <code>revalidate</code> as false positive, already fixed, or uncertain. Spot-check these to keep the heuristics calibrated. Findings that already have a recorded review drop out of the queue.
 </p>
 
 <section class="grid gap-4 grid-cols-1 md:grid-cols-4 mb-8">
@@ -36,7 +36,7 @@
 
 {{if .Metrics.ByVerdict}}
 <section class="mb-8">
-  <h3 class="text-sm font-medium mb-2">Reviews by verdict</h3>
+  <h3 class="text-base font-semibold mb-2">Reviews by verdict</h3>
   <ul class="grid gap-1 text-sm">
     {{range $verdict := .VerdictLabels}}
       {{$count := index $.Metrics.ByVerdict $verdict}}
@@ -47,7 +47,7 @@
 {{end}}
 
 <section>
-  <h3 class="text-sm font-medium mb-3">Queue ({{len .Queue}})</h3>
+  <h3 class="text-base font-semibold mb-3">Queue <span class="text-muted-foreground text-xs font-normal">({{len .Queue}})</span></h3>
   {{if .Queue}}
     <table class="w-full text-sm">
       <thead>

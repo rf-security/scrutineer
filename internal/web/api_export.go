@@ -43,6 +43,18 @@ func (s *Server) exportHandler() http.Handler {
 	mux.HandleFunc("GET /audit/queue", s.apiAuditQueue)
 	mux.HandleFunc("GET /audit/metrics", s.apiAuditMetrics)
 	mux.HandleFunc("GET /audit/queue-depth", s.apiAuditQueueDepth)
+	// UI v2 JSON surface (/api/v1/ui/*). One registrar per work package;
+	// each lists its routes in its own file. Keep in sync with
+	// uiRouteRegistrars in openapi_routes_test.go.
+	// --- ui registrars begin ---
+	s.registerUICoreRoutes(mux)
+	s.registerUIFindingRoutes(mux)
+	s.registerUIFindingActionRoutes(mux)
+	s.registerUIRepositoryRoutes(mux)
+	s.registerUIScanRoutes(mux)
+	s.registerUIInventoryRoutes(mux)
+	s.registerUIInsightRoutes(mux)
+	// --- ui registrars end ---
 	return mux
 }
 
@@ -58,13 +70,14 @@ func (s *Server) apiDeleteRepository(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, errRepositoryDeleteInFlight) {
-			writeAPIError(w, http.StatusConflict, err.Error())
+			s.writeRepoDeleteInFlight(w, repo.ID, err)
 			return
 		}
 		writeAPIError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.removeRepositoryArtifacts(deleted)
+	s.publishRepository(repo.ID, uiChangeDeleted)
 	w.WriteHeader(http.StatusNoContent)
 }
 

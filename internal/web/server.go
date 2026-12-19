@@ -4033,6 +4033,8 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 		of := c.OfScanID
 		scan.CandidateExperiment, scan.CandidateOfScanID, scan.CandidateConfigSHA256 = c.Experiment, &of, c.ConfigSHA256
 	}
+	lane, _ := scanLaneFromContext(ctx)
+	scan.Lane = lane.String()
 	if err := s.validateExploratoryEnqueue(&scan, &sk); err != nil {
 		return 0, err
 	}
@@ -4065,7 +4067,7 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 	if opts.FindingID != nil {
 		prio = worker.PrioFinding
 	}
-	if err := s.Queue.Enqueue(ctx, kind, scan.ID, prio); err != nil {
+	if err := s.Queue.EnqueueLane(ctx, lane, kind, scan.ID, prio); err != nil {
 		return 0, s.scanEnqueueFailure(scan, err, opts.AuditRetry)
 	}
 	if opts.Candidate == nil {

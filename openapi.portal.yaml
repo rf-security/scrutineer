@@ -1974,6 +1974,7 @@ components:
         - log_bytes
         - report_bytes
         - prompt_bytes
+        - lane
       properties:
         id:
           type: integer
@@ -2101,6 +2102,10 @@ components:
         prompt_bytes:
           type: integer
           format: int64
+        lane:
+          type: string
+          enum: [general, reserved]
+          description: Queue lane. `reserved` scans were launched by hand from UI v2 and run on the reserved_concurrency slots on top of `concurrency`.
     ScanStats:
       type: object
       required:

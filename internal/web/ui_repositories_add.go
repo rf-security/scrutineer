@@ -277,7 +277,7 @@ func (s *Server) uiInvestigationCreate(w http.ResponseWriter, r *http.Request) {
 	if !uiDecodeBodyLimit(w, r, &body, importMaxBody) {
 		return
 	}
-	scanID, repoID, status, err := s.startInvestigation(r.Context(), body.URL, body.Ref, body.Report)
+	scanID, repoID, status, err := s.startInvestigation(withReservedLane(r.Context()), body.URL, body.Ref, body.Report)
 	if err != nil {
 		writeUIError(w, status, "", err.Error(), nil)
 		return

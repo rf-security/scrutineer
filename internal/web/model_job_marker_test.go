@@ -62,6 +62,7 @@ var saveOnlyRoutes = []string{
 	"/repositories/{id}/schedule",
 	"/scans/{id}/cancel",
 	"/scans/pause-queued",
+	"/scans/cancel-queued",
 	"/repositories/{id}/ecosystems/refresh",
 }
 

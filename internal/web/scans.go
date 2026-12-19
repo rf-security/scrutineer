@@ -618,6 +618,36 @@ func (s *Server) scansPauseQueued(w http.ResponseWriter, r *http.Request) {
 	s.redirect(w, r, "/scans?status=paused")
 }
 
+// scansCancelQueued cancels every queued scan across all repositories, leaving
+// running scans to finish. It is the global, queued-only companion to the
+// per-repo scansCancelAll (which also stops running scans) and the cancel
+// analogue of scansPauseQueued.
+func (s *Server) scansCancelQueued(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	// A guarded bulk UPDATE on status = queued: a scan the worker promotes to
+	// running no longer matches the predicate, so it keeps running. Only rows
+	// this call flipped get an audit event and a cohort settle.
+	changed, err := updateScansWithAudit(s.DB.Where("status = ?", db.ScanQueued),
+		scanStatusUpdates(db.ScanCancelled, worker.CancelledByUser, &now, nil),
+		db.AuditEventScanCancelled, db.ScanQueued, db.ScanCancelled, db.SourceAnalyst)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	ids := make([]uint, 0, len(changed))
+	repos := make(map[uint]bool)
+	for _, scan := range changed {
+		ids = append(ids, scan.ID)
+		if !repos[scan.RepositoryID] {
+			s.publishScanList(scan.RepositoryID)
+			repos[scan.RepositoryID] = true
+		}
+	}
+	s.settleCancelledScanGroups(ids...)
+	setFlash(w, Flash{Category: successKey, Title: fmt.Sprintf("%d queued scans cancelled", len(changed))})
+	s.redirect(w, r, "/scans?status=cancelled")
+}
+
 func scanStatusUpdates(status db.ScanStatus, msg string, finishedAt *time.Time, pausedUntil *time.Time) map[string]any {
 	updates := map[string]any{
 		statusKey:         status,

@@ -8,11 +8,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"scrutineer/internal/db"
 	"scrutineer/internal/db/dbtest"
+	"scrutineer/internal/ossscanner"
 )
 
 const ossRepoURL = "https://github.com/example/project"
@@ -87,6 +89,76 @@ func TestStageOSSScannerOtherSkillStagesNothing(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(work, "oss_scanner")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("oss_scanner dir exists: %v", err)
+	}
+}
+
+func TestStageOSSScannerGuidelinesPerSkill(t *testing.T) {
+	reg := ossFixtureRegistry(t)
+	writeOSSFile(t, reg, "projects/proj/report_guidelines.md", "registry report")
+	writeOSSFile(t, reg, "projects/proj/patch_guidelines.md", "registry patch")
+	for _, tc := range []struct {
+		skill, staged, body string
+		absent              []string
+	}{
+		{"patch", "patch_guidelines.md", "registry patch", []string{"report_guidelines.md", "threat_model.md", "Dockerfile"}},
+		{"disclose", "report_guidelines.md", "registry report", []string{"patch_guidelines.md", "threat_model.md", "Dockerfile"}},
+		{"public-issue", "report_guidelines.md", "registry report", []string{"patch_guidelines.md", "threat_model.md", "Dockerfile"}},
+		{"verify", "Dockerfile", "FROM scratch", []string{"report_guidelines.md", "patch_guidelines.md"}},
+	} {
+		t.Run(tc.skill, func(t *testing.T) {
+			work := t.TempDir()
+			w := ossWorker(reg, nil)
+			var events []Event
+			got := w.stageOSSScanner(t.Context(), work, ossScan(), &db.Skill{Name: tc.skill}, func(e Event) { events = append(events, e) })
+			if got == nil {
+				t.Fatal("nothing staged")
+			}
+			data, err := os.ReadFile(filepath.Join(work, "oss_scanner", tc.staged))
+			if err != nil || string(data) != tc.body {
+				t.Fatalf("staged %s = %q, %v", tc.staged, data, err)
+			}
+			for _, name := range tc.absent {
+				if _, err := os.Stat(filepath.Join(work, "oss_scanner", name)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s staged for %s: %v", name, tc.skill, err)
+				}
+			}
+			if len(events) != 1 || strings.Contains(events[0].Text, "patch guidelines") != (tc.skill == "patch") {
+				t.Fatalf("events = %+v", events)
+			}
+		})
+	}
+	w := ossWorker(reg, nil)
+	if got := w.stageOSSScanner(t.Context(), t.TempDir(), ossScan(), &db.Skill{Name: "patch"}, noEmit); got.PatchGuidelinesFile != "oss_scanner/patch_guidelines.md" || got.ReportGuidelinesFile != "" || got.ThreatModelFile != "" {
+		t.Fatalf("patch context = %+v", got)
+	}
+}
+
+func TestStageOSSScannerSkillWithoutItsFileStagesNothing(t *testing.T) {
+	work := t.TempDir()
+	w := ossWorker(ossFixtureRegistry(t), nil)
+	var events []Event
+	if got := w.stageOSSScanner(t.Context(), work, ossScan(), &db.Skill{Name: "patch"}, func(e Event) { events = append(events, e) }); got != nil {
+		t.Fatalf("staged = %+v", got)
+	}
+	if len(events) != 0 {
+		t.Fatalf("events = %+v", events)
+	}
+	if _, err := os.Stat(filepath.Join(work, "oss_scanner")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oss_scanner dir exists: %v", err)
+	}
+}
+
+func TestStageOSSScannerSkipsOversizeGuidelines(t *testing.T) {
+	work := t.TempDir()
+	writeOSSFile(t, work, "src/.oss-scanner/report_guidelines.md", strings.Repeat("a", ossscanner.MaxGuidelinesBytes+1))
+	w := ossWorker("", nil)
+	var events []Event
+	got := w.stageOSSScanner(t.Context(), work, ossScan(), &db.Skill{Name: "disclose"}, func(e Event) { events = append(events, e) })
+	if got == nil || got.ReportGuidelinesFile != "" {
+		t.Fatalf("staged = %+v", got)
+	}
+	if len(events) == 0 || !strings.Contains(events[0].Text, "skipping .oss-scanner/report_guidelines.md") {
+		t.Fatalf("events = %+v", events)
 	}
 }
 
@@ -263,5 +335,77 @@ func TestThreatModelScanStagesOSSScannerThroughDoSkill(t *testing.T) {
 	runPoCTestJob(t, w, &scan)
 	if !ran {
 		t.Fatalf("runner not invoked, status=%s: %s", scan.Status, scan.Error)
+	}
+}
+
+// A verify scan whose Dockerfile cannot be built still gets the staged copy as
+// guidance. The failure is reported in the scan log and the scan goes on.
+func TestStageOSSScannerVerifyBuildFailureKeepsGuidance(t *testing.T) {
+	work := t.TempDir()
+	w := ossWorker(ossFixtureRegistry(t), nil)
+	w.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	w.DockerfileBuilder = &DockerfileBuilder{Runtime: ContainerRuntime{Bin: runtimePodman, Version: "6.2.0"}}
+	var logged []string
+	emit := func(e Event) { logged = append(logged, e.Text) }
+	doc := skillContext{}
+	w.attachOSSScanner(t.Context(), work, "", ossScan(), &db.Skill{Name: verifySkillName}, &doc, emit)
+	if got := doc.Scrutineer.OSSScanner; got == nil || got.DockerfileFile != "oss_scanner/Dockerfile" {
+		t.Fatalf("staged = %+v, want the Dockerfile as guidance", got)
+	}
+	if !strings.Contains(strings.Join(logged, "\n"), "Dockerfile build failed, verify reads it as guidance") {
+		t.Fatalf("build failure not reported: %q", logged)
+	}
+}
+
+// Only verify builds the Dockerfile. threat-model stages it too but never
+// reaches the builder.
+func TestStageOSSScannerThreatModelDoesNotBuild(t *testing.T) {
+	work := t.TempDir()
+	w := ossWorker(ossFixtureRegistry(t), nil)
+	w.DockerfileBuilder = &DockerfileBuilder{Runtime: ContainerRuntime{Bin: runtimePodman}}
+	var logged []string
+	emit := func(e Event) { logged = append(logged, e.Text) }
+	doc := skillContext{}
+	w.attachOSSScanner(t.Context(), work, "", ossScan(), &db.Skill{Name: threatModelSkillName}, &doc, emit)
+	if doc.Scrutineer.OSSScanner == nil {
+		t.Fatal("nothing staged")
+	}
+	if strings.Contains(strings.Join(logged, "\n"), "Dockerfile build") {
+		t.Fatalf("threat-model reached the builder: %q", logged)
+	}
+}
+
+// The build runs after staging returns, so the registry lock is free while it
+// runs and another scan can stage from the registry.
+func TestOSSScannerBuildRunsAfterRegistryLockIsReleased(t *testing.T) {
+	w := &Worker{DataDir: t.TempDir(), OSSScannerRegistry: "https://example.invalid/registry"}
+	src := filepath.Join(RepoCacheRoot(w.DataDir, w.OSSScannerRegistry), ossScannerCacheDir, "src")
+	writeOSSFile(t, src, "projects/proj/project.yaml", "repo: "+ossRepoURL+"\n")
+	writeOSSFile(t, src, "projects/proj/Dockerfile", "FROM scratch")
+	if err := os.MkdirAll(filepath.Join(src, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.ossScannerFetched.Store(w.OSSScannerRegistry, time.Now())
+	w.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	w.DockerfileBuilder = &DockerfileBuilder{Runtime: ContainerRuntime{Bin: runtimePodman}}
+	mu := w.cacheMutex(w.OSSScannerRegistry)
+	built, lockedDuringBuild := false, false
+	emit := func(e Event) {
+		if strings.Contains(e.Text, "Dockerfile build failed") {
+			built = true
+			if mu.TryLock() {
+				mu.Unlock()
+			} else {
+				lockedDuringBuild = true
+			}
+		}
+	}
+	doc := skillContext{}
+	w.attachOSSScanner(t.Context(), t.TempDir(), "", ossScan(), &db.Skill{Name: verifySkillName}, &doc, emit)
+	if !built {
+		t.Fatal("the Dockerfile build was not attempted")
+	}
+	if lockedDuringBuild {
+		t.Fatal("registry lock held while the Dockerfile build ran")
 	}
 }

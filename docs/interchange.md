@@ -69,7 +69,7 @@ happen to change since they joined, and takes those same records away from a
 member removed. It is written only after every record carries the new set, so
 an interrupted rotation is retried rather than recorded as complete. A
 recipient whose key cannot be rendered as text is refused outright, since its
-removal could not be detected. Only age's own X25519 recipient can render one;
+removal could not be detected. Only age's own X25519 and post-quantum recipients can render one;
 an SSH recipient, which is the documented default, keeps no handle on its key,
 so the key is captured where the recipients file is parsed and carried with the
 recipient. Its canonical `authorized_keys` form, at that: a trailing comment is
@@ -128,9 +128,9 @@ POST /claim-check
 
 Responses:
 
-- `200 {"match": true, "contact": "<federation_contact>"}` -- a non-rejected,
-  non-duplicate finding with that hash exists here; coordinate through the
-  contact before reporting.
+- `200 {"match": true, "contact": "<federation_contact>"}` -- a finding with
+  that hash exists here and is not `rejected`, `duplicate` or `not_security`;
+  coordinate through the contact before reporting.
 - `200 {"match": false}` -- no such finding; a miss reveals nothing else.
 - `400` -- malformed JSON or hash.
 - `404` -- `federation_salt` is not configured, or the method is not POST; a
@@ -342,7 +342,9 @@ sync fast instead of blocking it on a prompt nobody can answer, and under
 the host cannot rewrite a validated feed remote onto a transport (`ext::`,
 which hands git a shell command) that startup never approved.
 
-Like the rest of the web surface, `/claim-check` sits behind the loopback
-Host check (see [threatmodel.md](../threatmodel.md)). Exposing it to peers is
-a deployment decision: front it with a reverse proxy that forwards only
-`POST /claim-check` and sets `Host: 127.0.0.1:8080`.
+Like the rest of the web surface, `/claim-check` sits behind the Host check,
+which accepts loopback and any `allowed_hosts` entry (see
+[threatmodel.md](../threatmodel.md)), so a name listed for the UI also serves
+it without a token. Exposing it to peers is a deployment decision: front it
+with a reverse proxy that forwards only `POST /claim-check` and sets
+`Host: 127.0.0.1:8080`.

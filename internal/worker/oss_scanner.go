@@ -7,6 +7,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"scrutineer/internal/db"
@@ -14,9 +16,7 @@ import (
 )
 
 const (
-	ossScannerDir        = "oss_scanner"
-	ossScannerThreatFile = "threat_model.md"
-	ossScannerDockerfile = "Dockerfile"
+	ossScannerDir = "oss_scanner"
 	// ossScannerRefresh bounds how often the registry clone is fetched, since
 	// every verify scan consults it.
 	ossScannerRefresh = time.Hour
@@ -24,6 +24,48 @@ const (
 	// clone a repository scan of the same URL fetches and resets to its own ref.
 	ossScannerCacheDir = "oss-scanner-registry"
 )
+
+// ossScannerFile is one maintainer file a skill receives from the enrolment.
+type ossScannerFile struct {
+	label  string
+	name   string
+	limit  int64
+	source func(*ossscanner.Enrollment) *ossscanner.Source
+	record func(*skillContextOSSScanner, string)
+}
+
+var (
+	ossScannerThreatModel = ossScannerFile{
+		label: "threat model", name: "threat_model.md", limit: ossscanner.MaxFileBytes,
+		source: func(e *ossscanner.Enrollment) *ossscanner.Source { return e.ThreatModel },
+		record: func(o *skillContextOSSScanner, rel string) { o.ThreatModelFile = rel },
+	}
+	ossScannerDockerfile = ossScannerFile{
+		label: "Dockerfile", name: "Dockerfile", limit: ossscanner.MaxFileBytes,
+		source: func(e *ossscanner.Enrollment) *ossscanner.Source { return e.Dockerfile },
+		record: func(o *skillContextOSSScanner, rel string) { o.DockerfileFile = rel },
+	}
+	ossScannerReportGuidelines = ossScannerFile{
+		label: "report guidelines", name: "report_guidelines.md", limit: ossscanner.MaxGuidelinesBytes,
+		source: func(e *ossscanner.Enrollment) *ossscanner.Source { return e.ReportGuidelines },
+		record: func(o *skillContextOSSScanner, rel string) { o.ReportGuidelinesFile = rel },
+	}
+	ossScannerPatchGuidelines = ossScannerFile{
+		label: "patch guidelines", name: "patch_guidelines.md", limit: ossscanner.MaxGuidelinesBytes,
+		source: func(e *ossscanner.Enrollment) *ossscanner.Source { return e.PatchGuidelines },
+		record: func(o *skillContextOSSScanner, rel string) { o.PatchGuidelinesFile = rel },
+	}
+)
+
+// ossScannerSkillFiles lists the maintainer files each skill is given. Skills
+// not listed never consult the registry.
+var ossScannerSkillFiles = map[string][]ossScannerFile{
+	threatModelSkillName: {ossScannerThreatModel, ossScannerDockerfile},
+	verifySkillName:      {ossScannerThreatModel, ossScannerDockerfile},
+	patchSkillName:       {ossScannerPatchGuidelines},
+	"disclose":           {ossScannerReportGuidelines},
+	"public-issue":       {ossScannerReportGuidelines},
+}
 
 // ossScannerRegistryRoot returns the registry checkout, or "" when the lookup
 // is disabled. The cache clone is read in place, so the caller must keep it
@@ -55,7 +97,7 @@ func (w *Worker) ossScannerRegistryRoot(ctx context.Context, emit func(Event)) (
 	if err = os.MkdirAll(cacheRoot, dirPerm); err != nil {
 		return "", release, err
 	}
-	dir, err := ensureCloneWithOptions(ctx, db.Repository{URL: url}, cacheRoot, false, "", false, emit)
+	dir, err := ensureCloneWithOptions(ctx, db.Repository{URL: url}, cacheRoot, false, "", submoduleOptions{}, emit)
 	if err != nil {
 		return "", release, err
 	}
@@ -76,6 +118,11 @@ func (w *Worker) attachOSSScanner(
 	if err := writeSkillContext(workRoot, skillDir, *document); err != nil {
 		w.ossScannerWarn(emit, "could not record enrolment in context.json", err)
 	}
+	// Runs after stageOSSScanner has released the registry lock, which every
+	// other remote scan that stages maintainer files waits on.
+	if skill.Name == verifySkillName && staged.DockerfileFile != "" {
+		w.buildOSSScannerDockerfile(ctx, workRoot, staged.DockerfileFile, scan, skill, emit)
+	}
 }
 
 func (w *Worker) ossScannerWarn(emit func(Event), what string, err error) {
@@ -86,17 +133,18 @@ func (w *Worker) ossScannerWarn(emit func(Event), what string, err error) {
 }
 
 // stageOSSScanner looks the scanned repository up in the OSS Scanner registry
-// and copies the maintainer threat model and Dockerfile into
-// workRoot/oss_scanner/ for the threat-model and verify skills. It never fails
-// the scan and returns nil when nothing applies. An empty OSSScannerRegistry
-// disables it entirely, including the repository's own .oss-scanner/ files.
+// and copies the maintainer files the skill uses, per ossScannerSkillFiles,
+// into workRoot/oss_scanner/. It never fails the scan and returns nil when
+// none of those files exists. An empty OSSScannerRegistry disables it
+// entirely, including the repository's own .oss-scanner/ files.
 func (w *Worker) stageOSSScanner(
 	ctx context.Context, workRoot string, scan *db.Scan, skill *db.Skill, emit func(Event),
 ) *skillContextOSSScanner {
 	if w.OSSScannerRegistry == "" {
 		return nil
 	}
-	if skill.Name != threatModelSkillName && skill.Name != verifySkillName {
+	files := ossScannerSkillFiles[skill.Name]
+	if len(files) == 0 {
 		return nil
 	}
 	registryRoot := ""
@@ -115,33 +163,121 @@ func (w *Worker) stageOSSScanner(
 		w.ossScannerWarn(emit, "lookup failed", err)
 		return nil
 	}
-	if enrollment == nil {
+	if enrollment == nil || !slices.ContainsFunc(files, func(f ossScannerFile) bool { return f.source(enrollment) != nil }) {
 		return nil
 	}
 	out := &skillContextOSSScanner{Enrollment: *enrollment}
 	if enrollment.Registry {
 		out.RegistryURL = w.OSSScannerRegistry
 	}
-	out.ThreatModelFile = w.copyOSSScannerFile(workRoot, registryRoot, srcRoot, enrollment.ThreatModel, ossScannerThreatFile, emit)
-	out.DockerfileFile = w.copyOSSScannerFile(workRoot, registryRoot, srcRoot, enrollment.Dockerfile, ossScannerDockerfile, emit)
-	emit(Event{Kind: KindText, Text: ossScannerSummary(enrollment)})
+	for _, f := range files {
+		f.record(out, w.copyOSSScannerFile(workRoot, registryRoot, srcRoot, f, enrollment, emit))
+	}
+	emit(Event{Kind: KindText, Text: ossScannerSummary(enrollment, files)})
 	return out
 }
 
+const (
+	// ossScannerBuildShare is the divisor of the remaining scan time a build
+	// may use. The rest is left to verify itself.
+	ossScannerBuildShare = 2
+	// ossScannerBuildMinimum is the shortest build worth starting. With less,
+	// verify reads the Dockerfile as guidance straight away.
+	ossScannerBuildMinimum = 5 * time.Minute
+)
+
+// buildOSSScannerDockerfile builds the staged Dockerfile against the checkout
+// when oss_scanner_build is on. It never fails the scan: on any error verify
+// reads the Dockerfile as guidance, as it does without the build.
+func (w *Worker) buildOSSScannerDockerfile(
+	ctx context.Context, workRoot, rel string, scan *db.Scan, skill *db.Skill, emit func(Event),
+) {
+	if w.DockerfileBuilder == nil {
+		return
+	}
+	ctx, cancel, ok := ossScannerBuildBudget(ctx)
+	if !ok {
+		emit(Event{Kind: KindText, Text: "oss-scanner: too little scan time left to build the Dockerfile; verify reads it as guidance"})
+		return
+	}
+	defer cancel()
+	req, err := ossScannerBuildRequest(workRoot, rel, scan, skill, w.scanScopeHard(scan, skill.OutputKind))
+	if err != nil {
+		w.ossScannerWarn(emit, "could not read the staged Dockerfile for the build", err)
+		return
+	}
+	if _, err := w.DockerfileBuilder.Build(ctx, req, emit); err != nil {
+		w.ossScannerWarn(emit, "Dockerfile build failed, verify reads it as guidance", err)
+	}
+}
+
+// ossScannerBuildBudget caps the build at a share of the scan's remaining
+// time, so a long build cannot leave verify too little to finish. ok is false
+// when that share is below ossScannerBuildMinimum.
+func ossScannerBuildBudget(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	deadline, has := ctx.Deadline()
+	if !has {
+		return ctx, func() {}, true
+	}
+	budget := time.Until(deadline) / ossScannerBuildShare
+	if budget < ossScannerBuildMinimum {
+		return ctx, func() {}, false
+	}
+	bounded, cancel := context.WithTimeout(ctx, budget)
+	return bounded, cancel, true
+}
+
+// ossScannerBuildRequest describes the build of the staged Dockerfile. A local
+// repository's working tree can change under the same commit, so it is built
+// on every scan.
+func ossScannerBuildRequest(workRoot, rel string, scan *db.Scan, skill *db.Skill, hardScope bool) (DockerfileBuildRequest, error) {
+	staged := filepath.Join(workRoot, filepath.FromSlash(rel))
+	dockerfile, err := os.ReadFile(staged)
+	if err != nil {
+		return DockerfileBuildRequest{}, err
+	}
+	return DockerfileBuildRequest{
+		RepositoryID:  scan.RepositoryID,
+		Commit:        scan.Commit,
+		ContextDir:    filepath.Join(workRoot, "src"),
+		DockerfileDir: filepath.Dir(staged),
+		Dockerfile:    dockerfile,
+		Scope:         ossScannerBuildScope(scan, skill, hardScope),
+		Rebuild:       scan.Repository.IsLocal(),
+	}, nil
+}
+
+// ossScannerBuildScope names everything pruned from the checkout before the
+// build, so a changed skip config, skill filter or hard sub_path does not
+// reuse an image built from other files.
+func ossScannerBuildScope(scan *db.Scan, skill *db.Skill, hardScope bool) string {
+	subPath := ""
+	if hardScope {
+		subPath = scan.SubPath
+	}
+	return strings.Join([]string{
+		"sub_path=" + subPath,
+		"scan_config=" + scan.Repository.ScanConfig,
+		"paths=" + skill.Paths,
+		"ignore_paths=" + skill.IgnorePaths,
+	}, "\n")
+}
+
 // copyOSSScannerFile returns the workspace-relative path of the staged copy,
-// or "" when src is nil or the copy failed.
+// or "" when the enrolment has no such file or the copy failed.
 func (w *Worker) copyOSSScannerFile(
-	workRoot, registryRoot, srcRoot string, src *ossscanner.Source, name string, emit func(Event),
+	workRoot, registryRoot, srcRoot string, f ossScannerFile, e *ossscanner.Enrollment, emit func(Event),
 ) string {
+	src := f.source(e)
 	if src == nil {
 		return ""
 	}
-	data, err := ossscanner.ReadSource(registryRoot, srcRoot, src)
+	data, err := ossscanner.ReadSource(registryRoot, srcRoot, src, f.limit)
 	if err != nil {
 		w.ossScannerWarn(emit, "skipping "+src.Path, err)
 		return ""
 	}
-	rel := path.Join(ossScannerDir, name)
+	rel := path.Join(ossScannerDir, f.name)
 	if err := replaceWorkspaceFile(workRoot, filepath.FromSlash(rel), data); err != nil {
 		w.ossScannerWarn(emit, "could not stage "+src.Path, err)
 		return ""
@@ -149,16 +285,15 @@ func (w *Worker) copyOSSScannerFile(
 	return rel
 }
 
-func ossScannerSummary(e *ossscanner.Enrollment) string {
+func ossScannerSummary(e *ossscanner.Enrollment, files []ossScannerFile) string {
 	if !e.Registry {
 		return "oss-scanner: .oss-scanner files found in repository"
 	}
 	msg := fmt.Sprintf("oss-scanner: enrolled as %s (registry)", e.Project)
-	if e.ThreatModel != nil {
-		msg += fmt.Sprintf("; threat model from %s %s", e.ThreatModel.Origin, e.ThreatModel.Path)
-	}
-	if e.Dockerfile != nil {
-		msg += fmt.Sprintf("; Dockerfile from %s %s", e.Dockerfile.Origin, e.Dockerfile.Path)
+	for _, f := range files {
+		if src := f.source(e); src != nil {
+			msg += fmt.Sprintf("; %s from %s %s", f.label, src.Origin, src.Path)
+		}
 	}
 	return msg
 }

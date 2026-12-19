@@ -490,3 +490,55 @@ func TestDoSkill_costCapCoversRefusalAudit(t *testing.T) {
 		})
 	}
 }
+
+// The guard only sees the cost on usage events. Whether the result is priced
+// later (a GPT-6 model from the local table, a Claude model through the CLI's
+// session total) or not at all, the cap cannot act mid-run, so every model
+// gets the same warning.
+func TestCostGuard_warnsOnceOnUnpricedUsage(t *testing.T) {
+	for _, model := range []string{"openrouter/meta/muse-spark-1.3-contributor", modelGPT6SolID} {
+		t.Run(model, func(t *testing.T) {
+			scan := &db.Scan{Model: model}
+			_, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			g := newCostGuard(scan, 1.0, cancel)
+			var texts []string
+			emit := g.wrap(func(e Event) {
+				if e.Kind == KindText {
+					texts = append(texts, e.Text)
+				}
+			})
+
+			emit(Event{Kind: KindUsage})
+			emit(Event{Kind: KindUsage, CostUSD: 0.1, Usage: Usage{InputTokens: 10}})
+			if len(texts) != 0 {
+				t.Fatalf("warned for priced or empty usage: %q", texts)
+			}
+			emit(Event{Kind: KindUsage, Usage: Usage{InputTokens: 10, OutputTokens: 5}})
+			emit(Event{Kind: KindUsage, Usage: Usage{InputTokens: 10}})
+			want := "cost cap: usage events for " + model + " carry no cost, so the cost cap cannot stop this scan mid-run"
+			if len(texts) != 1 || texts[0] != want {
+				t.Fatalf("warnings = %q, want exactly %q", texts, want)
+			}
+			if g.Tripped() {
+				t.Error("an unpriced warning must not trip the cap")
+			}
+		})
+	}
+}
+
+func TestCostGuard_unpricedWarningPrefersEventModel(t *testing.T) {
+	scan := &db.Scan{Model: "configured"}
+	_, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	g := newCostGuard(scan, 1.0, cancel)
+	var text string
+	g.wrap(func(e Event) {
+		if e.Kind == KindText {
+			text = e.Text
+		}
+	})(Event{Kind: KindUsage, Model: "reported", Usage: Usage{OutputTokens: 1}})
+	if !strings.Contains(text, "usage events for reported carry no cost") {
+		t.Fatalf("warning = %q, want the model the event reported", text)
+	}
+}

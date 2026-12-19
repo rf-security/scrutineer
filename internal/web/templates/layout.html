@@ -66,6 +66,7 @@
         <h3 id="nav-insights">Insights</h3>
         <ul>
           <li><a href="/reporting"{{if eq $nav "reporting"}} aria-current="page"{{end}}><i data-lucide="file-chart-column"></i><span>Reporting</span></a></li>
+          <li><a href="/experiments"{{if eq $nav "experiments"}} aria-current="page"{{end}}><i data-lucide="flask-conical"></i><span>Experiments</span></a></li>
           <li><a href="/usage"{{if eq $nav "usage"}} aria-current="page"{{end}}><i data-lucide="coins"></i><span>Usage</span></a></li>
           <li><a href="/benchmark"{{if eq $nav "benchmark"}} aria-current="page"{{end}}><i data-lucide="gauge"></i><span>Benchmark</span></a></li>
         </ul>
@@ -136,8 +137,8 @@
           </a>
           <div class="flex gap-2">
             <button type="button" class="btn-outline" data-close>Cancel</button>
-            <button type="submit" class="btn">
-              <i data-lucide="play"></i> Scan
+            <button type="submit" class="btn" data-model-job data-tooltip="Starts a model scan and uses tokens.">
+              <i data-lucide="play"></i> Scan {{template "model_job_marker"}}
             </button>
           </div>
         </footer>
@@ -154,7 +155,7 @@
       <p id="bulk-add-repo-desc" class="text-sm text-muted-foreground">
         One URL per line. Only <code>https://</code> URLs are accepted.
         Add <code>/tree/&lt;branch&gt;</code> to a URL to scan a specific branch.
-        Duplicates are skipped; each new repo is queued with the default scan set.
+        New repositories are queued with the default scan set. Repeated URLs are skipped.
       </p>
     </header>
     <section>
@@ -166,14 +167,17 @@
           <textarea class="input font-mono text-xs" id="bulk-add-repo-urls" name="urls" rows="10" required
                     placeholder="https://github.com/maragudk/goqite.git&#10;https://github.com/spf13/cobra.git&#10;https://github.com/stretchr/testify.git"></textarea>
         </div>
+        <label class="flex items-center gap-2 text-sm">
+          <input type="checkbox" name="rescan_existing" value="1"> Rescan existing repositories
+        </label>
         <footer class="flex justify-between items-center gap-2">
           <a href="/repositories/new?org=1" data-dialog="org-add-repo" class="btn-sm-ghost">
             <i data-lucide="building-2"></i> Import a whole org
           </a>
           <div class="flex gap-2">
             <button type="button" class="btn-outline" data-close>Cancel</button>
-            <button type="submit" class="btn">
-              <i data-lucide="play"></i> Import
+            <button type="submit" class="btn" data-model-job data-tooltip="Starts a model scan and uses tokens.">
+              <i data-lucide="play"></i> Import {{template "model_job_marker"}}
             </button>
           </div>
         </footer>
@@ -228,29 +232,34 @@
 {{end}}
 
 {{define "findings-badge"}}
-  {{if gt . 0}}<span class="badge-destructive">{{.}}</span>
-  {{else}}<span class="badge-secondary">0</span>{{end}}
+  {{if gt . 0}}<span class="badge-secondary">{{.}}</span>
+  {{else}}<span class="badge-outline">0</span>{{end}}
 {{end}}
 
+{{define "finding-summary"}}<div class="{{.Class}}">{{unmark .Text}}</div>{{end}}
+
+{{define "cwe-cell"}}{{if .}}<span data-tooltip="{{cwename .}}">{{.}}</span>{{with cwecat .}}<div class="text-xs text-muted-foreground">{{.}}</div>{{end}}{{end}}{{end}}
+
 {{define "severity-badge"}}
-  {{if or (eq . "Critical") (eq . "CRITICAL")}}<span class="badge-destructive">Critical</span>
-  {{else if or (eq . "High") (eq . "HIGH")}}<span class="badge-destructive">High</span>
-  {{else if or (eq . "Medium") (eq . "MEDIUM") (eq . "MODERATE")}}<span class="badge-primary">Medium</span>
-  {{else if or (eq . "Low") (eq . "LOW")}}<span class="badge-secondary">Low</span>
-  {{else}}<span class="badge-secondary">{{.}}</span>{{end}}
+  {{if or (eq . "Critical") (eq . "CRITICAL")}}<span class="badge-outline sev-critical">Critical</span>
+  {{else if or (eq . "High") (eq . "HIGH")}}<span class="badge-outline sev-high">High</span>
+  {{else if or (eq . "Medium") (eq . "MEDIUM") (eq . "MODERATE")}}<span class="badge-outline sev-medium">Medium</span>
+  {{else if or (eq . "Low") (eq . "LOW")}}<span class="badge-outline sev-low">Low</span>
+  {{else}}<span class="badge-outline sev-low">{{.}}</span>{{end}}
 {{end}}
 
 {{define "finding-status"}}
   {{if eq . "new"}}<span class="badge-outline">new</span>
   {{else if eq . "enriched"}}<span class="badge-outline">enriched</span>
-  {{else if eq . "triaged"}}<span class="badge-primary">triaged</span>
-  {{else if eq . "ready"}}<span class="badge-primary">ready</span>
-  {{else if eq . "reported"}}<span class="badge-primary">reported</span>
-  {{else if eq . "acknowledged"}}<span class="badge-primary">acknowledged</span>
-  {{else if eq . "fixed"}}<span class="badge-secondary">fixed</span>
-  {{else if eq . "published"}}<span class="badge-secondary">published</span>
-  {{else if eq . "rejected"}}<span class="badge-outline">rejected</span>
-  {{else if eq . "duplicate"}}<span class="badge-outline">duplicate</span>
+  {{else if eq . "triaged"}}<span class="badge-outline status-active">triaged</span>
+  {{else if eq . "ready"}}<span class="badge-outline status-active">ready</span>
+  {{else if eq . "reported"}}<span class="badge-outline status-active">reported</span>
+  {{else if eq . "acknowledged"}}<span class="badge-outline status-active">acknowledged</span>
+  {{else if eq . "fixed"}}<span class="badge-outline status-active"><i data-lucide="check"></i> fixed</span>
+  {{else if eq . "published"}}<span class="badge-outline status-active"><i data-lucide="check"></i> published</span>
+  {{else if eq . "rejected"}}<span class="badge-outline text-muted-foreground">rejected</span>
+  {{else if eq . "duplicate"}}<span class="badge-outline text-muted-foreground">duplicate</span>
+  {{else if eq . "not_security"}}<span class="badge-outline text-muted-foreground">not security</span>
   {{else}}<span class="badge-outline">{{.}}</span>{{end}}
 {{end}}
 
@@ -263,12 +272,12 @@
   {{else if eq (status .Status) "paused"}}
     <form method="post" action="/scans/{{.ID}}/resume" hx-post="/scans/{{.ID}}/resume"
           hx-swap="none">
-      <button type="submit" class="btn-sm-ghost" aria-label="Resume scan" data-tooltip="Resume" data-align="end"><i data-lucide="play"></i></button>
+      <button type="submit" class="btn-sm-ghost" aria-label="Resume scan (uses model tokens)" data-model-job data-tooltip="Resume. Starts a model scan and uses tokens." data-align="end"><i data-lucide="play"></i>{{template "model_job_marker"}}</button>
     </form>
   {{else if and (or (eq (status .Status) "failed") (eq (status .Status) "cancelled") .MaxTurnsHit .CostCapped) .SkillID}}
     <form method="post" action="/scans/{{.ID}}/retry" hx-post="/scans/{{.ID}}/retry"
           hx-swap="none">
-      <button type="submit" class="btn-sm-ghost" aria-label="Retry scan" data-tooltip="Retry" data-align="end"><i data-lucide="refresh-cw"></i></button>
+      <button type="submit" class="btn-sm-ghost" aria-label="Retry scan (uses model tokens)" data-model-job data-tooltip="Retry. Starts a model scan and uses tokens." data-align="end"><i data-lucide="refresh-cw"></i>{{template "model_job_marker"}}</button>
     </form>
   {{end}}
 {{end}}
@@ -298,6 +307,32 @@
   <section><strong>{{.Title}}</strong>{{if .Description}} {{.Description}}{{end}}</section>
 </div>{{end}}
 
+{{define "diff-rescan-confirm-oob"}}<div id="diff-rescan-confirm" hx-swap-oob="outerHTML">{{template "diff-rescan-confirm" .}}</div>{{end}}
+
+{{define "diff-rescan-confirm"}}<div class="alert alert-warning mb-6" role="alert">
+  <i data-lucide="triangle-alert"></i>
+  <section>
+    {{if .Err}}
+    <strong>This diff rescan may cost a full scan.</strong>
+    The diff from the baseline could not be measured ({{.Err}}), so its scans may run as full scans.
+    {{else}}
+    <strong>This diff rescan would cost a full scan.</strong>
+    These scans would run as full scans instead of scanning the diff:
+    <ul class="list-disc ml-5">{{range .Fallbacks}}<li>{{.}}</li>{{end}}</ul>
+    {{end}}
+    <form method="post" action="/repositories/{{.RepoID}}/scan"
+          hx-post="/repositories/{{.RepoID}}/scan" hx-swap="none" class="flex gap-2 mt-2">
+      <input type="hidden" name="rescan_mode" value="diff">
+      <input type="hidden" name="confirm_full" value="1">
+      {{if .Model}}<input type="hidden" name="model" value="{{.Model}}">{{end}}
+      {{if .SubPath}}<input type="hidden" name="sub_path" value="{{.SubPath}}">{{end}}
+      {{if .GroupMax}}<input type="hidden" name="group_max_cost_usd" value="{{.GroupMax}}">{{end}}
+      <button class="btn-outline" type="submit" data-model-job data-tooltip="Starts a model scan and uses tokens."><i data-lucide="git-compare-arrows"></i> Queue diff rescan anyway {{template "model_job_marker"}}</button>
+      <a href="/repositories/{{.RepoID}}" class="btn-ghost">Cancel</a>
+    </form>
+  </section>
+</div>{{end}}
+
 {{define "org-import-confirm-oob"}}<section id="org-import-step" hx-swap-oob="outerHTML">
   {{if gt .Count 0}}
   <div class="alert mb-3" role="status">
@@ -317,8 +352,8 @@
     {{if .IncludeArchived}}<input type="hidden" name="include_archived" value="1">{{end}}
     <footer class="flex justify-end gap-2">
       <button type="button" class="btn-outline" data-close>Cancel</button>
-      <button type="submit" class="btn">
-        <i data-lucide="play"></i> Import {{.Count}} {{if eq .Count 1}}repo{{else}}repos{{end}}
+      <button type="submit" class="btn" data-model-job data-tooltip="Starts a model scan and uses tokens.">
+        <i data-lucide="play"></i> Import {{.Count}} {{if eq .Count 1}}repo{{else}}repos{{end}} {{template "model_job_marker"}}
       </button>
     </footer>
   </form>
@@ -335,7 +370,9 @@
 
 {{define "branch-options"}}{{range .}}<option value="{{.}}"></option>{{end}}{{end}}
 
-{{define "branch-tag"}}{{if .}}<span class="badge-outline"><i data-lucide="git-branch"></i>{{.}}</span>{{end}}{{end}}
+{{define "scan-cost"}}{{if gt .CostUSD 0.0}}{{usd .CostUSD}}{{else if .CostUnpriced}}<span data-tooltip="Tokens were recorded but no price is known for {{if .Model}}{{.Model}}{{else}}this model{{end}}">unpriced</span>{{else}}-{{end}}{{end}}
+
+{{define "branch-tag"}}{{if .}}<span class="badge-outline" title="{{.}}"><i data-lucide="git-branch"></i>{{shortref .}}</span>{{end}}{{end}}
 
 {{define "focus-area"}}
   {{if .Name}}{{template "focus-tag" .}}
@@ -356,7 +393,7 @@
   {{else if eq . "cancelled"}}<span class="badge-outline"><i data-lucide="circle-slash"></i> cancelled</span>
   {{else if eq . "skipped"}}<span class="badge-outline"><i data-lucide="skip-forward"></i> skipped</span>
   {{else if eq . "paused"}}<span class="badge-outline"><i data-lucide="pause"></i> paused</span>
-  {{else if eq . "running"}}<span class="badge-primary"><i data-lucide="loader-circle" class="animate-spin"></i> running</span>
+  {{else if eq . "running"}}<span class="badge-outline status-active"><i data-lucide="loader-circle" class="animate-spin"></i> running</span>
   {{else if eq . "active"}}<span class="badge-secondary"><i data-lucide="circle-check"></i> active</span>
   {{else if eq . "inactive"}}<span class="badge-outline"><i data-lucide="moon"></i> inactive</span>
   {{else}}<span class="badge-outline"><i data-lucide="clock"></i> {{.}}</span>{{end}}

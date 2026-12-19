@@ -9,10 +9,12 @@ import (
 func TestPackageRepositoriesResolvePreset(t *testing.T) {
 	got := PackageRepositories{GitPkgsProxy: "https://pkgs.example.com/"}.Resolve()
 	want := map[string]string{
-		"npm":  "https://pkgs.example.com/npm/",
-		"pypi": "https://pkgs.example.com/pypi/simple/",
-		"go":   "https://pkgs.example.com/go",
-		"pub":  "https://pkgs.example.com/pub",
+		"npm":      "https://pkgs.example.com/npm/",
+		"pypi":     "https://pkgs.example.com/pypi/simple/",
+		"go":       "https://pkgs.example.com/go",
+		"pub":      "https://pkgs.example.com/pub",
+		"rubygems": "https://pkgs.example.com/gem/",
+		"maven":    "https://pkgs.example.com/maven/",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("Resolve = %v, want %v", got, want)
@@ -28,12 +30,24 @@ func TestPackageRepositoriesResolvePreset(t *testing.T) {
 }
 
 func TestPackageRepositoriesResolveExplicitWins(t *testing.T) {
-	got := PackageRepositories{GitPkgsProxy: "https://pkgs.example.com", NPM: "https://npm.example.org/"}.Resolve()
-	if got["npm"] != "https://npm.example.org/" {
-		t.Errorf("npm = %q, explicit value must win", got["npm"])
-	}
-	if got["pypi"] != "https://pkgs.example.com/pypi/simple/" {
-		t.Errorf("pypi = %q, preset must still apply", got["pypi"])
+	for _, tc := range []struct {
+		p    PackageRepositories
+		key  string
+		want string
+	}{
+		{PackageRepositories{GitPkgsProxy: "https://pkgs.example.com", NPM: "https://npm.example.org/"}, "npm", "https://npm.example.org/"},
+		{PackageRepositories{GitPkgsProxy: "https://pkgs.example.com", RubyGems: "https://gems.example.org/"}, "rubygems", "https://gems.example.org/"},
+		{PackageRepositories{GitPkgsProxy: "https://pkgs.example.com", Maven: "https://maven.example.org/"}, "maven", "https://maven.example.org/"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			got := tc.p.Resolve()
+			if got[tc.key] != tc.want {
+				t.Errorf("%s = %q, explicit value must win", tc.key, got[tc.key])
+			}
+			if got["pypi"] != "https://pkgs.example.com/pypi/simple/" {
+				t.Errorf("pypi = %q, preset must still apply", got["pypi"])
+			}
+		})
 	}
 }
 
@@ -90,9 +104,14 @@ func TestValidatePackageRepositories(t *testing.T) {
 		{"relative", PackageRepositories{PyPI: "npm.example.org/simple"}, "package_repositories.pypi: "},
 		{"no host", PackageRepositories{Go: "https:///path"}, "package_repositories.go: "},
 		{"userinfo", PackageRepositories{Pub: "https://user:pw@pub.example.org"}, "credentials are not supported"},
+		{"rubygems http", PackageRepositories{RubyGems: "http://gems.example.org"}, "package_repositories.rubygems: "},
+		{"maven http", PackageRepositories{Maven: "http://maven.example.org"}, "package_repositories.maven: "},
 		{"query", PackageRepositories{Hex: "https://hex.example.org?token=x"}, "package_repositories.hex: "},
 		{"fragment", PackageRepositories{GitPkgsProxy: "https://pkgs.example.com#x"}, "package_repositories.git_pkgs_proxy: "},
 		{"list separator", PackageRepositories{Go: "https://go.example.org/a,direct"}, "package_repositories.go: "},
+		{"quote", PackageRepositories{RubyGems: `https://gems.example.org/a"b/`}, "must not contain quotes"},
+		{"backslash", PackageRepositories{RubyGems: `https://gems.example.org/a\b/`}, "must not contain quotes"},
+		{"whitespace", PackageRepositories{RubyGems: "https://gems.example.org/a b/"}, "package_repositories.rubygems: "},
 		{"localhost", PackageRepositories{NPM: "https://localhost:4873"}, "egress proxy cannot reach"},
 		{"localhost subdomain", PackageRepositories{NPM: "https://npm.localhost"}, "egress proxy cannot reach"},
 		{"host gateway", PackageRepositories{NPM: "https://host.docker.internal"}, "egress proxy cannot reach"},

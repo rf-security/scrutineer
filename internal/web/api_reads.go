@@ -63,10 +63,11 @@ func (s *Server) apiListMaintainers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var rows []db.Maintainer
-	s.DB.Joins("JOIN repository_maintainers rm ON rm.maintainer_id = maintainers.id").
-		Where("rm.repository_id = ?", id).
-		Order("maintainers.login").Find(&rows)
+	rows, err := db.RepositoryMaintainers(s.DB, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "load repository maintainers")
+		return
+	}
 	out := make([]maintainerResponse, 0, len(rows))
 	for _, m := range rows {
 		out = append(out, maintainerResponse{
@@ -310,6 +311,9 @@ func (s *Server) apiListFindings(w http.ResponseWriter, r *http.Request) {
 		}
 		q = s.DB.Where("scan_id IN (?)", scans)
 	}
+	if caller := scanFromRequest(r); caller.IsCandidate() {
+		q = q.Where("scan_id IN (?)", tokenVisibleScans(s.DB.Model(&db.Scan{}).Select("id").Where("repository_id = ?", id), caller))
+	}
 	q = q.Order("id desc")
 	if sev := r.URL.Query().Get("severity"); sev != "" {
 		q = q.Where("severity = ?", sev)
@@ -373,6 +377,7 @@ func (s *Server) apiGetFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	summary := findingSummary(f)
+	summary["summary"] = f.Summary
 	summary["trace"] = f.Trace
 	summary["boundary"] = f.Boundary
 	summary["validation"] = f.Validation
@@ -387,6 +392,20 @@ func (s *Server) apiGetFinding(w http.ResponseWriter, r *http.Request) {
 	summary["exploited_in_wild_evidence"] = f.ExploitedInWildEvidence
 	summary["mitigation"] = f.Mitigation
 	summary["mitigation_semgrep"] = f.MitigationSemgrep
+	summary["minimized_reproducer"] = f.MinimizedReproducer
+	var notes []db.FindingNote
+	if err := s.DB.Where("finding_id = ?", f.ID).Order("created_at desc").Find(&notes).Error; err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "load finding notes")
+		return
+	}
+	subsumedBy, err := db.SubsumingParent(s.DB, f, notes)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "load finding relations")
+		return
+	}
+	if subsumedBy != 0 {
+		summary["subsumed_by"] = subsumedBy
+	}
 	verification, err := db.LatestFindingVerification(s.DB, f.ID)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "load finding verification")
@@ -424,7 +443,7 @@ func (s *Server) apiGetFinding(w http.ResponseWriter, r *http.Request) {
 var findingSummaryColumns = []string{
 	"id", "scan_id", "repository_id", "finding_id", "commit", "sinks", "title", "sub_path",
 	"severity", "severity_caps", "severity_calibration_incomplete", "status", "cwe", "location", "vid", "affected", "reachability",
-	"quality_tier", "cve_id", "ghsa_id", "cvss_vector", "cvss_score", "cvss_v4_vector", "cvss_v4_score",
+	"quality_tier", "rule", "anchor", "instance", "cve_id", "ghsa_id", "cvss_vector", "cvss_score", "cvss_v4_vector", "cvss_v4_score",
 	"fix_version", "fix_commit", "resolution", "assignee", "missed_count",
 	"exploited_in_wild",
 	"dup_check", "novelty", "novelty_checked_commit", "novelty_checked_at",
@@ -451,6 +470,9 @@ func findingSummary(f db.Finding) map[string]any {
 		"affected":                        f.Affected,
 		"reachability":                    f.Reachability,
 		"quality_tier":                    f.QualityTier,
+		"rule":                            f.Rule,
+		"anchor":                          f.Anchor,
+		"instance":                        f.Instance,
 		"cve_id":                          f.CVEID,
 		"ghsa_id":                         f.GHSAID,
 		"cvss_vector":                     f.CVSSVector,

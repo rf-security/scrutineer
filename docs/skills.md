@@ -4,9 +4,15 @@ Every scan scrutineer runs is a [claude-code skill](https://agentskills.io): a d
 
 Adding a scan type is a directory drop. No Go changes are needed unless you want a new typed parser for the output.
 
+## The default pipeline
+
+Adding a repository enqueues `triage`, which classifies its source and selects the skills to run. Metadata and package lookups run alongside security analysis; `recon` finds focus areas that fan out into deep-dive audits after `threat-model` completes. The catalogue below includes both automatically selected and on-demand skills.
+
+Edit `skills/triage/SKILL.md` to change the default selection. Workspace [path filtering](#path-filtering) and [reproduction capture](#the-workspace-at-runtime) apply to individual scans.
+
 ## Bundled skills
 
-These live in `skills/` and are embedded in the Scrutineer executable. At startup the binary materialises them into a content-addressed directory below the data root, preserving the ordinary disk-backed staging path for scripts, references, and schemas without requiring a source checkout. Passing `-skills ./skills` is still supported and overrides same-named bundled skills, which is useful while developing them locally. The `triage` skill is the entry point: when a repository is added scrutineer enqueues `triage`, which classifies the repo with `brief` and enqueues the rest in parallel.
+These live in `skills/` and are embedded in the Scrutineer executable. At startup the binary materialises them into a content-addressed directory below the data root, preserving the ordinary disk-backed staging path for scripts, references, and schemas without requiring a source checkout. Passing `-skills ./skills` is still supported and overrides same-named bundled skills, which is useful while developing them locally.
 
 | Skill | What it does |
 |---|---|
@@ -21,6 +27,7 @@ These live in `skills/` and are embedded in the Scrutineer executable. At startu
 | `sbom` | Generates a CycloneDX SBOM with `git-pkgs sbom`. |
 | `subprojects` | Enumerates monorepo packages and workspaces so deep-dive scans can be scoped to a subpath. |
 | `maintainers` | Identifies who actually maintains the repo and the best contact route for a security report, distinguishing leads from drive-by contributors and bots. |
+| `report-style` | Samples a github.com repository's recent closed issues and merged pull requests, with fenced code blocks collapsed and long bodies cut. It writes a short style file with the layout, length and tone of its reports. `disclose` and `public-issue` shape their drafts to the newest one when the project has no maintainer report guidelines. It covers presentation only. Triage runs it for github.com repositories. A rate-limited or unreachable GitHub API fails the scan. The next triage runs it again unless an earlier run already finished at the same commit, whose result then stands. A non-GitHub host or too few samples finish with an error report. |
 | `posture` | Scores readiness to receive a vulnerability report: SECURITY.md, private vulnerability reporting, prior advisories, scanning workflows. |
 | `compliance` | Audits the repository against the OpenSSF Baseline controls with `darnit`, resolves the controls darnit defers to LLM analysis or could not verify without a forge token, and records the per-control verdicts plus the attained Baseline level on the repository. Run on demand. |
 | `forensics` | Builds a read-only compromise timeline and evidence bundle from local Git history and public forge/archive records. Run on demand after suspected maintainer, account, release, or source-history compromise. |
@@ -29,15 +36,20 @@ These live in `skills/` and are embedded in the Scrutineer executable. At startu
 | `audit-exfil` | Focused static audit for attacker-controlled reads, requests, parsers, or error paths that can disclose files, metadata, secrets, or internal responses. Uses ecosystem-specific reference notes and runs on demand. |
 | `audit-authz` | Focused static audit for insecure direct object references (IDOR), tenant-isolation failures, missing or fail-open guards, privilege escalation, and unverified claims used for authorization. Uses ecosystem and GraphQL reference notes and runs on demand. |
 | `audit-pii` | Focused static audit for real personal or customer-identifying data committed to source or exposed through logs, URLs, telemetry, exports, and responses. Distinguishes concrete exposure from synthetic examples, reserved addresses, and public author metadata; runs on demand. |
-| `audit-memory` | Focused static audit for reachable memory corruption in first-party C, C++, unsafe Rust, native extensions, and FFI boundaries. Requires complete primitive-hit accounting and keeps library, CLI, parser, and foreign-runtime boundaries separate; runs on demand. |
+| `audit-memory` | Focused static audit for reachable memory corruption in first-party C, C++, unsafe Rust, native extensions, and FFI boundaries. Requires complete primitive-hit accounting and keeps library, CLI, parser, and foreign-runtime boundaries separate. Triage selects it through the `embedded-iot`, `file-parser`, `mobile` and `unsafe-rust` modes; otherwise it runs on demand. |
+| `audit-unsafe-rust` | Focused static soundness audit of first-party unsafe Rust, applying the proof-obligation review method from [google/rust-skills](https://github.com/google/rust-skills/tree/main/unsafe_rust_review) (vendored under `references/`, see the skill's `UPSTREAM.md`). Files only safe-API-reachable undefined behavior; missing or weak `# Safety` docs go in the evidence lists, not findings. Triage selects it through the `unsafe-rust` mode; otherwise it runs on demand. |
 | `audit-package-manager` | Audits package manager clients, registries, and proxies against a bundled threat model. Triage selects it from source evidence; findings remain separate from design properties and unresolved assumptions. |
 | `audit-web` | Audits web sessions, browser origins, uploads and workflow state against a bundled threat model informed by the OWASP Application Security Verification Standard (ASVS). Triage selects it from source evidence. |
 | `audit-embedded` | Audits firmware updates, rollback protection, boot chain, provisioning, device credentials, debug interfaces and device communication against a bundled threat model informed by the OWASP IoT Security Verification Standard (ISVS). Triage selects it from source evidence. |
 | `audit-build-tooling` | Audits build systems, task runners and developer tools for workspace trust and auto-execution, configuration precedence, build cache integrity, plugin resolution and secret exposure against a bundled SLSA-informed threat model. Triage selects it from source evidence. |
 | `audit-file-parser` | Audits first-party parsers and file processors for hostile-input resource exhaustion, length and offset handling, archive extraction, format confusion, external references and malformed-input failures against a bundled CWE-referenced threat model. Triage selects it from source evidence. |
+| `audit-mobile` | Audits first-party mobile applications for local data storage, keys, authentication and sessions, network trust, exported components and deep links, WebView bridges and dependency exposure against a bundled threat model informed by the OWASP Mobile Application Security Verification Standard (MASVS). Triage selects it from source evidence. |
+| `audit-crypto` | Audits first-party code that implements or composes cryptography for nonce and key reuse, unauthenticated ciphertext, weak key derivation and randomness, secret-dependent comparison, algorithm downgrade, signature and certificate verification, and post-quantum and hybrid construction errors against a bundled CWE-referenced threat model. Triage selects it from source evidence. |
+| `crypto-inventory` | Inventories each use of cryptography with its purpose, algorithm, providing library and version, and whether that library offers a post-quantum or hybrid alternative, plus formats and configuration that fix an algorithm or key size. Its output is an inventory with a post-quantum status; findings come from `audit-crypto`. Runs on demand. |
 | `cna-match` | Matches the repository to its CVE Numbering Authority so disclosures route to the right contact. |
 | `semgrep` | Runs semgrep with the `p/security-audit` and `p/secrets` rulesets and maps hits into the findings shape. |
 | `bandit` | Runs bandit over the repository's Python and maps its hits into the findings shape, grouped per test id and carrying bandit's confidence level, Common Weakness Enumeration (CWE) id, and rule documentation link. Gated on Python being one of the detected languages. |
+| `betterleaks` | Secret scanning across the available Git history, with raw secret values removed before findings are written |
 | `vuln-scan` | High-recall model-backed static source-code candidate scan adapted from Anthropic's defending-code reference harness. |
 | `zizmor` | Audits GitHub Actions workflows and enriches tool hits with bundled guidance for expression injection, privileged PR contexts, indirect workflows, credentials, runners, and supply-chain trust. |
 | `ingest` | Normalizes an externally-produced security report in an arbitrary format into findings. Runs when `/v1/import` cannot recognise the payload; the raw report is staged at `import/report`. |
@@ -55,6 +67,7 @@ These live in `skills/` and are embedded in the Scrutineer executable. At startu
 | `breaking-change` | Static breaking-change check: reads the finding's suggested-fix diff and the top dependents list, identifies public API surface changes, and records a verdict (`breaking`/`non_breaking`/`unknown`) with a rationale and the list of affected dependents. Read-only; reasons from the diff and dependent metadata. |
 | `release-watch` | After a finding reaches `fixed`, lists the upstream's releases and looks for one that contains `fix_commit` (or whose tag matches `fix_version`). Records the release tag, URL, and timestamp on the finding so the lifecycle visibly ends at a shipped version rather than at the commit landing. The triage skill auto-enqueues this for every `fixed` finding on each repo run. |
 | `disclose` | Drafts a GHSA-shaped advisory (title, description, CVSS, CWEs, references) for one finding, plus suggested recipients for it: the file-level owners of the finding's location from CODEOWNERS, or recent non-bot committers when there is none. When the repository or its owner's `.github` repository defines a custom private vulnerability reporting form (`.github/VULNERABILITY_REPORT.yml`), the description answers that form section by section and leaves its checkboxes for the analyst to tick. |
+| `minimize` | Shrinks one finding's reproduction to the smallest script and input that still trigger the same failure at the same place in three of three attempts. The result is stored beside the original reproduction, which is never changed; a different bug noticed along the way is reported in a note. |
 | `patch` | Proposes a unified diff fixing one finding; a diff that passes the applicability gate is stored on the finding as its suggested fix. |
 | `reattack` | Independently tests one immutable gated patch with at least three distinct root-cause variants and a benign control. Same-class, same-sink bypasses are retained and staged for subsequent patch attempts. |
 | `fork` | Forks the repository into the configured org, enables private vulnerability reporting on the fork, and files each finding as a draft advisory there. Only useful when `-fork-org` is set. |
@@ -138,6 +151,57 @@ source-proven vulnerabilities from intended behavior and evidenced negative
 results. Limits set by the deploying application, memory caps and sandboxing
 are recorded as unresolved assumptions. Its CWE references do not imply
 certification.
+The `mobile` mode selects `audit-mobile` for first-party mobile application
+shells: Android apps, iOS and iPadOS apps and cross-platform apps such as React
+Native, Flutter, Capacitor, Cordova, .NET MAUI or Kotlin Multiplatform with
+native shells. It also selects `audit-memory` when the scoped app includes
+first-party native C, C++ or unsafe Rust that reads untrusted input. A backend
+that only serves a mobile API, a client SDK or library with no app shell,
+release or signing tooling, documentation and keywords alone do not activate
+it. Neither does an example, sample or demo app that exists to exercise a
+library, such as a Flutter plugin's `example/` app. A WebView or JavaScript
+bridge does not add `audit-web` because `audit-mobile` covers it. A monorepo that holds an app and its own backend in
+the scanned scope can activate both this mode and `web-api` while the shared
+audits are still enqueued once. The audit distinguishes source-proven
+vulnerabilities from intended behavior and evidenced negative results.
+Store, operating system and MDM configuration, device integrity, backend
+enforcement outside the checkout and production signing are recorded as
+unresolved assumptions. Its MASVS references do not imply compliance.
+The `cryptography` mode selects `audit-crypto` for first-party code that
+implements a cryptographic primitive, a handshake or secure channel protocol,
+an encryption, token or signature format whose algorithms, nonces and key
+derivation the project chooses itself, its own signature or certificate chain
+verification, or a hybrid of a classical and a post-quantum algorithm. It also
+selects `audit-memory` when that code includes first-party C, C++ or unsafe
+Rust that reads attacker-supplied keys, ciphertexts or signatures. A project
+that opens TLS connections through a library, computes and checks a MAC,
+digest or password with library calls, issues random session identifiers,
+calls a framework's session helper or a platform keystore wrapper, or depends
+on a cryptographic library does not activate it. Package artifact verification
+in a package manager is audited by `audit-package-manager`, the firmware
+update and boot chain by `audit-embedded` and mobile keystore use by
+`audit-mobile`, and a package manager or firmware that implements the
+signature verification itself activates this mode as well. A web application
+that defines its own token encryption can
+activate both this mode and `web-api`. The audit reports mistakes an attacker
+can exploit with a classical computer. The on-demand `crypto-inventory` skill
+records each use of RSA or an elliptic curve and stores its JSON report on the
+scan row with a `status` of `no-cryptography`, `dependency-only`,
+`symmetric-only`, `classical-only`, `partial` or `post-quantum`. Key storage, platform
+randomness, compiled-code timing and deployed algorithm configuration are
+recorded as unresolved assumptions. Its CWE and FIPS references do not imply
+validation.
+The `unsafe-rust` mode selects `audit-unsafe-rust` whenever first-party Rust
+in scope contains unsafe code, whatever kind of software the repository is,
+and adds `audit-memory` only when that code shows FFI evidence (`extern`
+blocks, `#[no_mangle]` / `#[unsafe(no_mangle)]`, or a `-sys` dependency). Triage finds candidates with a `git grep` for the
+`unsafe` keyword in `*.rs` files, excluding `target`, `tests`, `benches`,
+`examples`, `vendor` and `third_party` trees (rechecking any crate that lives
+under `tests`, `benches` or `examples`), then confirms at least one hit is
+real unsafe code rather than a comment, string, test module or lint setting.
+Unsafe code only in vendored crates, submodules or out-of-scope subprojects
+does not activate it. It can match alongside any other mode, and
+`audit-memory` is enqueued at most once.
 
 Add another mode by defining its detection criteria in the triage reference
 and bundling its audit skill and threat model.
@@ -186,10 +250,10 @@ metadata:
 | `metadata.scrutineer.report_on` | `Low` `Medium` `High` `Critical` | Lowest severity that produces a Finding row. Lower-severity hits are recorded on the scan but not surfaced. |
 | `metadata.scrutineer.fail_on` | `Low` `Medium` `High` `Critical` | If any finding meets or exceeds this severity, the scan is marked failed. Useful for CI-style gating. |
 | `metadata.scrutineer.requires_remote` | bool | When `true`, this skill is skipped on local-directory scans (`file://` repos). Set on skills that need a forge URL or remote-only data such as `advisories`, `exposure`, `fork`, `maintainers`, `metadata`, `packages`, `public-issue`, `report-upstream`. Defaults to `false` so new skills run on both remote and local repositories. |
-| `metadata.scrutineer.recurse_submodules` | bool | When `true`, remote scans initialize and update Git submodules recursively at depth 1 before path filtering and skill execution. Submodule failures are best-effort unless the scan context is cancelled. Local-directory scans use the submodule contents already present and never modify the source directory. |
+| `metadata.scrutineer.recurse_submodules` | bool | When `true`, remote scans initialize and update Git submodules recursively at depth 1 before path filtering and skill execution. A submodule that cannot be fetched, or that falls outside the 8-level depth or 256-submodule limits, does not fail the scan; the scan log names it and the reason. Submodules are fetched without the host's git credential helper unless their URL is under a prefix in `submodule_credential_urls` in `scrutineer.yaml`. Local-directory scans use the submodule contents already present and never modify the source directory. |
 | `metadata.scrutineer.full_history` | bool | When `true`, remote scans prepare a full-history clone in a separate cache before the skill runs. The scan continues on the shallow clone if deepening fails or if the full-history workspace exceeds the 2 GiB hardening cap under `--hardened` or `--hardened-runtime-only`. Local-directory scans use whatever history the directory has. |
 | `metadata.scrutineer.requires_profile` | string | Pins the skill to a single registered runner profile (e.g. `php`). The enqueue API returns `400` when the requested profile mismatches; if the operator does not force a profile, the worker fails the scan when auto-detection resolves to a different one. Must name a profile registered in `internal/worker/profile.go` — `default` and the empty string are not valid here (use the absence of the key for "no constraint"). |
-| `metadata.scrutineer.requires` | list of string | Skill names that must each have a completed scan on the repository before this skill dispatches. While a prereq is in flight the worker re-queues the scan with exponential backoff (30s doubling to a 5m cap, 20 attempts) and fails it when the budget runs out; if every run of a prereq has already failed or been cancelled the dependent fails immediately. A prereq that is unregistered, disabled, or was never enqueued for the repository counts as satisfied, so triage's gating decisions don't deadlock dependents. |
+| `metadata.scrutineer.requires` | list of string | Prerequisite skill names. Grouped scans use matching scans in their own group; if none exist for a prerequisite, only queued, running or paused scans elsewhere on the repository block dispatch, and terminal history is ignored. Ungrouped scans use repository-wide history. Within the selected history, a completed scan satisfies the prerequisite; otherwise in-flight scans cause retries, and failed or cancelled attempts cause immediate failure. Retries use exponential backoff (30s doubling to a 5m cap, 20 attempts) and fail when the budget runs out. An unscoped `security-deep-dive` with a matching failed threat-model parent recorded in `fallback_from_scan_id` can proceed past failed prerequisites, but still waits for in-flight prerequisites. Unregistered, disabled or absent prerequisites count as satisfied. |
 | `metadata.scrutineer.poc_field` | `validation` `reproducer` | Report field holding reproduction Markdown: each finding's `validation`, or the top-level `reproducer`. When set, that Markdown must put every PoC file in a closed fence named `language filename=relative/path`; a report that does not goes through the report-repair step. Omit for skills whose evidence is not a reproduction. |
 | `metadata.scrutineer.paths` | list of string | Shell-glob allow-list (`*`, `?`, `**`) of paths the skill sees inside the workspace `src/`. When set, only matching files are exposed and the builtin skip list is bypassed. |
 | `metadata.scrutineer.ignore_paths` | list of string | Shell-glob deny-list applied on top of `paths` (or, by default, the builtin skip list). |
@@ -211,10 +275,39 @@ with a "cost cap" badge, partial coverage and the reason `cost_cap`. Actual
 spend can exceed the cap by one call plus the finalize turn.
 
 The cap does not apply to the codex backend because it emits no usage events,
-so a codex scan always runs to completion. A run whose final result pushes it
-past the cap is not treated as capped since it already finished. Retrying a
-capped scan resumes the saved session with a fresh budget and keeps the same
-cap. Group budgets are not implemented yet.
+so a codex scan always runs to completion. The cap only charges the cost the
+usage events report, so usage events without a cost count as $0, the cap
+cannot stop that scan mid-run and the scan log warns once. A run whose final
+result pushes it past the cap is not treated as capped since it already
+finished. Retrying a capped scan resumes the saved session with a fresh budget
+and keeps the same cap.
+
+Separately, a scan that recorded tokens but still has no cost after its
+results, because the backend reported none and no price table could estimate
+one, shows its cost as "unpriced" rather than "-".
+
+### Group budget
+
+A group of scans can share one cap. Set the "Group cost cap (USD)" field next
+to New scan, Diff rescan or Scan all on the repository page. Every scan in the
+group counts against it, including the focus-area and exploratory scans that
+join the group later and retries. When the group's estimated spend reaches the
+cap, each running scan in it stops like a scan that hit its own cap, finishes
+as done with a "cost cap" badge and partial coverage with the reason
+`group_cost_cap`. A scan that has its own cap too stops at whichever is reached
+first. Queued scans in a group that has already spent its cap are skipped
+without running, with the reason in their error. A sibling that spends the
+rest of the budget before a scan's first model call still stops it. That
+includes a retried or resumed scan, so continuing a capped group needs a new
+launch with a new cap.
+
+The spend estimate is kept in memory by the worker process, so it assumes one
+worker process per database. A finished scan's cost stays in that estimate
+until its final save lands, so a sibling starting in between still counts it.
+When the group's budget or spend cannot be read, the queued scan goes back on
+the queue and tries again 30 seconds later instead of running without the cap.
+Actual spend can exceed the cap by the calls in flight in each running scan
+plus their finalize turns.
 
 ## Runtime capability preflight
 
@@ -269,7 +362,7 @@ Declaring `scrutineer.paths` replaces this skip list entirely: the skill sees on
 |---|---|
 | `freeform` or empty | Raw text on the scan row. No further parsing. |
 | `reflection` | Validated operational notes merged into `Repository.ThreatModel.reflection_notes`, with host-stamped triage, reflection scan, and source commit provenance. Reserved for the `reflect` skill. |
-| `findings` | Parsed into Finding rows with fingerprint dedupe against prior scans. An optional per-finding `dup_check` sentence (the agent's reasoning on why it is distinct from siblings filed under the same `scan_group`) is carried through for the dedup judge. |
+| `findings` | Parsed into Finding rows with fingerprint dedupe against prior scans. An optional per-finding `dup_check` sentence (the agent's reasoning on why it is distinct from siblings filed under the same `scan_group`) is carried through for the dedup judge. An optional per-finding `summary` paragraph, which only the `security-deep-dive` schema accepts, is stored and shown under the title on the finding page. |
 | `repo_metadata` | Repository row fields (description, languages, license, stars, archived). |
 | `repo_overview` | Brief summary stored for other skills to read. |
 | `packages` | Package rows. |
@@ -288,9 +381,11 @@ Declaring `scrutineer.paths` replaces this skip list entirely: the skill sees on
 | `patch` | Suggested-fix diff and base commit on one Finding. |
 | `reattack` | Immutable root-cause re-attack result for one numbered remediation attempt. Only three valid generated variants blocked plus a passing benign control derives `verified_secure`; bypasses and incomplete runs fail closed. |
 | `mitigation` | Mitigation prose and optional semgrep rule on one Finding (`mitigation`, `mitigation_semgrep` columns), with the change recorded in FindingHistory. |
+| `minimize` | Reduced reproduction on one Finding (`minimized_reproducer` column) when the status is `minimized`, all three attempts reproduced and the reduced run's failure class and crash site match the original's, with the change recorded in FindingHistory, plus a Note for every run in the same transaction. A `minimized` report with fewer than three attempts is rejected; one whose failure differs is reported in the Note as a possible separate bug. The finding's `validation` and captured PoC are never changed. |
 | `release_watch` | `release_tag`, `release_url`, `released_at` on one Finding (with history rows), plus a `FindingReference` tagged `upstream-release`. |
 | `threat_model` | Raw on the scan row; rendered on the repository's Threat Model tab. |
 | `exposure` | One CSAF product_status verdict upserted into a `finding_dependents` row keyed by `(finding_id, dependent_id)`. |
+| `report_style` | Raw on the scan row. A report with `transient: true` fails the scan. |
 
 If you need an output shape that is not in this list, see "When you need Go changes" in [development.md](development.md). For most custom skills `freeform` (store the JSON as-is, render it on the scan's Data tab) or `findings` (surface as triaged vulnerabilities) is enough.
 
@@ -308,9 +403,11 @@ When a scan starts, the worker creates `./data/work/scan-{id}/` with:
 
 `./src/` is copied from a per-URL persistent clone under `./data/work/repo-cache/<sha256(url)>/src/` so the second scan of the same repository only fetches the delta. The cache is shallow by default and is deepened on demand when the code browser needs to resolve a historical commit for `/repositories/{id}/blob/{commit}/{path}`. Local (`file://`) repositories skip the cache: `./src/` is a copy of the working tree, and the code browser reads committed content from the local checkout's own history, so edits that were not committed at scan time are not shown there.
 
-The worker then runs `claude -p "Use the {name} skill in this workspace"` with the working directory set to the workspace root. It retains the first successful capture of `./poc/<finding-id>/` with each finding, using the report-local ID such as `F001`. Finish and run the reproduction before publishing the finding, then leave its files unchanged. Captures allow 64 regular files, 1 MiB per file and 2 MiB total; links and unsafe paths are refused. A failed capture produces a warning without discarding the finding or report. Other workspace files are discarded during cleanup. Write intermediate files under `./` rather than `/tmp`; concurrent scans share `/tmp` in the container runner.
+The worker then runs `claude -p "Use the {name} skill in this workspace"` with the working directory set to the workspace root. It retains the first successful capture of `./poc/<finding-id>/` with each finding, using the report-local ID such as `F001`. Include source, crafted inputs, a `run.sh` accepting the target checkout or executable path, and a `README.md` with prerequisites and expected output. Finish and run the reproduction before publishing the finding, then leave its files unchanged. Captures allow 64 regular files, 1 MiB per file and 2 MiB total; links and unsafe paths are refused. A failed capture produces a warning without discarding the finding or report. Other workspace files are discarded during cleanup. Write intermediate files under `./` rather than `/tmp`; concurrent scans share `/tmp` in the container runner.
 
-Finding-scoped verification receives the captured files in `./poc/` beside its fresh `./src/` checkout. `./poc-manifest.json` records the source scan, commit and file checksums. Captures remain until the finding is deleted; verification and disclosure bundles use validation text when no capture exists.
+Finding-scoped `verify` and `minimize` runs receive the captured files in `./poc/` beside their fresh `./src/` checkout. `./poc-manifest.json` records the source scan, commit and file checksums. Captures remain until the finding is deleted and are included in database backups; verification and disclosure bundles use validation text when no capture exists.
+
+Each finding's `validation` and a verification or minimize report's `reproducer` may contain at most 64 code fences in total, including named files, output and source excerpts. This is separate from the 64-file capture limit: 62 file fences plus two output fences fit, while 63 file fences plus two output fences exceed the limit.
 
 ## context.json
 
@@ -375,7 +472,7 @@ Finding-scoped verification receives the captured files in `./poc/` beside its f
 }
 ```
 
-`finding_id` is always present for finding-scoped skills (`verify`, `critic`, `revalidate`, `breaking-change`, `disclose`, `patch`, `reattack`, `mitigate`, `public-issue`, `release-watch`, `exposure`, `variants`), and is optional for `forensics` when an operator launches it from a finding rather than from a repository. `dependent_id` is only set on `exposure` runs and points to the dependent whose code is under audit; `./src` is then a copy of that dependent's clone, not of the finding's repository. `scan_ref` is empty when the scan is on the default branch, except that a `reattack` scan pins it to the immutable patch attempt's base commit. `scan_subpath` is set when the operator scoped the scan to a monorepo sub-folder; finding-producing and code-analysis skills honour it by scoping their reads and reported locations to that sub-folder, while repo-wide projection skills — those whose output populates repository-level rows (`subprojects`, `dependencies`, `maintainers`, `packages`, `advisories`, `metadata`, `repo-overview`, `posture`, `compliance`) — ignore it and always describe the whole repository. `scan_group` is set when the scan is one of a parallel batch (Scan-all-subprojects, a single New-scan run, or a Diff rescan group); an audit skill passes it to `/repositories/{id}/findings?scan_group=...` to read what its siblings have already filed before reporting its own, and is absent otherwise. `focus_area` is present only on a fan-out audit scan; its paths and surface are the audit's scope. The full repository stays in `./src` so the code builds and callers can be traced, but files outside the area are read only for that context and no coverage is claimed beyond it. `rescan` is present only for diff rescans; the worker stages `diff.patch`, `changed_files.json`, and, when available, `old_threat_model.json` in the workspace root. When `coverage_metadata_key` is present, the skill may put a claim under that top-level report key with `receipts`, `surfaces`, `open_questions`, and `dropped_findings`; the worker validates those fields as untrusted input and reconciles receipts against its staged changed-file scope, while scan modes, included paths, fallback state, threat-model state, and completeness remain worker-owned. `fork_org` is absent unless `-fork-org` is configured. `metadata_dir` is the directory inside a staging repo where scrutineer keeps its per-project metadata (`.scrutineer/` by default); operators with a different consortium-flavoured convention set `metadata_dir` in scrutineer.yaml. `recon` is present for `threat-model` when a valid recon report with the same ref and subpath completed; a scan-group sibling is preferred when available. Threat-model carries its focus areas into a complete scan-config proposal. `scan_config` is present only when an analyst saved repository guidance; `skip` patterns are already removed from `./src`, and audit skills use its focus areas, known bugs, and attack-surface statement as review context. `packages` is a convenience copy of the package rows when the `packages` skill has already run; otherwise it is omitted.
+`finding_id` is always present for finding-scoped skills (`verify`, `critic`, `revalidate`, `breaking-change`, `disclose`, `patch`, `reattack`, `mitigate`, `minimize`, `public-issue`, `release-watch`, `exposure`, `variants`), and is optional for `forensics` when an operator launches it from a finding rather than from a repository. `dependent_id` is only set on `exposure` runs and points to the dependent whose code is under audit; `./src` is then a copy of that dependent's clone, not of the finding's repository. `scan_ref` is empty when the scan is on the default branch, except that a `reattack` scan pins it to the immutable patch attempt's base commit. `scan_subpath` is set when the operator scoped the scan to a monorepo sub-folder; finding-producing and code-analysis skills honour it by scoping their reads and reported locations to that sub-folder, while repo-wide projection skills — those whose output populates repository-level rows (`subprojects`, `dependencies`, `maintainers`, `packages`, `advisories`, `metadata`, `repo-overview`, `posture`, `compliance`) — ignore it and always describe the whole repository. `scan_group` is set when the scan is one of a parallel batch (Scan-all-subprojects, a single New-scan run, or a Diff rescan group); an audit skill passes it to `/repositories/{id}/findings?scan_group=...` to read what its siblings have already filed before reporting its own, and is absent otherwise. `focus_area` is present only on a fan-out audit scan; its paths and surface are the audit's scope. The full repository stays in `./src` so the code builds and callers can be traced, but files outside the area are read only for that context and no coverage is claimed beyond it. `rescan` is present only for diff rescans; the worker stages `diff.patch`, `changed_files.json`, and, when available, `old_threat_model.json` in the workspace root. When `coverage_metadata_key` is present, the skill may put a claim under that top-level report key with `receipts`, `surfaces`, `open_questions`, and `dropped_findings`; the worker validates those fields as untrusted input and reconciles receipts against its staged changed-file scope, while scan modes, included paths, fallback state, threat-model state, and completeness remain worker-owned. `fork_org` is absent unless `-fork-org` is configured. `metadata_dir` is the directory inside a staging repo where scrutineer keeps its per-project metadata (`.scrutineer/` by default); operators with a different consortium-flavoured convention set `metadata_dir` in scrutineer.yaml. `recon` is present for `threat-model` when a valid recon report with the same ref and subpath completed; a scan-group sibling is preferred when available. Threat-model carries its focus areas into a complete scan-config proposal. `scan_config` is present only when an analyst saved repository guidance; `skip` patterns are already removed from `./src`, and audit skills use its focus areas, known bugs, and attack-surface statement as review context. `packages` is a convenience copy of the package rows when the `packages` skill has already run; otherwise it is omitted.
 
 For finding-scoped `verify` runs, `scrutineer.verification_feedback` contains optional operator guidance supplied on the finding page (at most 4000 UTF-8 bytes). It is omitted when empty and for other skills. The worker stages the per-scan snapshot, not mutable finding notes. Verification must investigate the feedback using current evidence without weakening its existing preflight or scoring rules. Reruns create fresh scans and preserve earlier verification history; retrying a scan retains its feedback, while a new finding-page run uses only the feedback submitted for that run.
 

@@ -32,7 +32,7 @@ llm_config:
       config_path: ./litellm-config.yaml
 ```
 
-`litellm-config.yaml` must list every model Scrutineer asks for. `SCRUTINEER_MODEL` becomes the only model the audit knows, so every skill runs on it whatever model tier it declares. Claude Code's background model also defaults to `SCRUTINEER_MODEL`, so with it set the one entry below is enough. Without `SCRUTINEER_MODEL`, skills use the harness's model for each tier (`claude-opus-4-6` for high, `claude-sonnet-4-6` for mid and `claude-opus-5` for max) plus Claude Code's own background model. The list must then name all of them.
+`litellm-config.yaml` must list every model Scrutineer asks for. `SCRUTINEER_MODEL` becomes the only model the audit knows, so every skill runs on it whatever model tier it declares. Claude Code's background model also defaults to `SCRUTINEER_MODEL`, so with it set the one entry below is enough. Without `SCRUTINEER_MODEL`, skills use the harness's model for each tier (`claude-opus-5-5` for high, `claude-sonnet-5-5` for mid and `claude-fable-5-2[1m]` for max) plus Claude Code's own background model. The list must then name all of them.
 
 ```yaml
 model_list:
@@ -84,7 +84,7 @@ ANTHROPIC_API_KEY=unused uv run oss-crs run --compose-file ./crs-compose.yaml --
 
 ## Outputs
 
-- `bug-candidates/scrutineer.sarif` is submitted with `libCRS submit bug-candidate`. It holds every finding except those a reviewer or the dedup pass suppressed, so rejected and duplicate findings are left out. It is written only when at least one finding remains.
+- `bug-candidates/scrutineer.sarif` is submitted with `libCRS submit bug-candidate`. It holds every finding except those a reviewer or the dedup pass suppressed, so rejected, duplicate and not_security findings are left out. It is written only when at least one finding remains.
 - `scrutineer-audit/` is submitted with `libCRS submit report` and arrives as `scrutineer-audit.tar.gz`. It holds `audit.json` (the manifest), `scrutineer.sarif` (the full export including suppressed results), `findings.jsonl` and `scans.jsonl`.
 
 `audit.json` carries `tool`, `version`, `status`, `reason`, `source`, `revision` (the `git rev-parse HEAD` of the source, empty when it is not a git checkout), `repository_id`, `started_at`, `finished_at`, `scans` (id, skill, status and error per scan), `findings` and `bug_candidates`.
@@ -132,3 +132,5 @@ It accepts every server flag plus:
 `-trusted-model-host` relaxes the https requirement for that one hostname only. Every other model URL still has to use https unless it is loopback.
 
 The audit never touches an operator instance. Without `-data` it uses a fresh temporary directory and removes it at the end. With `-data` it refuses a directory that is not empty, so it never sweeps the workspaces of an instance that keeps its database elsewhere. Any `data` or database setting in the config file is ignored: the audit always uses sqlite in its own data directory and listens on an ephemeral loopback port. It does not start the scheduler, federation, the ecosystems lookups or the CNA sync.
+
+Without `-config`, the audit refuses a default `scrutineer.yaml` whose directory entry or symlink target is inside the audited Git checkout, including the checkout root when `-source` names a sub-package. For a source without a Git checkout, the source directory is the boundary. Run from outside that checkout or select a trusted config with `-config`; an explicitly selected config is the operator's choice even inside the checkout. The audit uses bundled runner profiles unless a profiles directory is explicitly selected through `-profiles-dir` or the config file, so a checkout's `docker/profiles` directory is not used automatically.

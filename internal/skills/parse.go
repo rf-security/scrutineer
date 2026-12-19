@@ -111,6 +111,7 @@ var OutputKinds = map[string]bool{
 	"critic":          true,
 	"breaking_change": true,
 	"mitigation":      true,
+	"minimize":        true,
 	"disclose":        true,
 	"release_watch":   true,
 	"subprojects":     true,
@@ -121,6 +122,7 @@ var OutputKinds = map[string]bool{
 	"reattack":        true,
 	"threat_model":    true,
 	"exposure":        true,
+	"report_style":    true,
 }
 
 // ModelValidator gates the scrutineer.model metadata key. When non-nil, a

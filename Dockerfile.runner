@@ -7,40 +7,46 @@
 # update the selected asset and checksum atomically. A mismatched tag/digest in
 # a Renovate PR fails sha256sum below and usually means asset identification
 # failed upstream.
-ARG CLAUDE_AMD64_LOCK=v2.1.312@sha256:d9324231c4e3dfe342e853f56c752348ae060f9f221cdf4b0f90ef1dc47ee907
-ARG CLAUDE_ARM64_LOCK=v2.1.312@sha256:0635c6245b11bbb4ca16e4119b0ac3980ee99e2f8cf5ab6e8d6c0e9e0db3ee5b
+ARG CLAUDE_AMD64_LOCK=v2.1.346@sha256:60f9a09285b5e4cc8dad9c9851a59ddd9d51012f6cb5b6fa0e2584fc29f1ad6e
+ARG CLAUDE_ARM64_LOCK=v2.1.346@sha256:e586b14e6a44af84be0b100b4409324c37e8e4064c94e9c00757725e0c850373
 
-ARG CODEX_AMD64_LOCK=rust-v0.165.0@sha256:e97c4463d7f146692a955d7b0e1c8cf48f97cd4d616cd45c5dcab2e8d9743316
-ARG CODEX_ARM64_LOCK=rust-v0.165.0@sha256:c8b2844fdef57498572db960344aee8c836ce9f75c203379da0a9c3a334fc3b7
+ARG CODEX_AMD64_LOCK=rust-v0.177.3@sha256:385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850
+ARG CODEX_ARM64_LOCK=rust-v0.177.3@sha256:a2cc80cb84f729216d0c52304acb358cde6f0899b15306bbc81e995ecee55002
 
-ARG OPENCODE_AMD64_LOCK=v2.2.0@sha256:6d597970a8cc448f1b9a9f645532584b339dd3ab9583bb5f063f13d83e54768f
-ARG OPENCODE_ARM64_LOCK=v2.2.0@sha256:1f1ce0fc07b9245a815ffa9d652dbb80e6b0f07e5bf74ea87d2b1c0339fbac52
+ARG OPENCODE_AMD64_LOCK=v2.5.1@sha256:44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def
+ARG OPENCODE_ARM64_LOCK=v2.5.1@sha256:6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372
 
-ARG COPILOT_AMD64_LOCK=v1.0.105@sha256:aba1f06f27bc0447656647f76e0a4cf58b4b2a341c75ff04a750982b6aeb6bd2
-ARG COPILOT_ARM64_LOCK=v1.0.105@sha256:e7b488cc04ac3e2ed800e1bf0aace33ada42dcf167529b3d2f48a61e1535a847
+ARG COPILOT_AMD64_LOCK=v1.0.125@sha256:46e3bfbc9d783da4c7013a49cd99528a3f02aa5496ba4e7bfce6397d3f2740e5
+ARG COPILOT_ARM64_LOCK=v1.0.125@sha256:8d5dd92fcebe4c68a49683710bd212fc156a791efdf2087cb07c901bc2385781
 
-ARG SEMGREP_VERSION=1.182.1
+ARG SEMGREP_VERSION=1.189.0
 
 ARG BANDIT_VERSION=1.9.4
 ARG DARNIT_VERSION=0.1.1
 
-FROM golang:1.27.3-trixie@sha256:c65ecfe613b539ac74c62a4c3b2c27e8f8a6076384c8f27e8a3c0f3be17cc385 AS go-tools
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS go-tools
 
 COPY scripts/retry-build-command.sh /usr/local/bin/retry-build-command.sh
 # Go proxy/checksum requests can fail transiently.
-ARG BETTERLEAKS_VERSION=v1.9.0
+ARG BETTERLEAKS_VERSION=v1.10.1
 RUN GOBIN=/out CGO_ENABLED=0 sh /usr/local/bin/retry-build-command.sh go install -ldflags "-X=github.com/betterleaks/betterleaks/version.Version=${BETTERLEAKS_VERSION}" github.com/betterleaks/betterleaks@${BETTERLEAKS_VERSION}
-RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/git-pkgs@v0.21.0
-RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/brief/cmd/brief@v0.14.2
+RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/git-pkgs@v0.22.0
+RUN GOBIN=/out sh /usr/local/bin/retry-build-command.sh go install github.com/git-pkgs/brief/cmd/brief@v0.16.0
 
-FROM rust:1.98-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS zizmor-build
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS zizmor-build
 ENV CARGO_HTTP_MULTIPLEXING=false
-RUN cargo install --locked --root /out zizmor@1.31.1
+RUN cargo install --locked --root /out zizmor@1.33.1
+
+# Rust std source (no toolchain) for audit-unsafe-rust's std safety contracts, in every profile.
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS rust-std-src
+RUN rustup component add rust-src && \
+    mkdir -p /out && \
+    cp -r "$(rustc --print sysroot)/lib/rustlib/src/rust/library" /out/library
 
 # The runner image carries the proxy commands used by Scrutineer and by
 # harness/container consumers. Both are built CGO-free so they can be copied
 # into the slim runtime without a glibc dependency.
-FROM golang:1.27.3-trixie@sha256:c65ecfe613b539ac74c62a4c3b2c27e8f8a6076384c8f27e8a3c0f3be17cc385 AS scrutineer-build
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS scrutineer-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -194,6 +200,8 @@ RUN set -eux; \
 
 COPY --from=go-tools /out/* /usr/local/bin/
 COPY --from=zizmor-build /out/bin/zizmor /usr/local/bin/zizmor
+COPY --from=rust-std-src /out/library /usr/local/share/rust-std-src/library
+ENV RUST_STD_SRC=/usr/local/share/rust-std-src/library
 COPY --from=scrutineer-build /out/scrutineer /usr/local/bin/scrutineer
 COPY --from=scrutineer-build /out/harness-proxy /usr/local/bin/harness-proxy
 

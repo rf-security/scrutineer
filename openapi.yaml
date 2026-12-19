@@ -12,10 +12,11 @@ info:
     is only valid while its originating scan is running, and only grants
     access to the repository the scan was issued against.
 
-    The `/v1/*` paths are the operator's localhost-only export, import and
+    The `/v1/*` paths are the operator's Host-checked export, import and
     delete surface, intended for external scripts (jq, cron, CI dumps). They
     require the operator token from `<data>/operator-token` and the same
-    host-header check as the browser UI; see docs/api.md and threatmodel.md.
+    host-header check as the browser UI, which `allowed_hosts` can extend to
+    named hosts; see docs/api.md and threatmodel.md.
 
 servers:
   - url: http://127.0.0.1:8080/api
@@ -32,10 +33,10 @@ paths:
         Returns the embedded copy of `openapi.yaml`, so a skill or an external
         tool can read the API surface from a running server without a checkout.
 
-        Two ways in. From localhost it is unauthenticated, because a caller
-        discovering the API has no running scan to take a bearer token from;
-        the host check is the boundary, without the operator token the
-        browser UI requires. A skill inside
+        Two ways in. From localhost or an `allowed_hosts` name it is
+        unauthenticated, because a caller discovering the API has no running
+        scan to take a bearer token from; the host check is the boundary,
+        without the operator token the browser UI requires. A skill inside
         the runner container cannot pass that check -- it reaches the server
         through the egress proxy on the host endpoint `api_base` advertises,
         which forwards the original `Host` -- so it authenticates with the
@@ -159,6 +160,10 @@ paths:
     get:
       summary: List scans for a repository
       operationId: listRepositoryScans
+      description: |
+        Candidate scans (see `candidate_experiments` in docs/candidate-experiments.md)
+        are omitted. A candidate scan's own token sees an as-of view instead:
+        non-candidate scans created before its baseline, minus scans of its own skill.
       parameters:
         - $ref: '#/components/parameters/RepositoryID'
         - name: status
@@ -184,6 +189,9 @@ paths:
     get:
       summary: List maintainers linked to this repository
       operationId: listRepositoryMaintainers
+      description: |
+        Status reflects the latest reported activity in this repository.
+        Until a scan supplies repository activity, the shared profile status is used.
       parameters:
         - $ref: '#/components/parameters/RepositoryID'
       responses:
@@ -336,7 +344,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [new, enriched, triaged, ready, reported, acknowledged, fixed, published, rejected, duplicate]
+            enum: [new, enriched, triaged, ready, reported, acknowledged, fixed, published, rejected, duplicate, not_security]
         - name: skill
           in: query
           description: Only return findings produced by scans of this skill (e.g. `semgrep`, `security-deep-dive`).
@@ -396,9 +404,9 @@ paths:
         scrutineer knows about and returns the live findings on the matched
         library repositories. git-pkgs ecosystem names (gem, golang,
         composer) are normalised to packages.ecosyste.ms names (rubygems,
-        go, packagist) before matching. Findings already marked fixed,
-        rejected or duplicate are excluded. Consumed by the reachability
-        skill.
+        go, packagist) before matching. Only findings already reported,
+        acknowledged, fixed or published are returned. Consumed by the
+        reachability skill.
       operationId: listRepositoryDependencyFindings
       parameters:
         - $ref: '#/components/parameters/RepositoryID'
@@ -497,6 +505,11 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: The repository already has `max_agent_api_open_scans_per_repository` scans queued or running (default 32).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /findings/{id}:
     parameters:
       - name: id
@@ -522,6 +535,9 @@ paths:
         Each field value is written through the history-tracked path.
         Finding-scoped skills write with source=model_suggested; browser
         form edits use separate routes and write with source=analyst.
+        suggested_fix and suggested_fix_commit are written by the host-side
+        patch applicability gate, and minimized_reproducer only by the minimize
+        skill's parser. Scan-token writes to any of these fields return 403.
         Unknown field names are rejected.
       requestBody:
         required: true
@@ -542,7 +558,7 @@ paths:
                     title, severity, status, cwe, location, affected, reachability, quality_tier,
                     cve_id, ghsa_id, cvss_vector, cvss_v4_vector, fix_version, fix_commit,
                     resolution, disclosure_draft, disclosure_title, suggested_recipients, assignee,
-                    suggested_fix, suggested_fix_commit, breaking_change, breaking_change_rationale,
+                    breaking_change, breaking_change_rationale,
                     exploited_in_wild, exploited_in_wild_evidence, mitigation, mitigation_semgrep,
                     release_tag, release_url, last_revalidate_verdict.
       responses:
@@ -716,6 +732,54 @@ paths:
                   ByVerdict:
                     type: object
                     additionalProperties: { type: integer }
+
+  /v1/audit/queue-depth:
+    get:
+      summary: Number of queued scans at each step of a time window
+      description: |
+        Derived from scan timestamps and `audit_events` at query time
+        rather than sampled, so it covers history from before the first
+        call. A scan counts as queued from its `created_at` until its
+        `started_at`, or its `finished_at` when it was cancelled or paused
+        before any claim. The `scan.started`, `scan.paused`,
+        `scan.resume_requested` and `scan.resume_enqueue_failed` events
+        replace those timestamps where a scan has them, so the hours a
+        scan spent paused never count, even after a resume cleared them
+        from the row. Imported scans and scheduler trace rows never count.
+
+        Instance-wide; requires the operator token like the other
+        `/v1/*` exports.
+      operationId: getAuditQueueDepth
+      security: [{ operatorToken: [] }]
+      parameters:
+        - name: from
+          in: query
+          description: RFC3339 timestamp of the first point. Defaults to 24 hours before `to`.
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          description: RFC3339 timestamp of the last point, included when the window is a multiple of `step`. Defaults to now.
+          schema: { type: string, format: date-time }
+        - name: step
+          in: query
+          description: Go duration between points, such as `15m` or `1h`. Defaults to `1h`.
+          schema: { type: string, default: 1h }
+      responses:
+        '200':
+          description: One point per step, oldest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 1000
+                items:
+                  type: object
+                  required: [at, queued]
+                  properties:
+                    at: { type: string, format: date-time }
+                    queued: { type: integer }
+        '400':
+          description: A malformed parameter, a non-positive `step`, `from` after `to`, or a window of more than 1000 points.
 
   /findings/{id}/communications:
     parameters:
@@ -934,7 +998,12 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '412':
-          description: A re-attack was requested but the finding has no reproducible gated patch attempt.
+          description: A re-attack was requested but the finding has no reproducible gated patch attempt, or an external reporting skill (disclose, report-upstream or public-issue) was requested for a finding whose latest critic assessment is NON_VIABLE.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: The repository already has `max_agent_api_open_scans_per_repository` scans queued or running (default 32).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -943,6 +1012,9 @@ paths:
     get:
       summary: Fetch a scan with its report (if complete)
       operationId: getScan
+      description: |
+        Returns 404 for a candidate scan, and for a candidate scan's token on any
+        scan outside its as-of view (see listRepositoryScans).
       parameters:
         - name: id
           in: path
@@ -1066,7 +1138,7 @@ paths:
         repository columns, the latest scan summary, and the same curated
         findings count shown in the UI. Large metadata and ecosystems cache
         blobs are intentionally omitted to keep the payload suitable for
-        automation. Operator token; localhost-only.
+        automation. Operator token; Host-checked.
       operationId: exportRepositories
       security: [{ operatorToken: [] }]
       parameters:
@@ -1082,7 +1154,7 @@ paths:
         '400':
           description: Unsupported format query value, or `encrypt`/`scope`/`include` requested (`scope` is only valid on the per-repository and `/v1/findings` exports, `encrypt`/`include` on per-repository bundle exports).
         '403':
-          description: Host header is not localhost
+          description: Host header is neither loopback nor in allowed_hosts
 
   /v1/repositories/{id}:
     get:
@@ -1091,7 +1163,7 @@ paths:
         Returns one repository with the same shape as a line of the
         repositories JSONL export: selected scalar columns, the latest scan
         summary and the curated findings count. Operator token;
-        localhost-only. Not reachable with a per-scan bearer token.
+        Host-checked. Not reachable with a per-scan bearer token.
       operationId: getRepositoryExport
       security: [{ operatorToken: [] }]
       parameters:
@@ -1103,7 +1175,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/RepositoryExport' }
         '400': { description: 'Invalid repository id, or an unsupported `format` or an `encrypt`, `scope` or `include` query value' }
-        '403': { description: Host header is not localhost }
+        '403': { description: Host header is neither loopback nor in allowed_hosts }
         '404': { description: Repository not found }
     delete:
       summary: Delete a repository and its linked data
@@ -1120,7 +1192,7 @@ paths:
       responses:
         '204': { description: Repository deleted }
         '400': { description: Invalid repository id }
-        '403': { description: Host header is not localhost }
+        '403': { description: Host header is neither loopback nor in allowed_hosts }
         '404': { description: Repository not found }
         '409': { description: Repository has queued or running scans, or a linked paused scan on another repository }
         '500': { description: Delete failed }
@@ -1161,7 +1233,7 @@ paths:
         communications are never included, and each result records its latest
         `verify` outcome (or `unverified`) apart from the audit's own evidence.
         See docs/sarif-export.md for the field mapping. Operator token;
-        localhost-only.
+        Host-checked.
       operationId: exportRepositoryFindings
       security: [{ operatorToken: [] }]
       parameters:
@@ -1208,7 +1280,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [new, enriched, triaged, ready, reported, acknowledged, fixed, published, rejected, duplicate]
+            enum: [new, enriched, triaged, ready, reported, acknowledged, fixed, published, rejected, duplicate, not_security]
       responses:
         '200':
           description: |
@@ -1232,7 +1304,7 @@ paths:
         '400':
           description: Unsupported `format`, `encrypt`/`include` without `format=bundle`, an unknown `scope`/`include` value, or encryption requested with no recipients configured.
         '403':
-          description: Host header is not localhost
+          description: Host header is neither loopback nor in allowed_hosts
         '404':
           description: Repository not found
 
@@ -1241,7 +1313,7 @@ paths:
       summary: Export findings across all repositories (JSONL or SARIF)
       description: |
         Returns one JSON object per line (`application/x-ndjson`). Operator
-        token; localhost-only. Each line is a `FindingExport` carrying the
+        token; Host-checked. Each line is a `FindingExport` carrying the
         full set of `db.Finding` columns. `format=sarif` returns a validated
         SARIF 2.1.0 log with one run per repository and observed revision.
         SARIF is built in memory, so exports with more than 10,000 findings
@@ -1260,7 +1332,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [new, enriched, triaged, ready, reported, acknowledged, fixed, published, rejected, duplicate]
+            enum: [new, enriched, triaged, ready, reported, acknowledged, fixed, published, rejected, duplicate, not_security]
         - name: sub_path
           in: query
           description: |
@@ -1309,7 +1381,7 @@ paths:
         '400':
           description: Invalid or empty repository_id, since or updated_since, unknown scope value, unsupported format query value, `encrypt`/`include` requested, or SARIF selection exceeds 10,000 findings. Validation and SARIF bounds checking complete before the response is written.
         '403':
-          description: Host header is not localhost
+          description: Host header is neither loopback nor in allowed_hosts
 
   /v1/findings/{id}:
     get:
@@ -1317,7 +1389,7 @@ paths:
       description: |
         Returns one finding with the same shape as a line of the findings
         JSONL export, carrying the full set of `db.Finding` columns. Operator
-        token; localhost-only. Not reachable with a per-scan bearer token.
+        token; Host-checked. Not reachable with a per-scan bearer token.
       operationId: getFindingExport
       security: [{ operatorToken: [] }]
       parameters:
@@ -1332,7 +1404,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/FindingExport' }
         '400': { description: 'Invalid finding id, or an unsupported `format` or an `encrypt`, `scope` or `include` query value' }
-        '403': { description: Host header is not localhost }
+        '403': { description: Host header is neither loopback nor in allowed_hosts }
         '404': { description: Finding not found }
     delete:
       summary: Delete one finding and its linked data
@@ -1352,7 +1424,7 @@ paths:
       responses:
         '204': { description: Finding deleted }
         '400': { description: Invalid finding id }
-        '403': { description: Host header is not localhost }
+        '403': { description: Host header is neither loopback nor in allowed_hosts }
         '404': { description: Finding not found }
         '409': { description: Finding has queued, running, or paused scans }
         '500': { description: Delete failed }
@@ -1362,7 +1434,7 @@ paths:
       summary: Export scans across all repositories as JSONL
       description: |
         Returns one JSON object per line (`application/x-ndjson`). Operator
-        token; localhost-only. Each line is a `ScanExport` carrying the full
+        token; Host-checked. Each line is a `ScanExport` carrying the full
         set of `db.Scan` columns minus `api_token` (the per-scan bearer must
         not leak through an instance-wide export).
       operationId: exportScans
@@ -1406,7 +1478,7 @@ paths:
         '400':
           description: Invalid or empty repository_id or since, unsupported format query value, or `encrypt`/`scope`/`include` requested (`scope` is only valid on the per-repository and `/v1/findings` exports, `encrypt`/`include` on per-repository bundle exports). Validation completes before streaming starts.
         '403':
-          description: Host header is not localhost
+          description: Host header is neither loopback nor in allowed_hosts
 
   /v1/import:
     post:
@@ -1432,7 +1504,7 @@ paths:
         or binary) are transparently decrypted first when an identity file or
         plugin is configured (`-identity-file` or `-identity-plugin`); plaintext
         bodies pass through untouched.
-        Operator token; localhost-only. See docs/import.md for the per-format
+        Operator token; Host-checked. See docs/import.md for the per-format
         field mapping.
       operationId: importFindings
       security: [{ operatorToken: [] }]
@@ -1498,11 +1570,108 @@ paths:
         '400':
           description: Body unreadable or empty, or `revalidate` is not a boolean
         '403':
-          description: Host header is not localhost
+          description: Host header is neither loopback nor in allowed_hosts
         '413':
           description: Body exceeds 16 MiB
         '422':
           description: Unrecognised format without `?repo=` (or with the ingest skill unavailable), recognised format that fails to parse, repository unknown, or an age-encrypted body received with no identity configured
+
+  /v1/import/oss-crs:
+    post:
+      summary: Import an OSS-CRS run with its reproduction evidence
+      description: |
+        Ingests the gzip tarball `oss-crs archive` writes for one run into a
+        single import scan. Each SARIF run under `bug-candidates/` goes
+        through the SARIF import of `POST /v1/import`, with its caps and
+        fingerprint dedup, and its findings point at that scan. A file under
+        `povs/`, `patches/` or `reports/` is associated with a finding only
+        when a bug candidate names its archive path in `result.attachments`.
+        An associated PoV becomes that finding's captured PoC. Every other
+        file, and an associated PoV the capture refuses, an earlier capture
+        lacks or only candidates at another revision than the finding's
+        name, is retained byte for byte in `import_artifacts`. Patches are
+        retained as evidence only and never
+        written to `suggested_fix`. Other directories (`seeds/`,
+        `harnesses/`, ...) and rejected entries are reported in `skipped`.
+        The archive carries no target provenance, so `repo` and `commit` are
+        required. Operator token; Host-checked. See docs/import.md.
+      operationId: importOSSCRS
+      security: [{ operatorToken: [] }]
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          description: Repository URL the run targeted.
+          schema: { type: string, format: uri }
+        - name: commit
+          in: query
+          required: true
+          description: Source revision the run targeted. A bug candidate's own `versionControlProvenance` revision wins when present.
+          schema: { type: string }
+        - name: run
+          in: query
+          description: OSS-CRS run id, recorded in the import scan's log.
+          schema: { type: string, maxLength: 200 }
+        - name: revalidate
+          in: query
+          description: As on `POST /v1/import`.
+          schema: { type: boolean, default: true }
+      requestBody:
+        required: true
+        content:
+          application/gzip:
+            schema: { type: string, format: binary }
+      responses:
+        '201':
+          description: Run imported.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OSSCRSImportResponse' }
+        '400':
+          description: Missing `repo` or `commit`, a `run` longer than 200 characters or carrying control characters, or `revalidate` is not a boolean
+        '403':
+          description: Host header is neither loopback nor in allowed_hosts
+        '413':
+          description: Body exceeds 256 MiB, the archive exceeds 100000 entries, 2 GiB expanded, or 64 MiB of retained files, or its associations would write more than 64 MiB because a file is stored once per associated finding
+        '422':
+          description: Body is not a gzip tarball, or the repository is unusable
+
+  /v1/repositories/{id}/import-artifacts:
+    get:
+      summary: List a repository's imported artifacts
+      description: Metadata for every retained import artifact, without the bytes. Operator token; Host-checked.
+      operationId: listImportArtifacts
+      security: [{ operatorToken: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RepositoryID'
+      responses:
+        '200':
+          description: Artifacts in insertion order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ImportArtifact' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/import-artifacts/{id}:
+    get:
+      summary: Download an imported artifact
+      description: The original bytes as an attachment. Operator token; Host-checked.
+      operationId: downloadImportArtifact
+      security: [{ operatorToken: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Artifact bytes.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '404': { $ref: '#/components/responses/NotFound' }
 
 components:
   securitySchemes:
@@ -1572,6 +1741,7 @@ components:
         posture_summary: { type: string }
         baseline_level: { type: integer, description: 'Highest OpenSSF Baseline level (1-3) whose applicable controls all passed on the latest compliance run. 0 when none did or when compliance has not run.' }
         health:            { type: string, enum: [active, stale, abandoned, zombie], description: 'Evidence-based maintenance classification. Empty when evidence is incomplete.' }
+        origin:         { type: string, enum: [user, dependency], description: 'How the repository was added. dependency means SBOM resolution added it without queueing a scan.' }
 
     RepositoryExport:
       description: |
@@ -1587,6 +1757,7 @@ components:
         owner:          { type: string }
         languages:      { type: string, description: Comma-joined language names. }
         stars:          { type: integer }
+        origin:         { type: string, enum: [user, dependency], description: 'How the repository was added. dependency means SBOM resolution added it without queueing a scan.' }
         findings_count: { type: integer, description: Curated open findings count matching the Repositories tab. }
         created_at:     { type: string, format: date-time }
         updated_at:     { type: string, format: date-time }
@@ -1830,6 +2001,9 @@ components:
         affected:      { type: string }
         reachability:  { type: string, enum: [reachable, harness_only, unclear] }
         quality_tier:  { type: string, enum: [high, low] }
+        rule:          { type: string, description: "Optional stable bug family as a lowercase slug, e.g. sql-injection. Empty when the reporting skill gave none." }
+        anchor:        { type: string, description: "Optional short name for the broken root control, independent of file layout." }
+        instance:      { type: string, description: "Optional name for one of several independently attackable sites of the same root cause." }
         cve_id:        { type: string }
         ghsa_id:       { type: string, description: "GitHub Security Advisory id (GHSA-xxxx-xxxx-xxxx), set once the advisory is published." }
         cvss_vector:    { type: string, description: "CVSS v3.x base vector (3.0 or 3.1)." }
@@ -1853,6 +2027,7 @@ components:
         - type: object
           description: Adds the six-step narrative and the disclosure draft/routing fields.
           properties:
+            summary:          { type: string, description: "Four-sentence paragraph from security-deep-dive naming the affected package and entry point, the minimum conditions, the bug and the proof of concept result. Carried by a Scrutineer bundle import, empty for findings from other skills and other imports." }
             trace:            { type: string }
             boundary:         { type: string }
             validation:       { type: string }
@@ -1865,6 +2040,8 @@ components:
             exploited_in_wild_evidence: { type: string, description: "Evidence supporting the analyst's exploitation status." }
             mitigation:    { type: string, description: "Markdown body of operational mitigation guidance from the mitigate skill: workarounds, detection, optionally a semgrep rule (see mitigation_semgrep)." }
             mitigation_semgrep: { type: string, description: "Optional YAML semgrep rule from the mitigate skill. Empty when no rule was warranted." }
+            minimized_reproducer: { type: string, description: "Smaller reproduction from the minimize skill, as Markdown with each file in a fence named `language filename=path`. Kept beside validation, which it never replaces. Empty until a minimize run confirms one." }
+            subsumed_by: { type: integer, format: int64, description: "Finding that currently subsumes this one, resolved from finding-dedup notes through later duplicate merges. Absent when none does." }
             verification:
               allOf:
                 - $ref: '#/components/schemas/FindingVerification'
@@ -2120,6 +2297,7 @@ components:
               quality_tier: { type: string, enum: [high, low] }
               boundary:     { type: string }
               validation:   { type: string }
+              summary:      { type: string, description: "The deep dive's paragraph shown under the finding's title." }
               prior_art:    { type: string }
               reach:        { type: string }
               rating:       { type: string }
@@ -2136,6 +2314,7 @@ components:
               cvss_v4_vector:             { type: string, description: "v4.0 base vector; score recomputed on import." }
               mitigation:                 { type: string }
               mitigation_semgrep:         { type: string }
+              minimized_reproducer:       { type: string, description: "The minimize skill's confirmed smaller reproduction. Dropped on import unless it passes the PoC fence rules." }
               breaking_change:            { type: string, enum: [breaking, non_breaking, unknown] }
               breaking_change_rationale:  { type: string }
               dup_check:                  { type: string }
@@ -2145,6 +2324,9 @@ components:
               exploited_in_wild:          { type: string, enum: [yes, no] }
               exploited_in_wild_evidence: { type: string }
               upstream_fix_commit:        { type: string, description: "Real upstream fix commit (distinct from fix_commit)." }
+              rule:                       { type: string, description: "Finding identity: bug family slug." }
+              anchor:                     { type: string, description: "Finding identity: broken root control." }
+              instance:                   { type: string, description: "Finding identity: site of a shared root cause." }
               notes:
                 type: array
                 items:
@@ -2175,6 +2357,50 @@ components:
                     summary:    { type: string }
                     created_at: { type: string, format: date-time }
 
+    ImportArtifact:
+      type: object
+      properties:
+        id:            { type: integer, format: int64 }
+        repository_id: { type: integer, format: int64 }
+        finding_id:    { type: integer, format: int64, description: "0 when the producer did not associate the file with a finding." }
+        kind:          { type: string, enum: [pov, patch, report] }
+        sha256:        { type: string }
+        scan_id:       { type: integer, format: int64, description: "The import scan that first stored the file." }
+        path:          { type: string, description: "Path inside the archive." }
+        bytes:         { type: integer }
+        created_at:    { type: string, format: date-time }
+    OSSCRSImportResponse:
+      type: object
+      properties:
+        format:        { type: string, enum: [oss-crs] }
+        run:           { type: string }
+        scan_id:       { type: integer, format: int64, description: "The import scan recording the run, which every imported finding and retained artifact points at. Each entry of `results` carries the same id." }
+        repository_id: { type: integer, format: int64 }
+        results:       { $ref: '#/components/schemas/ImportResponse/properties/results' }
+        artifacts:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/ImportArtifact'
+              - type: object
+                properties:
+                  stored: { type: boolean, description: "False when the same bytes were already stored for the same finding, by an earlier import or an earlier path in the same archive. The row then describes the stored copy." }
+        skipped:
+          type: array
+          items:
+            type: object
+            properties:
+              path:   { type: string, description: "The entry, or a whole unsupported directory ending in /. Truncated to 256 bytes with `...` and with control characters replaced by `?`." }
+              files:  { type: integer }
+              reason: { type: string }
+        unresolved_attachments:
+          type: array
+          description: Attachment paths a bug candidate named that the archive did not carry or the import skipped, truncated and with control characters replaced as in `skipped`.
+          items: { type: string }
+        warnings:
+          type: array
+          description: Associated PoVs kept in `import_artifacts` instead of the captured PoC, because the capture refused them (for instance beyond its 64-file or 2 MiB limit), the finding already had a capture without those bytes, or only candidates at another revision than the finding's named them.
+          items: { type: string }
     ImportResponse:
       type: object
       properties:
@@ -2234,6 +2460,20 @@ components:
             findings_count:     { type: integer }
             created_at:         { type: string, format: date-time }
             updated_at:         { type: string, format: date-time }
+            candidate_experiment:
+              type: string
+              description: Name of the operator's `candidate_experiments` entry this scan trials. Empty for a production scan.
+            candidate_of_scan_id:
+              type: integer
+              format: int64
+              nullable: true
+              description: Production scan this candidate is compared against. Null for a production scan.
+            candidate_config_sha256:
+              type: string
+              description: Fingerprint of the experiment configuration at enqueue. Empty for a production scan.
+            staged_threat_model_sha256:
+              type: string
+              description: SHA-256 of the threat_model.json bytes staged for the agent, after promotion filtering. Empty when none was staged.
 
     FindingNote:
       type: object
@@ -2265,6 +2505,9 @@ components:
         cwe:               { type: string }
         location:          { type: string }
         reachability:      { type: string }
+        rule:              { type: string, description: The rule this scan reported for the finding. }
+        anchor:            { type: string, description: The anchor this scan reported for the finding. }
+        instance:          { type: string, description: The instance this scan reported for the finding. }
         rating:            { type: string }
         evidence:
           type: object

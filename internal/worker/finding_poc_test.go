@@ -61,25 +61,26 @@ func TestPoCCaptureSurvivesPauseAndResume(t *testing.T) {
 }
 
 func TestReportedCaptureRejectsCopiedContext(t *testing.T) {
+	const token = "capture-test-secret"
 	w, skill, repoID := newResumeTestWorker(t, nil)
 	skill.OutputFile, skill.OutputKind = "report.json", "findings"
 	if err := w.DB.Save(skill).Error; err != nil {
 		t.Fatal(err)
 	}
-	scan := db.Scan{RepositoryID: repoID, Kind: JobSkill, Status: db.ScanQueued, SkillID: &skill.ID, APIToken: "capture-test-secret"}
+	scan := db.Scan{RepositoryID: repoID, Kind: JobSkill, Status: db.ScanQueued, SkillID: &skill.ID, APIToken: token}
 	w.Runner = pocTestRunner{run: func(job SkillJob) SkillResult {
 		data, err := os.ReadFile(filepath.Join(job.WorkRoot, "context.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Contains(data, []byte(scan.APIToken)) {
+		if !bytes.Contains(data, []byte(token)) {
 			t.Fatal("staged context lacks scan token")
 		}
 		writePoCTestFile(t, job.WorkRoot, "poc/F1/README.md", data)
 		return SkillResult{Report: `{"findings":[{"id":"F1","title":"copied context","severity":"High","location":"parser.go:1"}]}`}
 	}}
 	runPoCTestJob(t, w, &scan)
-	if scan.Status != db.ScanDone || scan.FindingsCount != 1 || !strings.Contains(scan.Log, "files contain a scan or model credential") || strings.Contains(scan.Log, scan.APIToken) {
+	if scan.Status != db.ScanDone || scan.FindingsCount != 1 || !strings.Contains(scan.Log, "files contain a scan or model credential") || strings.Contains(scan.Log, token) {
 		t.Fatalf("scan status=%s, findings=%d, log=%s", scan.Status, scan.FindingsCount, scan.Log)
 	}
 	var count int64
@@ -323,7 +324,7 @@ func TestStreamedCaptureIsImmutableAndFailureKeepsFinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := &Worker{DB: gdb, DataDir: t.TempDir()}
-	raw := []byte(`{"id":"F1","title":"streamed bug","severity":"High","location":"parser.go:1"}`)
+	raw := []byte(`{"id":"F1","title":"streamed bug","severity":"High","location":"parser.go:1","trace":"User input reaches exec via handler.Run without quoting."}`)
 	writePoCTestFile(t, w.workRoot(scan.ID), "poc/F1/run.sh", []byte("original"))
 	finding, err := w.PersistStreamedFinding(&scan, raw)
 	if err != nil {
@@ -342,7 +343,7 @@ func TestStreamedCaptureIsImmutableAndFailureKeepsFinding(t *testing.T) {
 		t.Fatalf("original capture replaced: %+v, %v", files, err)
 	}
 	writePoCTestFile(t, w.workRoot(scan.ID), "poc/F2/large", make([]byte, poc.MaxFileBytes+1))
-	if _, err := w.PersistStreamedFinding(&scan, []byte(`{"id":"F2","title":"oversize PoC","severity":"High","location":"parser.go:2"}`)); err == nil {
+	if _, err := w.PersistStreamedFinding(&scan, []byte(`{"id":"F2","title":"oversize PoC","severity":"High","location":"parser.go:2","trace":"User input reaches exec via handler.Run without quoting."}`)); err == nil {
 		t.Fatal("oversize capture accepted")
 	}
 	var count int64
@@ -372,7 +373,7 @@ func TestStreamedFindingSkipsCaptureQueryWithoutDirectory(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = gdb.Callback().Query().Remove(callback) })
 	w := &Worker{DB: gdb, DataDir: t.TempDir()}
-	raw := []byte(`{"id":"F1","title":"no capture yet","severity":"High","location":"parser.go:1"}`)
+	raw := []byte(`{"id":"F1","title":"no capture yet","severity":"High","location":"parser.go:1","trace":"User input reaches exec via handler.Run without quoting."}`)
 	for range 2 {
 		if _, err := w.PersistStreamedFinding(&scan, raw); err != nil {
 			t.Fatal(err)
@@ -431,6 +432,57 @@ func TestCaptureWarningPreservesAdvisoryVerdictsAndFailOn(t *testing.T) {
 			}
 			if audit.Status != "bypass" || audit.FindingIDs != strconv.FormatUint(uint64(finding.ID), 10) {
 				t.Fatalf("audit verdict lost finding: %+v", audit)
+			}
+		})
+	}
+}
+
+func TestStageFindingPoCForVerifyAndMinimizeKind(t *testing.T) {
+	gdb := dbtest.Open(t)
+	repo := db.Repository{URL: "https://example.com/poc", Name: "poc"}
+	if err := gdb.Create(&repo).Error; err != nil {
+		t.Fatal(err)
+	}
+	source := db.Scan{RepositoryID: repo.ID, Status: db.ScanDone}
+	if err := gdb.Create(&source).Error; err != nil {
+		t.Fatal(err)
+	}
+	finding := db.Finding{ScanID: source.ID, RepositoryID: repo.ID, Title: "bug", Severity: "High", Location: "parser.go:1"}
+	if err := gdb.Create(&finding).Error; err != nil {
+		t.Fatal(err)
+	}
+	run := []byte("#!/bin/sh\n./parse < input.bin\n")
+	files, err := json.Marshal([]poc.File{{Path: "run.sh", Data: run, SHA256: poc.Digest(run), Executable: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gdb.Create(&db.FindingPoC{FindingID: finding.ID, ScanID: source.ID, Commit: "original", Files: files}).Error; err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{DB: gdb, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	cases := []struct {
+		skill db.Skill
+		want  bool
+	}{
+		{db.Skill{Name: verifySkillName, OutputKind: "verify"}, true},
+		{db.Skill{Name: minimizeSkillName, OutputKind: "minimize"}, true},
+		{db.Skill{Name: "custom-shrinker", OutputKind: "minimize"}, true},
+		{db.Skill{Name: "mitigate", OutputKind: "mitigation"}, false},
+	}
+	for _, tc := range cases {
+		want := tc.want
+		t.Run(tc.skill.Name, func(t *testing.T) {
+			workRoot := t.TempDir()
+			scan := db.Scan{RepositoryID: repo.ID, FindingID: &finding.ID}
+			if err := w.stageFindingPoC(workRoot, &scan, &tc.skill); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(workRoot, "poc", "run.sh"))
+			if staged := err == nil; staged != want {
+				t.Fatalf("staged = %v, want %v (err %v)", staged, want, err)
+			}
+			if want && !bytes.Equal(data, run) {
+				t.Errorf("staged run.sh = %q, want %q", data, run)
 			}
 		})
 	}

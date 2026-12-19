@@ -49,16 +49,22 @@ func RepoDiskUsage(dataDir string, repo db.Repository) int64 {
 // and stores it on the row, so the repo list can read the badge from a
 // column instead of walking the filesystem per row (#126). Best-effort:
 // called after a scan finishes, when the cache has just changed; a load or
-// walk failure is logged and the stored value is left as-is.
-func (w *Worker) refreshRepoDiskUsage(repoID uint) {
+// walk failure is logged and the stored value is left as-is. keepUpdatedAt
+// writes through UpdateColumn, which leaves updated_at, the repository list's
+// sort key, alone.
+func (w *Worker) refreshRepoDiskUsage(repoID uint, keepUpdatedAt bool) {
 	var repo db.Repository
 	if err := w.DB.First(&repo, repoID).Error; err != nil {
 		w.Log.Warn("disk usage refresh: load repo", "repo", repoID, "err", err)
 		return
 	}
 	usage := RepoDiskUsage(w.DataDir, repo)
-	if err := w.DB.Model(&db.Repository{}).Where("id = ?", repoID).
-		Update("disk_bytes", usage).Error; err != nil {
+	q := w.DB.Model(&db.Repository{}).Where("id = ?", repoID)
+	update := q.Update
+	if keepUpdatedAt {
+		update = q.UpdateColumn
+	}
+	if err := update("disk_bytes", usage).Error; err != nil {
 		w.Log.Warn("disk usage refresh: store", "repo", repoID, "err", err)
 	}
 }
@@ -139,7 +145,8 @@ func (w *Worker) prepareRepoSrcWithOptions(
 		return "", err
 	}
 	cacheSrc, err := ensureCloneWithOptions(
-		ctx, db.Repository{URL: url}, cacheRoot, options.FullHistory, ref, options.RecurseSubmodules, emit,
+		ctx, db.Repository{URL: url}, cacheRoot, options.FullHistory, ref,
+		submoduleOptions{recurse: options.RecurseSubmodules, credentialURLs: w.SubmoduleCredentialURLs}, emit,
 	)
 	if err != nil {
 		return "", err
@@ -185,7 +192,8 @@ func (w *Worker) prepareSkillRepoSrc(
 		err = checkWorkspaceCap(workRoot, workspaceCap)
 	}
 	if err == nil || !options.FullHistory || ctx.Err() != nil ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.As(err, new(*clone.RefNotFoundError)) {
 		return commit, err
 	}
 	emit(Event{Kind: KindText, Text: fmt.Sprintf("full history unavailable (%v); continuing with a shallow clone", err)})
@@ -214,11 +222,14 @@ func (w *Worker) prepareSkillRepoSrcOnce(
 // EnsureCommit deepens the per-URL cache so commit becomes reachable.
 // No-op when the commit is already present (the common case after the
 // scan that recorded it) or the cache is missing. Acquires the per-URL
-// lock so a concurrent scan does not race the fetch.
+// lock so a concurrent scan does not race the fetch, and gives up waiting
+// for it once ctx is done.
 func (w *Worker) EnsureCommit(ctx context.Context, url, commit string) error {
-	mu := w.cacheMutex(url)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock, err := w.lockCacheContext(ctx, url)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return repoCache(w.DataDir).EnsureCommit(ctx, url, strings.ToLower(commit))
 }
 

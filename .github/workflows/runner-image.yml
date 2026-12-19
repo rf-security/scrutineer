@@ -113,7 +113,7 @@ jobs:
           docker run --rm scrutineer-runner:ci harness-proxy -h
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -125,7 +125,7 @@ jobs:
 
       - name: Log in to GHCR
         if: github.event_name == 'push'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -135,6 +135,15 @@ jobs:
         env:
           SCRUTINEER_TEST_RUNNER_IMAGE: scrutineer-runner:ci
         run: go test ./internal/worker -run '^TestIntegration_FocusProfile$' -count=1 -v
+
+      # Rootless BuildKit creates a user namespace, which Ubuntu 24.04 restricts
+      # through AppArmor by default.
+      - name: Test isolated Dockerfile build
+        env:
+          SCRUTINEER_TEST_RUNNER_IMAGE: scrutineer-runner:ci
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          go test ./internal/worker -run '^TestIntegration_DockerfileBuild$' -count=1 -v
 
       # Push by digest only; the merge job assembles the tagged multi-arch
       # manifest. Reuses the buildx cache from the smoke build above.
@@ -171,7 +180,7 @@ jobs:
     name: merge manifest
     needs: build
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -185,7 +194,7 @@ jobs:
           merge-multiple: true
 
       - name: Log in to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}

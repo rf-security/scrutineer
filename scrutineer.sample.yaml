@@ -12,6 +12,24 @@
 # Listen address for the web UI + skill API.
 # addr: 127.0.0.1:8080
 
+# Hostnames and IP literals accepted in the Host header alongside 127.0.0.1,
+# localhost and ::1. That check is the defence against DNS rebinding, so list
+# only names whose DNS you control, such as the one a reverse proxy forwards.
+# Entries match the Host exactly, without its port: no wildcards, no CIDR
+# ranges. A listed Host opens the browser UI and the /api/v1 export, import
+# and delete endpoints, which still require the operator token, and
+# /claim-check, which takes no token and answers only once federation_salt is
+# set. The skill API under /api/ never checks the Host and is unaffected.
+# This does not change which interfaces listen: a proxy on this host can keep
+# the loopback addr above, while anything connecting from another machine
+# needs a non-loopback addr. Setting it silences the non-loopback addr warning.
+# Serve a listed name over HTTPS from the browser to the proxy: the /login
+# link carries the operator token and the cookie it sets is not marked Secure.
+# Scrutineer itself serves plain HTTP, so keep the hop from the proxy to it on
+# loopback or a private link.
+# allowed_hosts:
+#   - scrutineer.internal
+
 # Where scan workspaces and (for the default sqlite backend) the database
 # file live.
 # data: ./data
@@ -35,6 +53,14 @@
 # existing clones on next scan. Full clones use significantly more disk
 # and are slower for large repos — only flip if a skill needs history.
 # clone: shallow
+
+# Skills that set recurse_submodules fetch submodules without the host's git
+# credential helper, so private submodules are skipped and the scan log says
+# so. List https URL prefixes here to fetch matching submodules with the
+# helper. A scanned repository can name any repository under these prefixes
+# in its .gitmodules and have it fetched into its workspace.
+# submodule_credential_urls:
+#   - https://github.com/my-org
 
 # Monorepo sub-package handling. A repo submitted as `url#sub/dir` (or a
 # GitHub `.../tree/<branch>/<sub/dir>` URL) scans just that sub-package.
@@ -140,8 +166,17 @@
 # scans so Codex can safely rotate its refresh token. CODEX_API_KEY and
 # OPENAI_API_KEY must be unset when this is configured, preventing accidental
 # use of Platform API credits.
+#
+# cyber_access_program selects the cyber access program for Codex requests
+# (the Responses API's access_programs.cyber), passed as
+# `codex exec --cyber-access-program`: standard, daybreak_blue (reduced
+# refusals on mainline models), or daybreak_red (cyber models). Leave unset
+# for the server default. The account and model must already be enrolled;
+# this only selects the program. It is independent of auth_file and also
+# works with CODEX_API_KEY.
 # codex:
 #   auth_file: ~/.config/scrutineer/codex-rubygems/auth.json
+#   cyber_access_program: daybreak_blue
 
 # Provider-scoped OpenCode settings. The key matches the provider prefix in a
 # model id. api_key_env is read from Scrutineer's host environment and converted
@@ -197,11 +232,12 @@
 #   - artifactory.internal
 #   - "*.mycorp.net"
 
-# Point scan package managers (npm, pip, uv, Go, pub, Hex) at an existing
-# package repository or caching proxy. git_pkgs_proxy derives the npm, PyPI, Go
-# and pub URLs; Hex needs an explicit hex key. An explicit key overrides the
-# derived one. HTTPS only, no credentials in the URL. The hosts join the egress
-# allowlist unless hardened. See docs/package-repositories.md.
+# Point scan package managers (npm, pip, uv, Go, pub, Bundler, Maven, Hex)
+# at an existing package repository or caching proxy. git_pkgs_proxy derives the
+# npm, PyPI, Go, pub, RubyGems and Maven URLs; Hex needs an explicit hex key. An
+# explicit key overrides the derived one. HTTPS only, no credentials in the URL.
+# The hosts join the egress allowlist unless hardened. See
+# docs/package-repositories.md.
 # package_repositories:
 #   git_pkgs_proxy: https://pkgs.example.com
 #   npm: https://npm.mycorp.net/repository/npm/
@@ -226,6 +262,22 @@
 #       - registry.npmjs.org:443
 #       - pypi.org:443
 
+# Candidate experiments trial a model, effort or SKILL.md body on a sample of
+# finished production scans of one skill. Each sampled scan gets a candidate
+# pinned to the same commit and scope, which writes no findings and starts no
+# follow-up work. sample_one_in is required; set at least one of model (a
+# concrete id from models:), effort or prompt_file (an absolute path to a
+# replacement SKILL.md body without frontmatter). Needs the container runner
+# for that skill. See docs/candidate-experiments.md.
+# candidate_experiments:
+#   deep-dive-opus:
+#     skill: security-deep-dive
+#     sample_one_in: 10
+#     model: claude-opus-5
+#     effort: max
+#     max_cost_usd: 20
+#     prompt_file: /etc/scrutineer/deep-dive-candidate.md
+
 # Enrich repositories from ecosyste.ms: the per-repository cache refreshed
 # before each scan, the eager warm when a repository is added, and the PURL to
 # repository resolution behind SBOM and dependency import. false stops every
@@ -243,9 +295,10 @@
 # with nothing to run against. Flag: -ecosystems-enrichment.
 # ecosystems_enrichment: true
 
-# Threat-model and verify scans look the repository up in Anthropic's OSS
-# Scanner registry (or its .oss-scanner/ files) and stage the maintainer
-# threat model and Dockerfile as read-only reference data. The registry fetch
+# Threat-model, verify, patch, disclose and public-issue scans look the
+# repository up in Anthropic's OSS Scanner registry (or its .oss-scanner/
+# files) and stage the maintainer files each one uses (threat model,
+# Dockerfile, patch or report guidelines) as reference data. The registry fetch
 # is best-effort and never fails a scan. See docs/oss-scanner.md.
 # oss_scanner: true
 # oss_scanner_registry: https://github.com/anthropics/oss-scanner
@@ -253,6 +306,10 @@
 # How many scans run in parallel. Default is 4; raise on bigger hosts,
 # lower if you want model calls serialised.
 # concurrency: 4
+
+# Most queued or running scans one repository may have before a running
+# skill's enqueue through the scan API is refused. Default is 32.
+# max_agent_api_open_scans_per_repository: 32
 
 # Wall-clock limit for one scan. Scans that exceed this are killed and
 # marked failed. Go duration syntax ("30m", "1h30m", "2h").

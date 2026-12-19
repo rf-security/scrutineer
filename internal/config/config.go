@@ -8,14 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
+	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
-	"go.yaml.in/yaml/v3"
+	"github.com/git-pkgs/clone"
+	"go.yaml.in/yaml/v4"
 
 	"scrutineer/internal/akrites"
 	"scrutineer/internal/egressgrant"
@@ -29,7 +33,11 @@ const DefaultPath = "./scrutineer.yaml"
 // Config mirrors the supported YAML keys. Every field is optional; missing
 // fields leave the corresponding flag at its built-in default.
 type Config struct {
-	Addr         string   `yaml:"addr"`
+	Addr string `yaml:"addr"`
+	// AllowedHosts are hostnames and IP literals the web server accepts in
+	// the Host header alongside the loopback set, for a reverse proxy that
+	// forwards its own name. Config-file-only.
+	AllowedHosts []string `yaml:"allowed_hosts"`
 	Data         string   `yaml:"data"`
 	Effort       string   `yaml:"effort"`
 	DefaultModel string   `yaml:"default_model"`
@@ -115,12 +123,19 @@ type Config struct {
 	// one scan from the repository page. Like EgressPolicies they are
 	// config-file-only and need --hardened. The name is what a scan records.
 	ScanEgressPolicies map[string]EgressPolicy `yaml:"scan_egress_policies"`
+	// CandidateExperiments trial a model, effort or prompt against sampled
+	// production scans of one skill. Config-file-only: nothing a scan, a skill
+	// file or the UI says can create, select or change one.
+	CandidateExperiments map[string]CandidateExperiment `yaml:"candidate_experiments"`
 	// Concurrency controls how many scans the worker runs in parallel.
 	// 0 or negative leaves the built-in default (see queue.DefaultWorkerConcurrency).
 	Concurrency int `yaml:"concurrency"`
 	// Clone selects the clone-depth strategy: "shallow" (default, --depth 1)
 	// or "full" (no depth limit). Empty means use the built-in default.
 	Clone string `yaml:"clone"`
+	// SubmoduleCredentialURLs lists https URL prefixes whose submodules are
+	// fetched with the host's git credential helper.
+	SubmoduleCredentialURLs []string `yaml:"submodule_credential_urls"`
 	// ScanTimeout is the wall-clock limit for a single scan, as a Go
 	// duration string ("30m", "1h"). Empty leaves the built-in default.
 	ScanTimeout string `yaml:"scan_timeout"`
@@ -128,6 +143,10 @@ type Config struct {
 	BackendPreflightTTL string `yaml:"backend_preflight_ttl"`
 	// MaxTurns is passed as --max-turns to claude-code. 0 means no limit.
 	MaxTurns int `yaml:"max_turns"`
+	// MaxAgentAPIOpenScansPerRepository caps queued or running scans per
+	// repository before a scan-token enqueue is refused with 429.
+	// 0 or negative leaves the built-in default (see web.DefaultMaxAgentAPIOpenScansPerRepository).
+	MaxAgentAPIOpenScansPerRepository int `yaml:"max_agent_api_open_scans_per_repository"`
 	// ModelBaseURL overrides the default model API endpoint for the
 	// active backend. When set, the hostname is automatically added to
 	// the egress allowlist. Each harness applies it its own way (claude:
@@ -197,12 +216,17 @@ type Config struct {
 	// row set from the result, so denying them the domain would let an empty
 	// answer wipe rows already recorded. Nil (the default) leaves enrichment on.
 	EcosystemsEnrichment *bool `yaml:"ecosystems_enrichment"`
-	// OSSScanner gates the Anthropic OSS Scanner registry lookup for
-	// threat-model and verify scans. Nil (the default) leaves it on.
+	// OSSScanner gates the Anthropic OSS Scanner registry lookup for the
+	// skills that stage maintainer files. Nil (the default) leaves it on.
 	OSSScanner *bool `yaml:"oss_scanner"`
 	// OSSScannerRegistry overrides the registry git URL. Empty uses
 	// ossscanner.DefaultRegistryURL.
 	OSSScannerRegistry string `yaml:"oss_scanner_registry"`
+	// OSSScannerBuild builds the maintainer Dockerfile a verify scan stages,
+	// in rootless BuildKit on an isolated network with public internet access
+	// through the egress proxy. Nil or false (the default) leaves the
+	// Dockerfile as build guidance only.
+	OSSScannerBuild *bool `yaml:"oss_scanner_build"`
 	// Database selects the persistence backend. When omitted, scrutineer
 	// keeps an embedded SQLite database file inside the data directory (the
 	// historical behaviour). Set driver: postgres with a dsn to point at an
@@ -262,6 +286,10 @@ type Config struct {
 // Codex groups settings that apply only to the Codex backend.
 type Codex struct {
 	AuthFile string `yaml:"auth_file"`
+	// CyberAccessProgram selects the Responses API access_programs.cyber
+	// value (standard, daybreak_blue, daybreak_red) via codex exec
+	// --cyber-access-program. Empty leaves Codex's server default.
+	CyberAccessProgram string `yaml:"cyber_access_program"`
 }
 
 // Opencode groups settings that apply only to the OpenCode backend.
@@ -301,6 +329,18 @@ type EgressPolicy struct {
 	Allow []string `yaml:"allow"`
 }
 
+// CandidateExperiment is one candidate_experiments entry. There is no backend,
+// profile, egress or permission key: the backend is process-wide and egress is
+// copied from the baseline scan.
+type CandidateExperiment struct {
+	Skill       string  `yaml:"skill"`
+	SampleOneIn int     `yaml:"sample_one_in"`
+	Model       string  `yaml:"model"`
+	Effort      string  `yaml:"effort"`
+	MaxCostUSD  float64 `yaml:"max_cost_usd"`
+	PromptFile  string  `yaml:"prompt_file"`
+}
+
 const maxTCPPort = 65535
 
 var (
@@ -308,7 +348,20 @@ var (
 	opencodeProviderID   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 	environmentName      = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	binaryName           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+	allowedHostName      = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 )
+
+// validateAllowedHosts accepts exact hostnames and IP literals. A CIDR, a
+// wildcard or a port can never equal the port-stripped Host it is compared
+// with, so it is refused instead of silently matching nothing.
+func validateAllowedHosts(hosts []string) error {
+	for _, h := range hosts {
+		if net.ParseIP(h) == nil && !allowedHostName.MatchString(h) {
+			return fmt.Errorf("allowed_hosts: %q is not a hostname or IP literal", h)
+		}
+	}
+	return nil
+}
 
 var reservedOpencodePassEnv = map[string]bool{
 	"ALL_PROXY":                     true,
@@ -329,7 +382,9 @@ var reservedOpencodePassEnv = map[string]bool{
 	"OPENCODE_DISABLE_SHARE":        true,
 	"OPENCODE_LOG_LEVEL":            true,
 	"OPENCODE_PRINT_LOGS":           true,
-	"XDG_DATA_HOME":                 true,
+	// worker.OpencodeAPIKeyVar, which carries the api_key_env credential.
+	"SCRUTINEER_OPENCODE_API_KEY": true,
+	"XDG_DATA_HOME":               true,
 }
 
 // ValidateOpencode checks the provider map before any scan can use it. The
@@ -395,6 +450,35 @@ func ValidateScanEgressPolicies(policies map[string]EgressPolicy) error {
 		}
 		return nil
 	})
+}
+
+// ValidateCandidateExperiments checks the shape of each entry. Whether the
+// skill and model exist is checked at startup, once skills are loaded.
+func ValidateCandidateExperiments(experiments map[string]CandidateExperiment) error {
+	for name, e := range experiments {
+		if !scanEgressPolicyName.MatchString(name) {
+			return fmt.Errorf("candidate_experiments: experiment name %q must be 1 to 64 lowercase letters, digits, '.', '_' or '-' and start with a letter or digit", name)
+		}
+		if e.Skill == "" {
+			return fmt.Errorf("candidate_experiments.%s.skill: required", name)
+		}
+		if e.SampleOneIn < 1 {
+			return fmt.Errorf("candidate_experiments.%s.sample_one_in: must be at least 1, got %d", name, e.SampleOneIn)
+		}
+		if err := ValidateEffort(e.Effort); err != nil {
+			return fmt.Errorf("candidate_experiments.%s.%w", name, err)
+		}
+		if math.IsNaN(e.MaxCostUSD) || math.IsInf(e.MaxCostUSD, 0) || e.MaxCostUSD < 0 {
+			return fmt.Errorf("candidate_experiments.%s.max_cost_usd: must be a finite non-negative number, got %v", name, e.MaxCostUSD)
+		}
+		if e.PromptFile != "" && !filepath.IsAbs(e.PromptFile) {
+			return fmt.Errorf("candidate_experiments.%s.prompt_file: %q must be an absolute path", name, e.PromptFile)
+		}
+		if e.Model == "" && e.Effort == "" && e.PromptFile == "" {
+			return fmt.Errorf("candidate_experiments.%s.model: at least one of model, effort or prompt_file must be set", name)
+		}
+	}
+	return nil
 }
 
 func validateEgressPolicySet(key, noun string, policies map[string]EgressPolicy, checkName func(string) error) error {
@@ -607,6 +691,8 @@ func ValidateEffort(s string) error {
 // Load reads a YAML config from path. Returns (nil, nil) when the file
 // does not exist and the caller passed "" or DefaultPath — making config
 // fully opt-in. Explicit paths that don't exist are an error.
+//
+//nolint:gocognit // flat: one guarded validation per config key
 func Load(path string) (*Config, error) {
 	explicit := path != "" && path != DefaultPath
 	if path == "" {
@@ -633,8 +719,14 @@ func Load(path string) (*Config, error) {
 	if c.ModelBaseURL == "" && c.LegacyAnthropicBaseURL != "" {
 		c.ModelBaseURL = c.LegacyAnthropicBaseURL
 	}
+	if err := validateAllowedHosts(c.AllowedHosts); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
 	if err := ValidateClone(c.Clone); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := clone.ValidateSubmoduleCredentialURLs(c.SubmoduleCredentialURLs); err != nil {
+		return nil, fmt.Errorf("parse config %s: submodule_credential_urls: %w", path, err)
 	}
 	if err := ValidateRuntime(c.Runtime); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
@@ -667,6 +759,9 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	if err := ValidateScanEgressPolicies(c.ScanEgressPolicies); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := ValidateCandidateExperiments(c.CandidateExperiments); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	if err := ValidatePackageRepositories(c.PackageRepositories); err != nil {

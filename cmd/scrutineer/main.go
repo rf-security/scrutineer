@@ -3,7 +3,10 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -147,6 +150,9 @@ type flags struct {
 	// set records which flags were passed on the command line so merge
 	// knows not to let the config file override them.
 	set map[string]bool
+
+	// codexCyberAccessProgram is codex.cyber_access_program (config-only).
+	codexCyberAccessProgram string
 }
 
 // validateFederation refuses a federation salt without a contact:
@@ -326,6 +332,7 @@ func (f *flags) merge(cfg *config.Config) {
 	if cfg.Codex.AuthFile != "" {
 		f.codexAuthFile = cfg.Codex.AuthFile
 	}
+	f.codexCyberAccessProgram = cfg.Codex.CyberAccessProgram
 	if cfg.Runtime != "" && !f.set["runtime"] {
 		f.runtime = cfg.Runtime
 	}
@@ -545,16 +552,8 @@ func validateFlags(f *flags) error {
 	if _, err := worker.HarnessByName(f.backend); err != nil {
 		return err
 	}
-	if f.codexAuthFile != "" {
-		if f.backend != "codex" {
-			return fmt.Errorf("codex.auth_file requires backend %q", "codex")
-		}
-		if os.Getenv("CODEX_API_KEY") != "" || os.Getenv("OPENAI_API_KEY") != "" {
-			return errors.New("codex.auth_file cannot be combined with CODEX_API_KEY or OPENAI_API_KEY; unset API keys to prevent accidental credit usage")
-		}
-		if err := worker.ValidateCodexAuthFile(f.codexAuthFile); err != nil {
-			return err
-		}
+	if err := validateCodexFlags(f); err != nil {
+		return err
 	}
 	if err := config.ValidateRuntime(f.runtime); err != nil {
 		return err
@@ -578,6 +577,29 @@ func validateFlags(f *flags) error {
 		return err
 	}
 	return validateModelBaseURL(f.modelBaseURL, f.trustedModelHost)
+}
+
+// validateCodexFlags checks the config-only codex block: both settings are
+// codex-specific, and the account credential must not be mixed with API keys.
+func validateCodexFlags(f *flags) error {
+	if f.codexCyberAccessProgram != "" {
+		if f.backend != "codex" {
+			return fmt.Errorf("codex.cyber_access_program requires backend %q", "codex")
+		}
+		if err := worker.ValidateCodexCyberAccessProgram(f.codexCyberAccessProgram); err != nil {
+			return err
+		}
+	}
+	if f.codexAuthFile == "" {
+		return nil
+	}
+	if f.backend != "codex" {
+		return fmt.Errorf("codex.auth_file requires backend %q", "codex")
+	}
+	if os.Getenv("CODEX_API_KEY") != "" || os.Getenv("OPENAI_API_KEY") != "" {
+		return errors.New("codex.auth_file cannot be combined with CODEX_API_KEY or OPENAI_API_KEY; unset API keys to prevent accidental credit usage")
+	}
+	return worker.ValidateCodexAuthFile(f.codexAuthFile)
 }
 
 // validateModelProxyFlags refuses a -model-proxy configuration this narrow
@@ -618,10 +640,13 @@ func isLoopbackListenAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func warnIfNonLoopbackListenAddr(log *slog.Logger, addr string) {
-	if !isLoopbackListenAddr(addr) {
-		log.Warn("a non-loopback bind exposes the UI and API to the network with the operator token as their only credential", "addr", addr)
+// warnIfNonLoopbackListenAddr stays quiet once allowed_hosts is set, since
+// listing a non-loopback Host is the operator opting in to remote access.
+func warnIfNonLoopbackListenAddr(log *slog.Logger, addr string, allowedHosts []string) {
+	if len(allowedHosts) > 0 || isLoopbackListenAddr(addr) {
+		return
 	}
+	log.Warn("a non-loopback bind exposes the UI and API to the network with the operator token as their only credential", "addr", addr)
 }
 
 func configureBackendEnvironment(f *flags, log *slog.Logger) {
@@ -696,27 +721,33 @@ func newApp(f *flags, cfg *config.Config, log *slog.Logger, setup runnerSetup) (
 	}
 
 	w := &worker.Worker{
-		DB:                    gdb,
-		Log:                   log,
-		DataDir:               filepath.Join(f.dataDir, "work"),
-		APIBase:               apiBase,
-		ForkOrg:               f.forkOrg,
-		MetadataDir:           f.metadataDir,
-		Runner:                runner,
-		OSSScannerRegistry:    ossScannerRegistry(cfg),
-		FullClone:             f.fullClone(),
-		ScanTimeout:           f.scanTimeout,
-		SchemaStrict:          f.schemaStrict,
-		DowngradeOnOverage:    f.downgradeOnOverage,
-		PauseOnOverage:        f.pauseOnOverage,
-		AutoRejectMissedCount: f.autoRejectMissedCount,
-		SubprojectScope:       f.subprojectScope,
-		MonorepoAttribution:   f.monorepoAttribution,
+		DB:                      gdb,
+		Log:                     log,
+		DataDir:                 filepath.Join(f.dataDir, "work"),
+		APIBase:                 apiBase,
+		ForkOrg:                 f.forkOrg,
+		MetadataDir:             f.metadataDir,
+		Runner:                  runner,
+		OSSScannerRegistry:      ossScannerRegistry(cfg),
+		DockerfileBuilder:       ossScannerBuilder(cfg, runner, log),
+		FullClone:               f.fullClone(),
+		SubmoduleCredentialURLs: cfg.SubmoduleCredentialURLs,
+		ScanTimeout:             f.scanTimeout,
+		SchemaStrict:            f.schemaStrict,
+		DowngradeOnOverage:      f.downgradeOnOverage,
+		PauseOnOverage:          f.pauseOnOverage,
+		AutoRejectMissedCount:   f.autoRejectMissedCount,
+		SubprojectScope:         f.subprojectScope,
+		MonorepoAttribution:     f.monorepoAttribution,
 		OnEvent: func(scanID, repoID uint, name, data string) {
 			broker.Publish(web.Event{Name: name, Data: data, ScanID: scanID, RepoID: repoID})
 		},
 	}
 	w.BackendPreflight, err = configuredBackendPreflight(f.backendPreflightTTL)
+	if err != nil {
+		return nil, err
+	}
+	w.CandidateExperiments, err = validateCandidateExperiments(cfg, gdb, w)
 	if err != nil {
 		return nil, err
 	}
@@ -732,6 +763,7 @@ func newApp(f *flags, cfg *config.Config, log *slog.Logger, setup runnerSetup) (
 	srv.SkillsRepoSHA = skillsRepoSHA
 	srv.ModelProxy = worker.ModelProxyOf(runner)
 	srv.ScanEgressPolicies = slices.Sorted(maps.Keys(cfg.ScanEgressPolicies))
+	srv.AllowedHosts = cfg.AllowedHosts
 	srv.Version = version
 	build := readBuildMetadata()
 	srv.Commit = build.Commit
@@ -746,6 +778,7 @@ func newApp(f *flags, cfg *config.Config, log *slog.Logger, setup runnerSetup) (
 	srv.MonorepoAttribution = f.monorepoAttribution
 	srv.VINCE = cfg.VINCE
 	srv.Akrites = cfg.Akrites
+	srv.MaxAgentAPIOpenScansPerRepository = cfg.MaxAgentAPIOpenScansPerRepository
 	srv.FederationPublicFeed = f.federationPublicFeed
 	srv.FederationMembersFeed = f.federationMembersFeed
 	srv.FederationImportFeeds = f.federationImportFeeds
@@ -784,6 +817,9 @@ func run(log *slog.Logger) error {
 	go srv.StartRepositoryHealthScorer(ctx)
 	go srv.StartFederation(ctx)
 	go srv.StartAkritesPoller(ctx)
+	if b := a.worker.DockerfileBuilder; b != nil {
+		go b.StartExpiredSweep(ctx, log)
+	}
 
 	httpSrv := &http.Server{Addr: f.addr, Handler: srv.Handler(), ReadHeaderTimeout: shutdownTimeout}
 	go func() {
@@ -839,7 +875,7 @@ func loadConfigFor(f *flags, log *slog.Logger) (*flags, *config.Config, error) {
 	if err := validateEgressPolicies(f, cfg); err != nil {
 		return nil, nil, err
 	}
-	warnIfNonLoopbackListenAddr(log, f.addr)
+	warnIfNonLoopbackListenAddr(log, f.addr, cfg.AllowedHosts)
 	// When --selinux is given explicitly, surface the host's SELinux mode at
 	// startup so the operator can confirm what scrutineer detected (e.g. that an
 	// enforcing host will get the :z relabel, or that --selinux=off on an
@@ -1058,6 +1094,10 @@ func resolveProfilesDir(f *flags, cfg *config.Config, log *slog.Logger) error {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 		return fmt.Errorf("stat profiles directory: %w", err)
 	}
+	return materializeBundledProfiles(f, log)
+}
+
+func materializeBundledProfiles(f *flags, log *slog.Logger) error {
 	dir, hash, err := bundledassets.Materialize(bundledprofiles.FS, f.dataDir, "bundled-profiles")
 	if err != nil {
 		return fmt.Errorf("materialize bundled profiles: %w", err)
@@ -1183,6 +1223,8 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 	if err != nil {
 		return nil, "", err
 	}
+	scanConfigDir := scanConfigRoot(f.dataDir)
+	removeScanConfigRoot(scanConfigDir, log)
 	policies, err := egressPolicyGrants(cfg)
 	if err != nil {
 		return nil, "", err
@@ -1252,7 +1294,10 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 	// Skills inside the container reach the host via the runtime's host endpoint,
 	// which the egress proxy rewrites to 127.0.0.1 when dialing the app.
 	apiBase := "http://" + net.JoinHostPort(apiHost, addrPort(f.addr)) + "/api"
-	packageEnv := packageRepositoryEnv(cfg, log)
+	packageEnv, packageConfigDir, err := packageRepositorySettings(cfg, f.dataDir, log)
+	if err != nil {
+		return nil, "", fmt.Errorf("package_repositories: %w", err)
+	}
 	runner := worker.ContainerRunner{
 		Image:               f.runnerImage,
 		Effort:              f.effort,
@@ -1278,9 +1323,14 @@ func setupRunner(f *flags, cfg *config.Config, log *slog.Logger) (worker.SkillRu
 		EgressPolicies:     policies,
 		ScanEgressPolicies: scanPolicies,
 		PackageEnv:         packageEnv,
+		PackageConfigDir:   packageConfigDir,
+		MavenRepository:    mavenRepository(cfg),
+		ScanConfigRoot:     scanConfigDir,
 		OpencodeProviders:  opencodeProviders,
 		OpencodeReadiness:  worker.NewOpencodeReadinessCache(),
 		CodexAccountAuth:   worker.NewCodexAccountAuth(f.codexAuthFile),
+
+		CodexCyberAccessProgram: f.codexCyberAccessProgram,
 	}
 	if err := applyModelProxy(f, log, apiHost, &runner); err != nil {
 		return nil, "", err
@@ -1410,6 +1460,91 @@ func warnUnknownHostSkills(log *slog.Logger, gdb *gorm.DB, names []string) {
 	}
 }
 
+const maxCandidatePromptBytes = 256 << 10
+
+// validateCandidateExperiments resolves candidate_experiments against the
+// loaded skills, the model pick list and the runner. The runner and
+// host_skills are fixed for the life of the process, so a config change needs
+// a restart, and dispatch then cancels queued candidates whose fingerprint
+// moved.
+func validateCandidateExperiments(cfg *config.Config, gdb *gorm.DB, w *worker.Worker) (map[string]worker.CandidateExperiment, error) {
+	if len(cfg.CandidateExperiments) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]worker.CandidateExperiment, len(cfg.CandidateExperiments))
+	for _, name := range slices.Sorted(maps.Keys(cfg.CandidateExperiments)) {
+		exp, err := resolveCandidateExperiment(gdb, w, name, cfg.CandidateExperiments[name])
+		if err != nil {
+			return nil, err
+		}
+		out[name] = exp
+	}
+	return out, nil
+}
+
+func resolveCandidateExperiment(gdb *gorm.DB, w *worker.Worker, name string, c config.CandidateExperiment) (worker.CandidateExperiment, error) {
+	var sk db.Skill
+	err := gdb.Select("output_kind").Where("name = ? AND active = ?", c.Skill, true).First(&sk).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.skill: no active skill %q", name, c.Skill)
+	}
+	if err != nil {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.skill: %w", name, err)
+	}
+	if sk.OutputKind != "findings" {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.skill: %q has output_kind %q, only findings skills can be trialled", name, c.Skill, sk.OutputKind)
+	}
+	if c.Model != "" && !web.ValidModel(c.Model) {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.model: %q is not a model id from the pick list", name, c.Model)
+	}
+	// Host execution can read the operator token and reach the API with it.
+	if err := w.ValidateExplorationRunner(c.Skill); err != nil {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s: requires a container runner", name)
+	}
+	prompt, err := readCandidatePrompt(c.PromptFile)
+	if err != nil {
+		return worker.CandidateExperiment{}, fmt.Errorf("candidate_experiments.%s.prompt_file: %w", name, err)
+	}
+	exp := worker.CandidateExperiment{
+		Name:        name,
+		Skill:       c.Skill,
+		SampleOneIn: c.SampleOneIn,
+		Model:       c.Model,
+		Effort:      c.Effort,
+		MaxCostUSD:  c.MaxCostUSD,
+		Prompt:      prompt,
+	}
+	if prompt != "" {
+		sum := sha256.Sum256([]byte(prompt))
+		exp.PromptSHA256 = hex.EncodeToString(sum[:])
+	}
+	exp.ConfigSHA256 = worker.CandidateConfigSHA256(exp)
+	return exp, nil
+}
+
+// readCandidatePrompt reads a replacement SKILL.md body. Frontmatter is
+// refused because it would let the file change allowed-tools, output_kind or
+// the schema, which stay those of the Skill row.
+func readCandidatePrompt(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxCandidatePromptBytes {
+		return "", fmt.Errorf("%s is %d bytes, the limit is %d", path, len(b), maxCandidatePromptBytes)
+	}
+	if strings.TrimSpace(string(b)) == "" {
+		return "", fmt.Errorf("%s is empty", path)
+	}
+	if bytes.HasPrefix(b, []byte("---")) {
+		return "", fmt.Errorf("%s starts with frontmatter, only a SKILL.md body is accepted", path)
+	}
+	return string(b), nil
+}
+
 // validateEgressPolicies refuses per-skill and per-scan egress grants that
 // nothing would enforce. Grants are only sound on the per-scan --internal
 // network that --hardened creates. --no-container has no container to confine.
@@ -1518,6 +1653,12 @@ func loadOpencodeProviders(h worker.Harness, providers map[string]config.Opencod
 				return nil, fmt.Errorf("read opencode.providers.%s.config_file: %w", id, err)
 			}
 			configContent = string(content)
+		}
+		if provider.APIKeyEnv != "" {
+			configContent, err = worker.OpencodeConfigWithAPIKey(configContent, id)
+			if err != nil {
+				return nil, fmt.Errorf("opencode.providers.%s: %w", id, err)
+			}
 		}
 		var hostPort string
 		if provider.HostPort > 0 {
@@ -1688,18 +1829,57 @@ func warnPackageRepositoriesIgnored(cfg *config.Config, log *slog.Logger) {
 	}
 }
 
-// packageRepositoryEnv builds the container package manager settings from
-// cfg, or nil when none are configured.
-func packageRepositoryEnv(cfg *config.Config, log *slog.Logger) []string {
+// scanConfigRoot is the absolute directory for per-scan generated config. It
+// must be absolute because it becomes a bind mount source, which the container
+// runtime reads as a named volume otherwise.
+func scanConfigRoot(dataDir string) string {
+	root, err := filepath.Abs(filepath.Join(dataDir, "scan-config"))
+	if err != nil {
+		return ""
+	}
+	return root
+}
+
+// removeScanConfigRoot deletes per-scan config left behind by a process that
+// was killed mid-scan, since each directory holds a proxy credential. An empty
+// root is skipped because the runner then falls back to the system temp dir.
+func removeScanConfigRoot(root string, log *slog.Logger) {
+	if root == "" {
+		return
+	}
+	if err := os.RemoveAll(root); err != nil {
+		log.Warn("stale scan config sweep failed", "err", err)
+	}
+}
+
+// mavenRepository returns the configured maven repository URL, or "" when
+// there is none.
+func mavenRepository(cfg *config.Config) string {
 	if cfg == nil {
-		return nil
+		return ""
+	}
+	return cfg.PackageRepositories.Resolve()["maven"]
+}
+
+// packageRepositorySettings builds the container package manager settings
+// from cfg, writing any config files under dataDir. It returns no settings
+// when none are configured.
+func packageRepositorySettings(cfg *config.Config, dataDir string, log *slog.Logger) ([]string, string, error) {
+	if cfg == nil {
+		return nil, "", nil
 	}
 	repos := cfg.PackageRepositories.Resolve()
 	if len(repos) == 0 {
-		return nil
+		return nil, "", nil
 	}
 	log.Info("package repositories configured", "ecosystems", slices.Sorted(maps.Keys(repos)))
-	return worker.PackageRepositoryEnv(repos)
+	// The directory becomes a bind mount source, which the container runtime
+	// reads as a named volume unless the path is absolute.
+	configDir, err := filepath.Abs(filepath.Join(dataDir, "package-repositories"))
+	if err != nil {
+		return nil, "", fmt.Errorf("resolve package repositories dir: %w", err)
+	}
+	return worker.PackageRepositorySettings(configDir, repos)
 }
 
 func baseURLHost(raw string) string {
@@ -1751,7 +1931,8 @@ func cfgPath(flagValue string) string {
 }
 
 // loadRecipients parses a flat text file of public keys (one per line,
-// '#' comments). Both age X25519 and SSH public keys are accepted. A
+// '#' comments). Age X25519, age post-quantum and SSH public keys are
+// accepted, though post-quantum keys cannot share a file with the others. A
 // configured file that yields zero recipients is treated as an error: the
 // operator asked for encrypted export, so silently loading nothing would
 // only surface later as a confusing 400 at request time. The path is assumed
@@ -1763,6 +1944,7 @@ func loadRecipients(path string) ([]age.Recipient, error) {
 	}
 	defer func() { _ = f.Close() }()
 	var out []age.Recipient
+	postQuantum := 0
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -1772,8 +1954,11 @@ func loadRecipients(path string) ([]age.Recipient, error) {
 		var r age.Recipient
 		var perr error
 		switch {
+		case strings.HasPrefix(line, "age1pq1"):
+			r, perr = age.ParseHybridRecipient(line)
+			postQuantum++
 		case strings.HasPrefix(line, "age1"):
-			r, perr = age.ParseX25519Recipient(line)
+			r, perr = age.ParseX25519Recipient(line) //nolint:staticcheck // existing recipient files hold X25519 keys
 		case strings.HasPrefix(line, "ssh-"):
 			// An agessh recipient keeps no handle on its key, and the feed's
 			// rotation check needs one to notice a membership change, so it is
@@ -1784,7 +1969,7 @@ func loadRecipients(path string) ([]age.Recipient, error) {
 			if err != nil {
 				return nil, err
 			}
-			if r, perr = agessh.ParseRecipient(line); perr == nil {
+			if r, perr = agessh.ParseRecipient(line); perr == nil { //nolint:staticcheck // existing recipient files hold SSH keys
 				r = interchange.Recipient{Recipient: r, Key: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pk)))}
 			}
 		default:
@@ -1800,6 +1985,10 @@ func loadRecipients(path string) ([]age.Recipient, error) {
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no recipients found in %s (expected one age or SSH public key per line)", path)
+	}
+	// age refuses this mix at encryption time, which would fail every export.
+	if postQuantum != 0 && postQuantum != len(out) {
+		return nil, fmt.Errorf("%s mixes post-quantum (age1pq1) recipients with X25519 or SSH ones; age cannot encrypt to both", path)
 	}
 	return out, nil
 }
@@ -1954,6 +2143,38 @@ func defaultPromptPassphrase(keyPath string) ([]byte, error) {
 		return nil, fmt.Errorf("read passphrase: %w", err)
 	}
 	return pass, nil
+}
+
+// ossScannerBuilder sweeps build residue here, before this process starts any
+// build of its own.
+func ossScannerBuilder(cfg *config.Config, runner worker.SkillRunner, log *slog.Logger) *worker.DockerfileBuilder {
+	if cfg == nil || cfg.OSSScannerBuild == nil || !*cfg.OSSScannerBuild || ossScannerRegistry(cfg) == "" {
+		return nil
+	}
+	if split, ok := runner.(worker.HostSplitRunner); ok {
+		runner = split.Container
+	}
+	cr, ok := runner.(worker.ContainerRunner)
+	if !ok {
+		log.Warn("oss_scanner_build needs scans to run in containers; the Dockerfile stays build guidance only")
+		return nil
+	}
+	b := &worker.DockerfileBuilder{
+		Runtime:        cr.Runtime,
+		RunnerImage:    cmp.Or(cr.Image, worker.DefaultRunnerImage),
+		SELinuxRelabel: cr.SELinuxRelabel,
+	}
+	if err := b.SupportError(); err != nil {
+		log.Warn("oss_scanner_build is off; the Dockerfile stays build guidance only", "reason", err)
+		return nil
+	}
+	if removed, err := worker.SweepOrphanDockerfileBuilds(cr.Runtime); err != nil {
+		log.Warn("orphan Dockerfile build sweep failed", "err", err)
+	} else if removed > 0 {
+		log.Info("removed orphan Dockerfile build containers and networks", "count", removed)
+	}
+	log.Info("oss_scanner_build on: verify scans build the OSS Scanner Dockerfile in rootless BuildKit")
+	return b
 }
 
 // ossScannerRegistry returns the registry URL the worker looks projects up in,

@@ -134,6 +134,9 @@ type Finding struct {
 	CWE          string
 	Location     string
 	SuggestedFix string
+	// Attachments are the artifact URIs a SARIF result names in
+	// result.attachments, such as the PoV file a fuzzer bundled with it.
+	Attachments []string
 
 	// The fields below are carried by scrutineer's own sharing bundle (see
 	// internal/web/api_export.go) so an instance-to-instance round-trip
@@ -163,6 +166,8 @@ type Finding struct {
 	PriorArt   string
 	Reach      string
 	Rating     string
+	// Summary is the deep dive's paragraph shown under the finding's title.
+	Summary string
 	// FixCommit is the base revision SuggestedFix applies to.
 	FixCommit string
 	// Model is the model id of the scan that produced the finding on the
@@ -186,6 +191,7 @@ type Finding struct {
 	CVSSv4Vector            string
 	Mitigation              string
 	MitigationSemgrep       string
+	MinimizedReproducer     string
 	BreakingChange          string
 	BreakingChangeRationale string
 	DupCheck                string
@@ -198,6 +204,10 @@ type Finding struct {
 	// kept distinct from FixCommit above (the SuggestedFix base) because the
 	// bundle's legacy `fix_commit` key was already taken by the latter.
 	UpstreamFixCommit string
+	// Rule, Anchor and Instance are the reporting skill's identity for the bug.
+	Rule     string
+	Anchor   string
+	Instance string
 
 	// Child records, carried only by an include=all bundle. Nil otherwise.
 	Notes          []Note

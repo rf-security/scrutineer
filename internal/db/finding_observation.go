@@ -9,7 +9,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const maxContributionFindings = 64
+const (
+	maxContributionFindings = 64
+	observationBatchSize    = 100
+)
 
 // FindingObservation is one immutable record of a scan reporting a finding.
 // Its text and Evidence are untrusted model output, stored and shown as data only.
@@ -30,6 +33,9 @@ type FindingObservation struct {
 	CWE             string
 	Location        string
 	Reachability    string
+	Rule            string
+	Anchor          string `gorm:"type:text"`
+	Instance        string
 	Rating          string `gorm:"type:text"`
 	Evidence        string `gorm:"type:text"` // JSON object of the unpromoted evidence fields
 	CreatedAt       time.Time
@@ -79,23 +85,29 @@ func ObservationFromFinding(scan *Scan, f *Finding) FindingObservation {
 		CWE:             f.CWE,
 		Location:        f.Location,
 		Reachability:    f.Reachability,
+		Rule:            f.Rule,
+		Anchor:          f.Anchor,
+		Instance:        f.Instance,
 		Rating:          f.Rating,
 		Evidence:        raw,
 	}
 }
 
-// RecordFindingObservation upserts the observation for its (finding, scan)
+// RecordFindingObservation upserts each observation for its (finding, scan)
 // pair. A repeat write from the same scan replaces the content columns so the
 // final report wins over the scan's streamed preview.
-func RecordFindingObservation(gdb *gorm.DB, obs FindingObservation) error {
+func RecordFindingObservation(gdb *gorm.DB, obs ...FindingObservation) error {
+	if len(obs) == 0 {
+		return nil
+	}
 	return gdb.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "finding_id"}, {Name: "scan_id"}},
 		DoUpdates: clause.AssignmentColumns([]string{
 			"repository_id", "skill_name", "backend", "model", "commit", "report_finding_id",
 			"fingerprint", "title", "severity", "confidence", "cwe", "location",
-			"reachability", "rating", "evidence", "updated_at",
+			"reachability", "rule", "anchor", "instance", "rating", "evidence", "updated_at",
 		}),
-	}).Create(&obs).Error
+	}).CreateInBatches(&obs, observationBatchSize).Error
 }
 
 // ContributionFindingIDs returns the finding plus the findings that

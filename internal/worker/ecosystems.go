@@ -19,14 +19,15 @@ import (
 	"scrutineer/internal/db"
 )
 
-// Per-source cache TTLs. Commits/issues/advisories move on a
-// disclosure-relevant cadence (lead-maintainer turnover, freshly published
-// CVEs) so they refresh weekly; registry ownership, dependents and repo
-// cosmetics drift slowly enough for a month.
+// Per-source cache TTLs. Advisories refresh daily so a newly published
+// advisory reaches scans quickly. Commits and issues move on a
+// disclosure-relevant cadence (lead-maintainer turnover) so they refresh
+// weekly; registry ownership, dependents and repo cosmetics drift slowly
+// enough for a month.
 const (
 	ttlCommits    = 7 * 24 * time.Hour
 	ttlIssues     = 7 * 24 * time.Hour
-	ttlAdvisories = 7 * 24 * time.Hour
+	ttlAdvisories = 24 * time.Hour
 	ttlPackages   = 30 * 24 * time.Hour
 	ttlDependents = 30 * 24 * time.Hour
 	ttlRepo       = 30 * 24 * time.Hour
@@ -243,6 +244,10 @@ func refreshEcosystems(ctx context.Context, gdb *gorm.DB, repoID uint, staleOnly
 			log.Warn("ecosystems fetch failed", "repo", repoID, "source", src.key, "err", err)
 			continue
 		}
+		// Pending or absent data must not erase cached summaries or advance their TTL.
+		if body == nil {
+			continue
+		}
 		if err := gdb.Model(&db.Repository{}).Where("id = ?", repoID).Updates(map[string]any{
 			src.dataColumn: string(body),
 			src.fetchedCol: now,
@@ -341,7 +346,7 @@ func (f *productionEcosystemsFetcher) fetchCommits(ctx context.Context, repoURL 
 		return nil, err
 	}
 	if commits == nil {
-		return nil, fmt.Errorf("commits summary not found")
+		return nil, nil
 	}
 	return json.Marshal(commits)
 }
@@ -352,7 +357,7 @@ func (f *productionEcosystemsFetcher) fetchIssues(ctx context.Context, repoURL s
 		return nil, err
 	}
 	if issues == nil {
-		return nil, fmt.Errorf("issues summary not found")
+		return nil, nil
 	}
 	return json.Marshal(issues)
 }

@@ -19,7 +19,7 @@ concurrency:
 jobs:
   release-logic:
     name: release logic
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -68,7 +68,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -91,6 +91,16 @@ jobs:
           key: ${{ runner.os }}-go-${{ github.job }}-${{ hashFiles('go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-${{ github.job }}-
+
+      - name: Test Betterleaks integration
+        if: runner.os == 'Linux'
+        env:
+          SCRUTINEER_REQUIRE_BETTERLEAKS: "1"
+        run: |
+          betterleaks_version=$(sed -n 's/^ARG BETTERLEAKS_VERSION=//p' Dockerfile.runner)
+          test -n "$betterleaks_version"
+          go install -ldflags "-X=github.com/betterleaks/betterleaks/version.Version=$betterleaks_version" "github.com/betterleaks/betterleaks@$betterleaks_version"
+          go test ./internal/worker -run '^TestBetterleaksScriptGitFixtureSeverity$' -count=1 -v
 
       - name: Verify Go modules are tidy
         run: go mod tidy -diff
@@ -141,13 +151,13 @@ jobs:
 
   postgres:
     name: postgres
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
     services:
       postgres:
-        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
         env:
           POSTGRES_USER: scrutineer
           POSTGRES_PASSWORD: scrutineer
@@ -168,7 +178,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Test PostgreSQL
@@ -176,7 +186,7 @@ jobs:
 
   lint:
     name: lint
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -187,7 +197,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -217,7 +227,7 @@ jobs:
 
   vuln:
     name: vuln
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -228,7 +238,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: false
@@ -245,7 +255,7 @@ jobs:
             ${{ runner.os }}-go-${{ github.job }}-
 
       - name: Install govulncheck
-        run: sh scripts/retry-build-command.sh go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+        run: sh scripts/retry-build-command.sh go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Scan for known vulnerabilities
         run: govulncheck ./...
@@ -261,7 +271,7 @@ jobs:
 
   zizmor:
     name: zizmor
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -272,7 +282,7 @@ jobs:
           persist-credentials: false
 
       - name: Install zizmor
-        run: pipx install zizmor==1.31.1
+        run: pipx install zizmor==1.33.1
 
       - name: Audit GitHub Actions
         run: zizmor --persona auditor .github/

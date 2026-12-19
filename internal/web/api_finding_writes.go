@@ -18,6 +18,18 @@ import (
 // labels, and history remain repository-scoped. Browser form edits use
 // separate routes.
 
+// scanWriteDeniedFields lists finding fields a scan-token PATCH may not
+// write. suggested_fix and its base commit are set only by the host-side
+// patch_gate after the applicability check and recorded as an immutable
+// RemediationAttempt; a scan that could set them directly would plant its
+// own patch for findingPatchDownload and the bundle's patch.diff to export.
+// minimized_reproducer is written only by the minimize parser after its checks.
+var scanWriteDeniedFields = []struct{ field, owner string }{
+	{"suggested_fix", "the host applicability gate owns it"},
+	{"suggested_fix_commit", "the host applicability gate owns it"},
+	{"minimized_reproducer", "only the minimize skill's parser writes it"},
+}
+
 func (s *Server) apiPatchFinding(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(r.PathValue("id"))
 	repoID, ok := s.findingRepoID(uint(id))
@@ -38,9 +50,16 @@ func (s *Server) apiPatchFinding(w http.ResponseWriter, r *http.Request) {
 	}
 	if status, changesStatus := body.Fields["status"]; changesStatus {
 		switch db.FindingLifecycle(status) {
-		case db.FindingRejected, db.FindingDuplicate:
+		case db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity:
 			writeAPIError(w, http.StatusForbidden,
-				"scan tokens may not set finding status to rejected or duplicate")
+				"scan tokens may not set finding status to rejected, duplicate or not_security")
+			return
+		}
+	}
+	for _, denied := range scanWriteDeniedFields {
+		if _, has := body.Fields[denied.field]; has {
+			writeAPIError(w, http.StatusForbidden,
+				"scan tokens may not set "+denied.field+"; "+denied.owner)
 			return
 		}
 	}

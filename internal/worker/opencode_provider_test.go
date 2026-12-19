@@ -57,6 +57,42 @@ func TestResolveOpencodeProviderBuildsScopedAuth(t *testing.T) {
 	if !slices.Equal(provider.EgressHosts, []string{"api.groq.com"}) {
 		t.Errorf("provider egress = %v", provider.EgressHosts)
 	}
+	if provider.Env[OpencodeAPIKeyVar] != "groq-secret" {
+		t.Errorf("%s not passed to the container", OpencodeAPIKeyVar)
+	}
+}
+
+func TestOpencodeConfigWithAPIKey(t *testing.T) {
+	ref := "{env:" + OpencodeAPIKeyVar + "}"
+	cases := []struct{ in, want string }{
+		{"", `{"provider":{"groq":{"options":{"apiKey":"` + ref + `"}}}}`},
+		{`{"provider":{"groq":{"npm":"x","options":{"baseURL":"https://h/v1"}}}}`,
+			`{"provider":{"groq":{"npm":"x","options":{"apiKey":"` + ref + `","baseURL":"https://h/v1"}}}}`},
+		{`{"provider":{"groq":{"options":{"apiKey":"{file:/k}"}}}}`,
+			`{"provider":{"groq":{"options":{"apiKey":"{file:/k}"}}}}`},
+		{"{}", `{"provider":{"groq":{"options":{"apiKey":"` + ref + `"}}}}`},
+		// A native providers entry takes the key in settings, with no legacy entry.
+		{`{"providers":{"groq":{"settings":{"baseURL":"https://h/v1"}}}}`,
+			`{"providers":{"groq":{"settings":{"apiKey":"` + ref + `","baseURL":"https://h/v1"}}}}`},
+		{`{"providers":{"groq":{}}}`, `{"providers":{"groq":{"settings":{"apiKey":"` + ref + `"}}}}`},
+		{`{"providers":{"groq":{"settings":{"apiKey":"{file:/k}"}}}}`,
+			`{"providers":{"groq":{"settings":{"apiKey":"{file:/k}"}}}}`},
+		// A native entry for another provider leaves this one on the legacy path.
+		{`{"providers":{"other":{}}}`,
+			`{"provider":{"groq":{"options":{"apiKey":"` + ref + `"}}},"providers":{"other":{}}}`},
+	}
+	for _, c := range cases {
+		got, err := OpencodeConfigWithAPIKey(c.in, "groq")
+		if err != nil || got != c.want {
+			t.Errorf("OpencodeConfigWithAPIKey(%q) = %q, %v; want %q", c.in, got, err, c.want)
+		}
+	}
+	for _, bad := range []string{"// comment\n{}", "null", `{"provider":[]}`,
+		`{"provider":{"groq":{"options":"x"}}}`, `{"providers":{"groq":{"settings":"x"}}}`} {
+		if _, err := OpencodeConfigWithAPIKey(bad, "groq"); err == nil {
+			t.Errorf("OpencodeConfigWithAPIKey(%q) accepted invalid config", bad)
+		}
+	}
 }
 
 func TestResolveOpencodeProviderRequiresNamedCredentials(t *testing.T) {
@@ -379,7 +415,7 @@ func TestCheckOpencodeReadinessFindsExactModel(t *testing.T) {
 
 func TestCheckOpencodeReadinessProbesHostPort(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "invocations")
-	runtime := writeFakeRuntime(t, "#!/bin/sh\necho \"$*\" >> \""+filepath.ToSlash(log)+"\"\ncase \"$*\" in *host.docker.internal:11434*) exit 0;; *' opencode models '*) printf 'ollama/llama3.3\\n';; esac\n")
+	runtime := writeFakeRuntime(t, "#!/bin/sh\necho \"$*\" >> \""+filepath.ToSlash(log)+"\"\ncase \"$*\" in *host.docker.internal:11434*) exit 0;; *' opencode models') printf 'ollama/llama3.3\\n';; esac\n")
 	d := ContainerRunner{
 		Harness:           OpencodeHarness{},
 		Runtime:           ContainerRuntime{Bin: runtime},

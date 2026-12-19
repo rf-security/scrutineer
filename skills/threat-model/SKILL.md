@@ -59,9 +59,11 @@ ground truth: preserve it in the model instead of inferring a contradictory
 scope. Use `focus_areas` to seed component families and entry points, record
 `known_bugs` as maintainer-provided prior art or known non-findings when their
 text supports that conclusion, and do not inspect paths removed by `skip`.
-When the block is absent, start `scan_config.focus_areas` with every entry in
-`scrutineer.recon.focus_areas` when present. Preserve each recon name, paths,
-and surface; add only clearly distinct input-processing surfaces recon missed.
+When the block is absent, propose at most 32 `scan_config.focus_areas`, starting
+with `scrutineer.recon.focus_areas` when present. Preserve recon names, paths,
+and surfaces when they fit. Combine related areas as needed to stay within 32,
+retaining their paths and input surfaces; add only clearly distinct surfaces
+recon missed within that limit.
 Then derive the `known_bugs`, `attack_surface`, and `skip` fields normally and
 include the complete proposed `scan_config` object in `report.json`. Scrutineer
 saves a valid proposal only when the analyst has not already configured the
@@ -116,7 +118,7 @@ The single most-consumed field downstream. One row per parameter of every public
 
 | entry_point | parameter | attacker_controllable | caller_must_enforce | provenance |
 
-For a library, `entry_point` is a function or method. For a service, it is a route, RPC, or protocol message, and rows cover headers and connection metadata, not just bodies. `attacker_controllable` is `yes`, `no`, or `conditional` with the condition. `caller_must_enforce` is the invariant the caller is on the hook for ("output buffer >= len", "path not from untrusted user", "format string is a literal"). Group by component family if the table is large. Prose is not enough here; deep-dive looks up exact parameters.
+For a library, `entry_point` is a function or method. For a service, it is a route, RPC, or protocol message, and rows cover headers and connection metadata, not just bodies. `attacker_controllable` is `yes`, `no`, or `conditional` with the condition. A `conditional` row must carry a non-empty `condition` saying when the parameter becomes attacker-controlled, since audits rate findings against it; the schema rejects the row without one. `caller_must_enforce` is the invariant the caller is on the hook for ("output buffer >= len", "path not from untrusted user", "format string is a literal"). Group by component family if the table is large. Prose is not enough here; deep-dive looks up exact parameters.
 
 ### Environment assumptions
 

@@ -6,13 +6,13 @@
 {{template "crumbs" (crumbs
   "Repositories" "/"
   .Repository.Name (printf "/repositories/%d" .RepositoryID)
-  (printf "finding #%d" $findingID) (printf "/findings/%d" $findingID)
-  "chat" "")}}
+  (printf "Finding #%d" $findingID) (printf "/findings/%d" $findingID)
+  "Chat" "")}}
 {{else}}
 {{template "crumbs" (crumbs
   "Repositories" "/"
   .Repository.Name (printf "/repositories/%d" .RepositoryID)
-  "chat" "")}}
+  "Chat" "")}}
 {{end}}
 
 <div class="flex items-start justify-between gap-4 mb-6">
@@ -57,12 +57,13 @@
 {{end}}
 
 <form method="post" action="/conversations/{{.ID}}/messages" class="form grid gap-2 mt-4 max-w-3xl">
-  <textarea class="input" name="message" rows="3" required
+  <label class="label" for="chat-message">Message</label>
+  <textarea class="input" id="chat-message" name="message" rows="3" required
             placeholder="Ask about the code or findings..."
             {{if $.Active}}disabled{{end}}></textarea>
   <div class="flex justify-end">
-    <button type="submit" class="btn" {{if $.Active}}disabled{{end}}>
-      <i data-lucide="send"></i> Send
+    <button type="submit" class="btn" data-model-job data-tooltip="Sends your message to the model. Uses tokens." {{if $.Active}}disabled{{end}}>
+      <i data-lucide="send"></i> Send {{template "model_job_marker"}}
     </button>
   </div>
 </form>
@@ -76,9 +77,10 @@
     Chat with the agent. It answers from a copy of the clone and a snapshot of the repository's findings, and is instructed not to change anything.
   </p>
   <form method="post" action="{{.Action}}" class="form grid gap-2">
-    <textarea class="input" name="message" rows="3" required placeholder="{{.Placeholder}}"></textarea>
+    <label class="label" for="chat-panel-message">Message</label>
+    <textarea class="input" id="chat-panel-message" name="message" rows="3" required placeholder="{{.Placeholder}}"></textarea>
     <div class="flex justify-end">
-      <button type="submit" class="btn"><i data-lucide="message-square-plus"></i> Start chat</button>
+      <button type="submit" class="btn" data-model-job data-tooltip="Sends your message to the model. Uses tokens."><i data-lucide="message-square-plus"></i> Start chat {{template "model_job_marker"}}</button>
     </div>
   </form>
   {{if .Conversations}}

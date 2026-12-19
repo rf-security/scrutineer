@@ -22,9 +22,10 @@ import (
 //     (skill.go), which is well after the claim, so a recipe written at pickup
 //     would pin an empty string forever. Recipe.Ref records what was asked for;
 //     Scan.Commit remains the record of what that resolved to.
-//   - The runner image digest, effective tool set and egress policy. Those are
-//     properties of the container the scan runs in, which is not created until
-//     after the claim either.
+//   - The runner image digest, effective tool set and effective egress grants.
+//     Those are properties of the container the scan runs in, which is not
+//     created until after the claim either. The requested scan egress policy
+//     name is recorded because it is an input, not a container property.
 type ScanRecipe struct {
 	Kind string `json:"kind,omitempty"`
 
@@ -43,17 +44,22 @@ type ScanRecipe struct {
 	SkillSchemaVersion int    `json:"skill_schema_version,omitempty"`
 	SkillsRepoSHA      string `json:"skills_repo_sha,omitempty"`
 
-	Profile   string `json:"profile,omitempty"`
-	SubPath   string `json:"sub_path,omitempty"`
-	ScopeMode string `json:"scope_mode,omitempty"`
+	Profile string `json:"profile,omitempty"`
+	// EgressPolicy is the operator-selected scan egress policy name. The
+	// effective grants are not recorded here but the requested name is an
+	// input known at claim time.
+	EgressPolicy string `json:"egress_policy,omitempty"`
+	SubPath      string `json:"sub_path,omitempty"`
+	ScopeMode    string `json:"scope_mode,omitempty"`
 
 	// FocusArea is embedded as parsed JSON rather than an escaped string so
 	// a recipe diff shows the focus fields that changed, not one opaque
 	// blob. Invalid JSON is dropped rather than failing the claim.
-	FocusArea       json.RawMessage `json:"focus_area,omitempty"`
-	TriageScanID    *uint           `json:"triage_scan_id,omitempty"`
-	ExplorationMode string          `json:"exploration_mode,omitempty"`
-	ExplorationPath string          `json:"exploration_path,omitempty"`
+	FocusArea          json.RawMessage `json:"focus_area,omitempty"`
+	TriageScanID       *uint           `json:"triage_scan_id,omitempty"`
+	FallbackFromScanID *uint           `json:"fallback_from_scan_id,omitempty"`
+	ExplorationMode    string          `json:"exploration_mode,omitempty"`
+	ExplorationPath    string          `json:"exploration_path,omitempty"`
 
 	RescanMode     string `json:"rescan_mode,omitempty"`
 	DiffBaseScanID *uint  `json:"diff_base_scan_id,omitempty"`
@@ -67,8 +73,21 @@ type ScanRecipe struct {
 	// ThreatModelSHA256 and ScanConfigSHA256 digest the Repository text in
 	// effect at claim time, so a rerun after an edit is distinguishable
 	// from one before it. Absent when the repository had none set.
-	ThreatModelSHA256 string `json:"threat_model_sha256,omitempty"`
-	ScanConfigSHA256  string `json:"scan_config_sha256,omitempty"`
+	ThreatModelSHA256     string `json:"threat_model_sha256,omitempty"`
+	ScanConfigSHA256      string `json:"scan_config_sha256,omitempty"`
+	ReflectionInputSHA256 string `json:"reflection_input_sha256,omitempty"`
+
+	Candidate *RecipeCandidate `json:"candidate,omitempty"`
+}
+
+// RecipeCandidate names the experiment a candidate scan trialled.
+// PromptSHA256 is empty when the experiment keeps the Skill row's SKILL.md
+// body.
+type RecipeCandidate struct {
+	Experiment   string `json:"experiment"`
+	OfScanID     uint   `json:"of_scan_id"`
+	ConfigSHA256 string `json:"config_sha256"`
+	PromptSHA256 string `json:"prompt_sha256,omitempty"`
 }
 
 // textDigest returns the hex SHA-256 of s, or "" when s is empty, so an
@@ -86,7 +105,9 @@ func textDigest(s string) string {
 // separately because the worker resolves it during the claim and the value on
 // scan may still be the one recorded at enqueue. threatModel and scanConfig
 // are the repository's text as read inside the claiming transaction.
-func buildScanRecipe(scan *db.Scan, backend, threatModel, scanConfig string) (string, error) {
+// candidatePromptSHA256 is the experiment's prompt digest, ignored for a
+// production scan.
+func buildScanRecipe(scan *db.Scan, backend, threatModel, scanConfig, candidatePromptSHA256 string) (string, error) {
 	r := ScanRecipe{
 		Kind:                 scan.Kind,
 		Ref:                  scan.Ref,
@@ -98,9 +119,11 @@ func buildScanRecipe(scan *db.Scan, backend, threatModel, scanConfig string) (st
 		SkillSchemaVersion:   scan.SkillSchemaVersion,
 		SkillsRepoSHA:        scan.SkillsRepoSHA,
 		Profile:              scan.Profile,
+		EgressPolicy:         scan.EgressPolicy,
 		SubPath:              scan.SubPath,
 		ScopeMode:            scan.ScopeMode,
 		TriageScanID:         scan.TriageScanID,
+		FallbackFromScanID:   scan.FallbackFromScanID,
 		ExplorationMode:      scan.ExplorationMode,
 		ExplorationPath:      scan.ExplorationPath,
 		RescanMode:           scan.RescanMode,
@@ -113,8 +136,19 @@ func buildScanRecipe(scan *db.Scan, backend, threatModel, scanConfig string) (st
 	if scan.FocusArea != "" && json.Valid([]byte(scan.FocusArea)) {
 		r.FocusArea = json.RawMessage(scan.FocusArea)
 	}
-	if scan.ExplorationMode != "" {
+	if scan.SkillName == "reflect" {
+		r.ReflectionInputSHA256 = textDigest(string(scan.ImportPayload))
+	}
+	if scan.ExplorationMode == ExplorationRandomDig {
 		r.ThreatModelSHA256 = ""
+	}
+	if scan.IsCandidate() {
+		r.Candidate = &RecipeCandidate{
+			Experiment:   scan.CandidateExperiment,
+			OfScanID:     *scan.CandidateOfScanID,
+			ConfigSHA256: scan.CandidateConfigSHA256,
+			PromptSHA256: candidatePromptSHA256,
+		}
 	}
 	b, err := json.Marshal(r)
 	if err != nil {

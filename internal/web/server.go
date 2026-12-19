@@ -11,6 +11,7 @@ import (
 	"html/template"
 	"log/slog"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
+	"scrutineer/internal/akrites"
 	"scrutineer/internal/db"
 	"scrutineer/internal/queue"
 	"scrutineer/internal/repoconfig"
@@ -70,10 +72,38 @@ var outreachSkills = map[string]bool{reportUpstreamSkillName: true, publicIssueS
 // a scan that will fail later at git-clone time.
 var ErrInvalidRef = errors.New("invalid git ref")
 
+// ErrInvalidMaxCost is returned by enqueueSkillWith when opts.MaxCostUSD is
+// negative, NaN or infinite.
+var ErrInvalidMaxCost = errors.New("invalid max cost")
+
+// validateEnqueueInputs checks the caller-supplied ref and cost caps.
+func validateEnqueueInputs(opts ScanOpts) error {
+	if err := worker.ValidateGitRef(opts.Ref); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRef, err)
+	}
+	if err := validateMaxCostUSD(opts.MaxCostUSD); err != nil {
+		return err
+	}
+	return validateMaxCostUSD(opts.GroupMaxCostUSD)
+}
+
+func validateMaxCostUSD(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return fmt.Errorf("%w: %v must be a finite number >= 0", ErrInvalidMaxCost, v)
+	}
+	return nil
+}
+
 // ErrInvalidRescanMode is returned by enqueueSkillWith when opts.RescanMode is
 // not one of the persisted scan modes. API callers control this value, so the
 // API layer maps it to a 400 instead of reporting an internal server failure.
 var ErrInvalidRescanMode = errors.New("invalid rescan mode")
+
+// ErrUnknownEgressPolicy is returned by enqueueSkillWith when opts.EgressPolicy
+// names no configured scan_egress_policies entry. The browser handlers map it
+// to a 422 so a stale form or a retry after the policy was removed fails
+// loudly instead of running without the egress the operator asked for.
+var ErrUnknownEgressPolicy = errors.New("unknown scan egress policy")
 
 //go:embed templates/*.html
 var tmplFS embed.FS
@@ -89,6 +119,31 @@ type Server struct {
 	Worker *worker.Worker
 	tmpl   *template.Template
 
+	// ModelProxy, when set (-model-proxy), serves worker.ModelProxyPathPrefix
+	// for scan containers. It shares the scan-facing /api/ exemption from the
+	// browser checks: securityHeaders rejects the host.docker.internal Host
+	// every container request carries.
+	ModelProxy *worker.ModelProxy
+
+	// ScanEgressPolicies are the sorted scan_egress_policies names the
+	// operator may attach to a scan from the repository page. Empty hides the
+	// picker and makes enqueueSkillWith refuse any policy name.
+	ScanEgressPolicies []string
+
+	MaxAgentAPIOpenScansPerRepository int
+
+	// AllowedHosts are the allowed_hosts entries securityHeaders accepts in
+	// the Host header besides the loopback set. That check wraps every route
+	// except the scan-token ones under /api/ and the model proxy.
+	AllowedHosts []string
+
+	// OperatorToken is the credential the browser UI and /api/v1 require on
+	// top of the Host check. Empty refuses every such request.
+	OperatorToken string
+	// OperatorTokenFile is where OperatorToken is stored, named in the 401
+	// so an operator without the cookie can find it.
+	OperatorTokenFile string
+
 	// SkillsRepoSHA pins the commit of -skills-repo loaded at startup. Set
 	// once by main after loadSkills resolves it; stamped onto every Scan
 	// row enqueueSkillWith creates so two runs a week apart can be told
@@ -98,7 +153,9 @@ type Server struct {
 
 	// Version is the Scrutineer release version shown on the settings page.
 	// Release builds inject CalVer at link time; development builds use "dev".
-	Version string
+	Version    string
+	Commit     string
+	CommitDate string
 
 	// MonorepoAttribution mirrors worker.Worker.MonorepoAttribution on the
 	// web side so handlers can gate per-subproject attribution (packages,
@@ -113,7 +170,7 @@ type Server struct {
 	Backend string
 
 	// EncRecipients is the parsed recipients file; nil disables encrypted
-	// export. Supports age X25519 and SSH public keys.
+	// export. Supports age X25519, age post-quantum and SSH public keys.
 	EncRecipients []age.Recipient
 	// EncIdentities decrypts encrypted imports and federation members feeds.
 	// Multiple entries support migration and fallback. nil disables decryption.
@@ -131,9 +188,11 @@ type Server struct {
 	// VINCE holds the config-file-only API credential and reporter defaults
 	// for native CERT/CC submissions. vinceHTTPClient is injectable so tests
 	// can use httptest without changing the credential-bearing config shape.
-	VINCE           vince.Config
-	vinceHTTPClient *http.Client
-	vinceSubmitMu   sync.Mutex
+	VINCE             vince.Config
+	vinceHTTPClient   *http.Client
+	vinceSubmitMu     sync.Mutex
+	Akrites           akrites.Config
+	akritesHTTPClient *http.Client
 	// FederationPublicFeed and FederationMembersFeed are the git remotes
 	// the export job pushes each tier to; FederationImportFeeds are the
 	// peer remotes the import job pulls; all three empty leaves the
@@ -145,11 +204,12 @@ type Server struct {
 	FederationImportFeeds []string
 	FederationPeers       []string
 
-	// resolvePURL maps a Package URL to its source repository URL via
-	// packages.ecosyste.ms. Field rather than direct call so tests can
+	// resolvePURL and resolvePURLs map Package URLs to source repository URLs
+	// via packages.ecosyste.ms. Field rather than direct call so tests can
 	// stub the network lookup.
-	resolvePURL func(ctx context.Context, purl string) string
-	resolveSync bool
+	resolvePURL  func(ctx context.Context, purl string) string
+	resolvePURLs func(ctx context.Context, purls []string) (map[string]string, error)
+	resolveSync  bool
 
 	// listBranches enumerates a remote's branches for the add-repo branch
 	// picker. Field rather than a direct worker call so tests can stub the
@@ -348,6 +408,7 @@ func New(gdb *gorm.DB, q *queue.Queue, log *slog.Logger, broker *Broker, w *work
 		"pct":      formatPct,
 		statusKey:  func(s db.ScanStatus) string { return string(s) },
 		"fstatus":  func(s db.FindingLifecycle) string { return string(s) },
+		"fsteps":   findingLifecycleSteps,
 		"sevlabel": displaySeverity,
 		"dict": func(kv ...any) map[string]any {
 			m := map[string]any{}
@@ -368,9 +429,16 @@ func New(gdb *gorm.DB, q *queue.Queue, log *slog.Logger, broker *Broker, w *work
 			}
 			return ""
 		},
-		"catlabel":   CategoryLabel,
-		"cwecatid":   CWECategoryID,
+		"catlabel": CategoryLabel,
+		"unmark":   unmark,
+		"cwecat": func(id string) string {
+			if _, c, ok := LookupCWE(id); ok {
+				return c.Category
+			}
+			return ""
+		},
 		"md":         renderMarkdown,
+		"mdPoC":      renderPoCMarkdown,
 		"jsontree":   jsonTree,
 		"prettyjson": prettyJSON,
 		"bignum":     bignum,
@@ -380,20 +448,7 @@ func New(gdb *gorm.DB, q *queue.Queue, log *slog.Logger, broker *Broker, w *work
 			}
 			return 0
 		},
-		"locurl": func(repoID, commit, loc any) string {
-			var id uint
-			switch v := repoID.(type) {
-			case uint:
-				id = v
-			case int:
-				id = uint(v)
-			case uint64:
-				id = uint(v)
-			}
-			c, _ := commit.(string)
-			l, _ := loc.(string)
-			return locationURL(id, c, l)
-		},
+		"locurl":         templateLocationURL,
 		"forgeBlobURL":   forgeBlobURL,
 		"forgeCommitURL": forgeCommitURL,
 		"domain": func(u string) string {
@@ -424,7 +479,8 @@ func New(gdb *gorm.DB, q *queue.Queue, log *slog.Logger, broker *Broker, w *work
 			}
 			return s
 		},
-		"bytes": tmplBytes,
+		"shortref": shortRef,
+		"bytes":    tmplBytes,
 		"repoReportFilename": func(repo db.Repository, upstream bool) string {
 			return repoReportFilename(&repo, upstream)
 		},
@@ -437,6 +493,7 @@ func New(gdb *gorm.DB, q *queue.Queue, log *slog.Logger, broker *Broker, w *work
 		"findingDisclosureMarkdownFilename": func(repo db.Repository, f db.Finding) string {
 			return findingDisclosureMarkdownFilename(&repo, &f)
 		},
+		"focus": scanFocus,
 	}
 	t, err := template.New("").Funcs(funcs).ParseFS(tmplFS, "templates/*.html")
 	if err != nil {
@@ -447,6 +504,7 @@ func New(gdb *gorm.DB, q *queue.Queue, log *slog.Logger, broker *Broker, w *work
 	}
 	s := &Server{DB: gdb, Queue: q, Log: log, Broker: broker, Worker: w, tmpl: t,
 		resolvePURL: resolvePURLRepo, listBranches: worker.ListRemoteBranches,
+		resolvePURLs:      worker.ResolvePURLRepositoryURLs,
 		fetchOrgRepos:     fetchGitHubOrgRepos,
 		resolveRemoteHead: defaultResolveRemoteHead,
 		syncUpstream:      w.SyncUpstream}
@@ -481,6 +539,7 @@ func (s *Server) DisableEcosystems() {
 	s.ecosystemsEnrichment = false
 	s.prefetchEcosystems = nil
 	s.resolvePURL = func(context.Context, string) string { return "" }
+	s.resolvePURLs = func(context.Context, []string) (map[string]string, error) { return nil, nil }
 }
 
 // ecosystemsPrefetch warms the ecosyste.ms cache for a freshly added repo in a
@@ -496,13 +555,33 @@ func (s *Server) ecosystemsPrefetch(repoID uint) {
 	}()
 }
 
+// repoEcosystemsRefresh refetches every ecosyste.ms source for one repository regardless of TTL.
+func (s *Server) repoEcosystemsRefresh(w http.ResponseWriter, r *http.Request) {
+	repo, ok := loadByID[db.Repository](s, w, r)
+	if !ok {
+		return
+	}
+	if !s.ecosystemsEnrichment || s.prefetchEcosystems == nil {
+		http.Error(w, "ecosyste.ms enrichment is disabled", http.StatusConflict)
+		return
+	}
+	if repo.IsLocal() {
+		http.Error(w, "local repositories have no ecosyste.ms data", http.StatusUnprocessableEntity)
+		return
+	}
+	s.prefetchEcosystems(repo.ID)
+	setFlash(w, Flash{Category: successKey, Title: "Refreshing ecosyste.ms data"})
+	s.redirect(w, r, fmt.Sprintf("/repositories/%d", repo.ID))
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /static/", http.FileServerFS(staticFS))
 	mux.HandleFunc("GET /events", s.events)
 	mux.HandleFunc("GET /{$}", s.index)
 	mux.HandleFunc("GET /repositories", s.repoList)
 	mux.HandleFunc("GET /repositories/new", s.repoNew)
+	mux.HandleFunc("GET /investigations/new", s.investigationNew)
+	mux.HandleFunc("POST /investigations", s.investigationCreate)
 	mux.HandleFunc("GET /repositories/branches", s.repoBranches)
 	mux.HandleFunc("POST /repositories", s.repoCreate)
 	mux.HandleFunc("POST /repositories/bulk", s.repoBulkCreate)
@@ -524,6 +603,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /repositories/{id}/subprojects/{sub}/disclosure-channel", s.subprojectDisclosureChannel)
 	mux.HandleFunc("POST /repositories/{id}/federation-opt-out", s.repoFederationOptOut)
 	mux.HandleFunc("POST /repositories/{id}/schedule", s.repoScheduleUpdate)
+	mux.HandleFunc("POST /repositories/{id}/ecosystems/refresh", s.repoEcosystemsRefresh)
 	mux.HandleFunc("POST /repositories/{id}/threat-model", s.repoThreatModelSave)
 	mux.HandleFunc("POST /repositories/{id}/threat-model/run", s.repoThreatModelRun)
 	mux.HandleFunc("POST /repositories/{id}/threat-model/clear", s.repoThreatModelClear)
@@ -538,9 +618,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /orgs/{login}/summary.md", s.orgSummary)
 	mux.HandleFunc("GET /maintainers", s.maintainersList)
 	mux.HandleFunc("GET /maintainers/{id}", s.maintainerShow)
+	mux.HandleFunc("POST /maintainers/{id}", s.maintainerUpdate)
 	mux.HandleFunc("POST /maintainers/{id}/do-not-contact", s.maintainerDoNotContact)
 	mux.HandleFunc("GET /findings", s.findings)
+	mux.HandleFunc("GET /findings/lifecycle", s.findingLifecycleGuide)
 	mux.HandleFunc("GET /benchmark", s.benchmark)
+	mux.HandleFunc("GET /benchmark/comparison.csv", s.benchmarkComparisonCSV)
+	mux.HandleFunc("POST /benchmark/runs", s.benchmarkRun)
 	mux.HandleFunc("GET /audit", s.auditPage)
 	mux.HandleFunc("POST /findings/{id}/reviews", s.findingReviewCreate)
 	mux.HandleFunc("GET /findings/{id}", s.findingShow)
@@ -551,6 +635,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /findings/{id}/disclosure.html", s.findingDisclosureHTML)
 	mux.HandleFunc("GET /findings/{id}/vince", s.findingVINCEPreview)
 	mux.HandleFunc("POST /findings/{id}/vince", s.findingVINCESubmit)
+	mux.HandleFunc("GET /findings/{id}/akrites", s.findingAkritesPreview)
+	mux.HandleFunc("POST /findings/{id}/akrites", s.findingAkritesSubmit)
 	mux.HandleFunc("POST /findings/{id}/status", s.findingStatus)
 	mux.HandleFunc("POST /findings/{id}/exploited-in-wild", s.findingExploitedInWild)
 	mux.HandleFunc("POST /findings/{id}/verify", s.findingVerify)
@@ -559,6 +645,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /findings/{id}/disclose", s.findingDisclose)
 	mux.HandleFunc("POST /findings/{id}/public-issue", s.findingPublicIssue)
 	mux.HandleFunc("POST /findings/{id}/mitigate", s.findingMitigate)
+	mux.HandleFunc("POST /findings/{id}/minimize", s.findingMinimize)
 	mux.HandleFunc("POST /findings/{id}/patch", s.findingPatchRun)
 	mux.HandleFunc("POST /findings/{id}/reattack", s.findingReattackRun)
 	mux.HandleFunc("POST /findings/{id}/exposure", s.findingExposureRun)
@@ -583,10 +670,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /packages/{id}", s.packageShow)
 	mux.HandleFunc("GET /advisories", s.advisoriesList)
 	mux.HandleFunc("GET /advisories/{id}/certificate.json", s.advisoryCertificateDownload)
-	// No method in the pattern: the handler 404s non-POST itself so a
-	// federation-capable build cannot be fingerprinted by the 405 the
-	// mux would otherwise answer.
-	mux.HandleFunc("/claim-check", s.claimCheck)
 	mux.HandleFunc("GET /scans/{id}", s.scanShow)
 	mux.HandleFunc("GET /scans/{id}/report.md", s.scanReport)
 	mux.HandleFunc("POST /scans/{id}/retry", s.scanRetry)
@@ -601,6 +684,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /reporting", s.reporting)
 	mux.HandleFunc("GET /reporting/report.csv", s.reportingCSV)
 	mux.HandleFunc("GET /reporting/report.json", s.reportingJSON)
+	mux.HandleFunc("GET /experiments", s.experiments)
+	mux.HandleFunc("POST /experiments/assessments", s.candidateAssessmentCreate)
+	mux.HandleFunc("POST /experiments/decisions", s.candidateDecisionCreate)
 	s.registerSBOMRoutes(mux)
 	mux.HandleFunc("GET /skills", s.skillsList)
 	mux.HandleFunc("GET /skills/new", s.skillNew)
@@ -621,16 +707,28 @@ func (s *Server) Handler() http.Handler {
 
 	// API routes get bearer-auth middleware and skip the browser CSRF checks;
 	// skills call these from inside a scan workspace, not from a browser.
-	// /api/v1/* are unauthenticated JSONL export endpoints sharing the
-	// browser's host-only boundary; see threatmodel.md.
+	// /api/v1/* are the operator's export, import and delete endpoints and
+	// share the browser's boundary: the Host check plus the operator token;
+	// see threatmodel.md.
 	root := http.NewServeMux()
-	root.Handle("/api/v1/", securityHeaders(http.StripPrefix(exportPrefix, s.exportHandler())))
+	root.Handle("/api/v1/", s.securityHeaders(s.requireOperator(http.StripPrefix(exportPrefix, s.exportHandler()))))
+	// Reachable without the operator token: the login page has to be, and
+	// claim-check is called by federation peers through a reverse proxy.
+	root.Handle("GET /static/", s.securityHeaders(http.FileServerFS(staticFS)))
+	root.Handle("GET /login", s.securityHeaders(http.HandlerFunc(s.login)))
+	// No method in the pattern: the handler 404s non-POST itself so a
+	// federation-capable build cannot be fingerprinted by the 405 the
+	// mux would otherwise answer.
+	root.Handle("/claim-check", s.securityHeaders(http.HandlerFunc(s.claimCheck)))
 	// More specific than "/api/", so it wins the mux match and gets its own
 	// access rule rather than the scan-token auth apiHandler applies; see
 	// openAPISpecHandler.
 	root.Handle("GET /api/openapi.yaml", s.openAPISpecHandler())
 	root.Handle("/api/", s.apiHandler())
-	root.Handle("/", securityHeaders(mux))
+	if s.ModelProxy != nil {
+		root.Handle(worker.ModelProxyPathPrefix+"/", s.ModelProxy)
+	}
+	root.Handle("/", s.securityHeaders(s.requireOperator(mux)))
 	return logRequests(s.Log, root)
 }
 
@@ -638,7 +736,12 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 	if data == nil {
 		data = map[string]any{}
 	}
-	data["Nav"] = navKey(r.URL.Path)
+	nav := navKey(r.URL.Path)
+	data["Nav"] = nav
+	// Pages without their own PageTitle take their sidebar section's name.
+	if _, ok := data[pageTitleKey]; !ok {
+		data[pageTitleKey] = navTitles[nav]
+	}
 	data["Theme"] = resolveTheme(r)
 	data["ColorScheme"] = resolveColorScheme(r)
 	// The request URI a live page re-requests to refresh its own list fragment,
@@ -744,7 +847,7 @@ func popFlash(w http.ResponseWriter, r *http.Request) *Flash {
 // index, which is also the home page.
 func navKey(path string) string {
 	for _, p := range []struct{ prefix, key string }{
-		{"/settings", "settings"}, {"/usage", "usage"}, {"/reporting", "reporting"}, {"/skills", "skills"}, {"/maintainers", "maintainers"},
+		{"/settings", "settings"}, {"/usage", "usage"}, {"/reporting", "reporting"}, {"/experiments", "experiments"}, {"/skills", "skills"}, {"/maintainers", "maintainers"},
 		{"/orgs", "orgs"}, {"/packages", "packages"}, {"/advisories", "advisories"},
 		{"/findings", "findings"}, {"/benchmark", "benchmark"}, {"/scans", "scans"}, {"/sboms", "sboms"}, {"/audit", "audit"},
 	} {
@@ -755,6 +858,17 @@ func navKey(path string) string {
 	return "repos"
 }
 
+const pageTitleKey = "PageTitle"
+
+// navTitles gives each sidebar section its default document title.
+var navTitles = map[string]string{
+	"repos": "Repositories", "orgs": "Organizations", "findings": "Findings",
+	"benchmark": "Benchmark", "packages": "Packages", "sboms": "SBOMs",
+	"advisories": "Advisories", "maintainers": "Maintainers", "scans": "Scans",
+	"audit": "Audit", "skills": "Skills", "usage": "Usage",
+	"reporting": "Reporting", "experiments": "Experiments", "settings": "Settings",
+}
+
 func isHX(r *http.Request) bool { return r.Header.Get("HX-Request") != "" }
 
 // redirect sends a 303 for plain form posts and HX-Redirect for htmx
@@ -762,6 +876,13 @@ func isHX(r *http.Request) bool { return r.Header.Get("HX-Request") != "" }
 func (s *Server) redirect(w http.ResponseWriter, r *http.Request, path string) {
 	if isHX(r) {
 		w.Header().Set("HX-Redirect", path)
+		// htmx assigns HX-Redirect to location.href, and a target that only
+		// adds a fragment to the current page scrolls instead of reloading it.
+		if base, _, ok := strings.Cut(path, "#"); ok {
+			if cur, err := url.Parse(r.Header.Get("HX-Current-URL")); err == nil && cur.RequestURI() == base {
+				w.Header().Set("HX-Refresh", "true")
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -847,6 +968,7 @@ type repoListFields struct {
 	Health     db.RepositoryHealth
 	CloneError string
 	DiskBytes  int64
+	Origin     string
 }
 
 type repoRow struct {
@@ -885,17 +1007,25 @@ func distinctLanguages(gdb *gorm.DB) []string {
 }
 
 func (s *Server) repoList(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("view") == "priorities" {
+		s.repoPriorities(w, r)
+		return
+	}
 	q := s.DB.Model(&db.Repository{})
 	lang := r.URL.Query().Get("language")
 	if lang != "" {
 		// languages is a ", "-joined list; wrapping both sides lets one
 		// LIKE match start/middle/end/only without four OR clauses.
-		q = q.Where("(', ' || languages || ', ') LIKE ?", "%, "+lang+", %")
+		q = q.Where("LOWER(', ' || languages || ', ') LIKE LOWER(?)", "%, "+lang+", %")
+	}
+	origin := validOrigin(r.URL.Query().Get("origin"))
+	if origin != "" {
+		q = q.Where("origin = ?", origin)
 	}
 	search := strings.TrimSpace(r.URL.Query().Get("q"))
 	if search != "" {
 		like := "%" + search + "%"
-		q = q.Where("name LIKE ? OR url LIKE ? OR full_name LIKE ? OR description LIKE ?",
+		q = q.Where("LOWER(name) LIKE LOWER(?) OR LOWER(url) LIKE LOWER(?) OR LOWER(full_name) LIKE LOWER(?) OR LOWER(description) LIKE LOWER(?)",
 			like, like, like, like)
 	}
 
@@ -922,14 +1052,14 @@ func (s *Server) repoList(w http.ResponseWriter, r *http.Request) {
 		// Order by each repo's latest scan id (the row the Last scan column
 		// renders), most-recent first by default; never-scanned repos (NULL)
 		// sort last under DESC. Correlated subquery, like the findings case.
-		q = q.Order(orderByExpr("(SELECT MAX(id) FROM scans WHERE scans.repository_id = repositories.id)", dir, true)).Order("updated_at desc")
+		q = q.Order(orderByExpr("(SELECT MAX(id) FROM scans WHERE scans.repository_id = repositories.id AND scans.candidate_of_scan_id IS NULL)", dir, true)).Order("updated_at desc")
 	case statusKey:
 		// Order by the same rank the scans index uses: the denormalised
 		// status_priority column (0=running .. 3=terminal), lowest-first by
 		// default so active repos surface. COALESCE pushes never-scanned repos
 		// last. The Status badge is computed live for display, but sorting can
 		// use the indexed column, exactly as /scans does.
-		q = q.Order(orderByExpr("COALESCE((SELECT MIN(status_priority) FROM scans WHERE scans.repository_id = repositories.id), 99)", dir, false)).Order("updated_at desc")
+		q = q.Order(orderByExpr("COALESCE((SELECT MIN(status_priority) FROM scans WHERE scans.repository_id = repositories.id AND scans.candidate_of_scan_id IS NULL), 99)", dir, false)).Order("updated_at desc")
 	default:
 		sortCol, dir = defaultSort, ""
 		q = q.Order("updated_at desc")
@@ -979,7 +1109,7 @@ func (s *Server) repoList(w http.ResponseWriter, r *http.Request) {
 		s.DB.Raw(`
 			SELECT s.* FROM scans s
 			JOIN (SELECT repository_id, MAX(id) AS max_id FROM scans
-				WHERE repository_id IN ? GROUP BY repository_id) latest
+				WHERE repository_id IN ? AND candidate_of_scan_id IS NULL GROUP BY repository_id) latest
 			ON latest.max_id = s.id
 		`, repoIDs).Scan(&scans)
 		for i := range scans {
@@ -1005,7 +1135,7 @@ func (s *Server) repoList(w http.ResponseWriter, r *http.Request) {
 					END, s.id DESC
 				) AS rn
 				FROM scans s
-				WHERE s.repository_id IN ?
+				WHERE s.repository_id IN ? AND s.candidate_of_scan_id IS NULL
 			) ranked
 			WHERE rn = 1
 		`, db.ScanRunning, db.ScanQueued, db.ScanPaused, repoIDs).Scan(&scans)
@@ -1025,7 +1155,7 @@ func (s *Server) repoList(w http.ResponseWriter, r *http.Request) {
 		var refs []repoRef
 		s.DB.Model(&db.Scan{}).
 			Select("DISTINCT repository_id, ref").
-			Where("repository_id IN ? AND ref != ''", repoIDs).
+			Where("repository_id IN ? AND ref != '' AND candidate_of_scan_id IS NULL", repoIDs).
 			Order("ref").
 			Scan(&refs)
 		for _, rr := range refs {
@@ -1047,7 +1177,7 @@ func (s *Server) repoList(w http.ResponseWriter, r *http.Request) {
 
 	data := map[string]any{
 		"Rows": rows, "Page": page, "Language": lang, "Sort": sort, "Languages": languages,
-		"Q": search,
+		"Q": search, "Origin": origin,
 	}
 	if isHX(r) {
 		s.render(w, r, "repo_list.html", data)
@@ -1143,6 +1273,7 @@ func loadRepoFindings(gdb *gorm.DB, repoID uint, category string) repoFindings {
 	var rf repoFindings
 	ddQ.Count(&rf.DeepDiveTotal)
 	ddQ.Order(severityOrder).Order("id desc").Limit(tabRowCap).Find(&rf.DeepDive)
+	rf.OpenBySeverity = openSeverityCounts(base().Where("scan_id IN (?)", findingsScanIDs(gdb)))
 
 	scQ := base().Where("scan_id NOT IN (?)", findingsScanIDs(gdb))
 	scQ.Count(&rf.ScannersTotal)
@@ -1161,9 +1292,7 @@ func loadRepoFindings(gdb *gorm.DB, repoID uint, category string) repoFindings {
 			scanIDs = append(scanIDs, f.ScanID)
 		}
 	}
-	// Typed Find so GORM's dialector quotes the reserved-word column
-	// (`commit` on SQLite, "commit" on Postgres) and coerces NULL text to
-	// the Go zero value, replacing the previous Raw + COALESCE.
+	// GORM quotes the reserved commit column for the selected backend.
 	var rows []db.Scan
 	gdb.Select("id", "skill_name", "commit").Where("id IN ?", scanIDs).Find(&rows)
 	for _, row := range rows {
@@ -1177,12 +1306,32 @@ func loadRepoFindings(gdb *gorm.DB, repoID uint, category string) repoFindings {
 // the per-scan lookup maps the template needs to render the producing skill
 // name and the location-link commit.
 type repoFindings struct {
-	DeepDive      []db.Finding
-	DeepDiveTotal int64
-	Scanners      []db.Finding
-	ScannersTotal int64
-	ScanSkill     map[uint]string
-	ScanCommit    map[uint]string
+	DeepDive       []db.Finding
+	DeepDiveTotal  int64
+	OpenBySeverity []severityCount
+	Scanners       []db.Finding
+	ScannersTotal  int64
+	ScanSkill      map[uint]string
+	ScanCommit     map[uint]string
+}
+
+type severityCount struct {
+	Severity string
+	Count    int64
+}
+
+// openSeverityCounts tallies q's findings per severity, most severe first.
+// The summary reads it rather than the Findings tab slice, which is capped at
+// tabRowCap and narrowed by the category filter.
+func openSeverityCounts(q *gorm.DB) []severityCount {
+	var rows []severityCount
+	q.Select("severity, COUNT(*) AS count").Group("severity").Scan(&rows)
+	sort.SliceStable(rows, func(i, j int) bool {
+		ri, _ := db.SeverityRank(rows[i].Severity)
+		rj, _ := db.SeverityRank(rows[j].Severity)
+		return ri < rj
+	})
+	return rows
 }
 
 func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
@@ -1290,7 +1439,7 @@ func (s *Server) findingsIndexQuery(r *http.Request, includeScanners, includeMis
 	}
 	if search := strings.TrimSpace(r.URL.Query().Get("q")); search != "" {
 		like := "%" + search + "%"
-		q = q.Where("title LIKE ? OR location LIKE ? OR cwe LIKE ? OR cve_id LIKE ? OR ghsa_id LIKE ? OR affected LIKE ?",
+		q = q.Where("LOWER(title) LIKE LOWER(?) OR LOWER(location) LIKE LOWER(?) OR LOWER(cwe) LIKE LOWER(?) OR LOWER(cve_id) LIKE LOWER(?) OR LOWER(ghsa_id) LIKE LOWER(?) OR LOWER(affected) LIKE LOWER(?)",
 			like, like, like, like, like, like)
 	}
 	return q
@@ -1369,7 +1518,7 @@ func findingIndexWhereSQL(r *http.Request, includeScanners, includeMissed bool) 
 	}
 	if search := strings.TrimSpace(r.URL.Query().Get("q")); search != "" {
 		like := "%" + search + "%"
-		where = append(where, "(title LIKE ? OR location LIKE ? OR cwe LIKE ? OR cve_id LIKE ? OR ghsa_id LIKE ? OR affected LIKE ?)")
+		where = append(where, "(LOWER(title) LIKE LOWER(?) OR LOWER(location) LIKE LOWER(?) OR LOWER(cwe) LIKE LOWER(?) OR LOWER(cve_id) LIKE LOWER(?) OR LOWER(ghsa_id) LIKE LOWER(?) OR LOWER(affected) LIKE LOWER(?))")
 		args = append(args, like, like, like, like, like, like)
 	}
 	return where, args
@@ -1504,7 +1653,7 @@ var (
 	// rather than able to break out (see TestDeepDiveSkillNameSafeForSplicing).
 	// Parenthesised so it can be embedded in larger expressions without
 	// precedence surprises.
-	findingsBucketSkillSQL = "(skill_name IN (" + db.SQLStringLiteral(deepDiveSkillName) + ", " + db.SQLStringLiteral(vulnScanSkillName) + ", " + db.SQLStringLiteral(advisoryDeepDiveSkillName) + ") OR skill_name = '' OR skill_name IS NULL OR kind = 'import')"
+	findingsBucketSkillSQL = "(skill_name IN (" + db.SQLStringLiteral(deepDiveSkillName) + ", " + db.SQLStringLiteral(vulnScanSkillName) + ", " + db.SQLStringLiteral(advisoryDeepDiveSkillName) + ", " + db.SQLStringLiteral(investigateSkillName) + ") OR skill_name = '' OR skill_name IS NULL OR kind = 'import')"
 	// nonScannerScanFilter selects findings whose parent scan populates the
 	// Findings bucket (findingsBucketSkillSQL) — every finding the UI shows by
 	// default. scannerScanFilter is its structural inverse: the cheap tool
@@ -1550,7 +1699,7 @@ func findingsScanIDs(gdb *gorm.DB) *gorm.DB {
 // llmAuditSkillNames are the curated model-driven audits: the skills whose
 // findings are a repository's working set rather than scanner output.
 func llmAuditSkillNames() []string {
-	return []string{deepDiveSkillName, vulnScanSkillName, advisoryDeepDiveSkillName}
+	return []string{deepDiveSkillName, vulnScanSkillName, advisoryDeepDiveSkillName, investigateSkillName}
 }
 
 func isLLMAuditSkill(skillName string) bool {
@@ -1567,7 +1716,7 @@ func (s *Server) addRepoAndScan(w http.ResponseWriter, r *http.Request, repoURL 
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	repo, _, err := s.createOrTriageRepo(r.Context(), input, "", true)
+	repo, _, err := s.createOrTriageRepo(r.Context(), input, "", true, db.RepositoryOriginUser)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -1581,6 +1730,10 @@ func (s *Server) findingStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status := db.FindingLifecycle(r.FormValue(statusKey))
+	if status == db.FindingRejected {
+		s.rejectFinding(w, r, f.ID)
+		return
+	}
 	if status == db.FindingReady && strings.TrimSpace(f.DisclosureDraft) == "" {
 		http.Error(w, "a saved disclosure draft is required before marking ready", http.StatusUnprocessableEntity)
 		return
@@ -1594,7 +1747,7 @@ func (s *Server) findingStatus(w http.ResponseWriter, r *http.Request) {
 	switch status {
 	case db.FindingNew, db.FindingEnriched, db.FindingTriaged, db.FindingReady,
 		db.FindingReported, db.FindingAcknowledged, db.FindingFixed, db.FindingPublished,
-		db.FindingRejected, db.FindingDuplicate:
+		db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity:
 		if err := db.WriteFindingField(s.DB.WithContext(r.Context()), f.ID, statusKey, string(status), db.SourceAnalyst, ""); err != nil {
 			if errors.Is(err, db.ErrFindingNonViable) {
 				http.Error(w, err.Error(), http.StatusPreconditionFailed)
@@ -1664,6 +1817,8 @@ const reattackSkillName = "reattack"
 // mitigateSkillName is the skill the Draft mitigation button runs.
 const mitigateSkillName = "mitigate"
 
+const minimizeSkillName = "minimize"
+
 func (s *Server) findingVerify(w http.ResponseWriter, r *http.Request) {
 	if !parseVerificationFeedback(w, r) {
 		return
@@ -1693,6 +1848,10 @@ func (s *Server) findingReattackRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) findingMitigate(w http.ResponseWriter, r *http.Request) {
 	s.runFindingSkill(w, r, mitigateSkillName, false)
+}
+
+func (s *Server) findingMinimize(w http.ResponseWriter, r *http.Request) {
+	s.runFindingSkill(w, r, minimizeSkillName, true)
 }
 
 func (s *Server) runFindingSkill(w http.ResponseWriter, r *http.Request, name string, skipOpen bool) {
@@ -1728,6 +1887,7 @@ func (s *Server) runFindingSkill(w http.ResponseWriter, r *http.Request, name st
 		}
 	}
 	opts.FindingID = new(f.ID)
+	opts.AuditDisclosure = externalReportingSkill(name)
 	if name == verifySkillName {
 		opts.VerificationFeedback = r.PostForm.Get("feedback")
 	}
@@ -1847,11 +2007,11 @@ func (s *Server) findingNotes(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := db.AddFindingNote(s.DB, f.ID, r.FormValue("body"), ""); err != nil {
+	if _, err := db.AddFindingNote(s.DB, f.ID, r.FormValue("body"), "analyst"); err != nil {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
-	s.redirect(w, r, fmt.Sprintf("/findings/%d", f.ID))
+	s.redirect(w, r, fmt.Sprintf("/findings/%d#notes", f.ID))
 }
 
 func (s *Server) packages(w http.ResponseWriter, r *http.Request) {
@@ -1864,7 +2024,7 @@ func (s *Server) packages(w http.ResponseWriter, r *http.Request) {
 	if search != "" {
 		like := "%" + search + "%"
 		// GORM maps the PURL struct field to the `p_url` column.
-		q = q.Where("name LIKE ? OR p_url LIKE ? OR licenses LIKE ?", like, like, like)
+		q = q.Where("LOWER(name) LIKE LOWER(?) OR LOWER(p_url) LIKE LOWER(?) OR LOWER(licenses) LIKE LOWER(?)", like, like, like)
 	}
 
 	sortCol, dir := splitSort(r.URL.Query().Get("sort"))
@@ -1914,7 +2074,7 @@ func (s *Server) packageShow(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data := map[string]any{"Pkg": p}
+	data := map[string]any{"Pkg": p, pageTitleKey: p.Name}
 	if p.Metadata != "" {
 		data["Meta"] = p.Metadata
 	}
@@ -1930,7 +2090,7 @@ func (s *Server) advisoriesList(w http.ResponseWriter, r *http.Request) {
 	search := strings.TrimSpace(r.URL.Query().Get("q"))
 	if search != "" {
 		like := "%" + search + "%"
-		q = q.Where("title LIKE ? OR packages LIKE ? OR classification LIKE ? OR uuid LIKE ?",
+		q = q.Where("LOWER(title) LIKE LOWER(?) OR LOWER(packages) LIKE LOWER(?) OR LOWER(classification) LIKE LOWER(?) OR LOWER(uuid) LIKE LOWER(?)",
 			like, like, like, like)
 	}
 
@@ -1978,6 +2138,23 @@ type findingWorkflowData struct {
 	HasDependents      bool
 	HasDisclosureDraft bool
 	DisclosureBlocked  bool
+	Verifications      int
+}
+
+// vinceReadiness reports whether the finding page can offer Submit to VINCE
+// and, when it cannot, why.
+func (s *Server) vinceReadiness(f db.Finding, notes []db.FindingNote) (bool, string) {
+	if !s.VINCE.Enabled() {
+		return false, "VINCE API key is not configured"
+	}
+	subsumedBy, err := db.SubsumingParent(s.DB, f, notes)
+	if err != nil {
+		return false, "could not load finding relations"
+	}
+	if err := vinceEligibility(f, subsumedBy); err != nil {
+		return false, err.Error()
+	}
+	return true, ""
 }
 
 func (s *Server) findingShow(w http.ResponseWriter, r *http.Request) {
@@ -2016,6 +2193,7 @@ func (s *Server) findingShow(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.Log.Warn("load finding attack paths", "finding", f.ID, "err", err)
 	}
+	observations := s.findingObservations(f.ID)
 	remediationAttempts, err := loadRemediationAttemptViews(s.DB, f.ID)
 	if err != nil {
 		s.Log.Warn("load remediation attempts", "finding", f.ID, "err", err)
@@ -2073,6 +2251,7 @@ func (s *Server) findingShow(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := map[string]any{
+		pageTitleKey:          f.Title + " · " + repo.Name,
 		"F":                   f,
 		"HasDisclosureDraft":  strings.TrimSpace(f.DisclosureDraft) != "",
 		"Scan":                scan,
@@ -2085,6 +2264,7 @@ func (s *Server) findingShow(w http.ResponseWriter, r *http.Request) {
 		"Reviews":             reviews,
 		"Verifications":       verifications,
 		"AttackPaths":         attackPaths,
+		"Observations":        observations,
 		"RemediationAttempts": remediationAttempts,
 		"ReattackInFlight":    reattackInFlight,
 		"LatestRevalidate":    latestRevalidate,
@@ -2098,6 +2278,7 @@ func (s *Server) findingShow(w http.ResponseWriter, r *http.Request) {
 			HasDependents:      hasDependents,
 			HasDisclosureDraft: strings.TrimSpace(f.DisclosureDraft) != "",
 			DisclosureBlocked:  db.FindingDisclosureBlocked(f),
+			Verifications:      len(verifications),
 		},
 		"Exposures":     exposures,
 		"HasDependents": hasDependents,
@@ -2112,18 +2293,14 @@ func (s *Server) findingShow(w http.ResponseWriter, r *http.Request) {
 	if len(remediationAttempts) > 0 {
 		data["CurrentRemediation"] = remediationAttempts[0]
 	}
-	vinceReason := "VINCE API key is not configured"
-	vinceReady := false
-	if s.VINCE.Enabled() {
-		if err := vinceEligibility(f, notes, refs); err != nil {
-			vinceReason = err.Error()
-		} else {
-			vinceReady = true
-			vinceReason = ""
-		}
+	data["VINCEReady"], data["VINCEReason"] = s.vinceReadiness(f, notes)
+	akritesLink := s.Akrites.Enabled()
+	if !akritesLink {
+		var submissions int64
+		s.DB.Model(&db.DisclosureSubmission{}).Where("finding_id = ? AND channel = ?", f.ID, db.DisclosureChannelAkrites).Count(&submissions)
+		akritesLink = submissions > 0
 	}
-	data["VINCEReady"] = vinceReady
-	data["VINCEReason"] = vinceReason
+	data["AkritesLink"] = akritesLink
 	if id, c, ok := LookupCWE(f.CWE); ok {
 		data["CWE"] = map[string]any{"ID": id, "Name": c.Name, "Description": c.Description}
 	}
@@ -2155,7 +2332,7 @@ func (s *Server) repoCreate(w http.ResponseWriter, r *http.Request) {
 	if ref := strings.TrimSpace(r.FormValue("ref")); ref != "" {
 		input.Branch = ref
 	}
-	repo, _, err := s.createOrTriageRepo(r.Context(), input, r.FormValue("model"), true)
+	repo, _, err := s.createOrTriageRepo(r.Context(), input, r.FormValue("model"), true, db.RepositoryOriginUser)
 	if err != nil {
 		s.repoCreateError(w, r, "Couldn't add repository", err, http.StatusInternalServerError)
 		return
@@ -2191,9 +2368,20 @@ func (s *Server) repoFormError(w http.ResponseWriter, r *http.Request, alertTmpl
 
 // repoNew is the no-javascript fallback for the Add Repository dialog.
 func (s *Server) repoNew(w http.ResponseWriter, r *http.Request) {
+	bulk, org := r.FormValue("bulk") != "", r.FormValue("org") != ""
+	// The template shows the org form ahead of the bulk one, so the title
+	// follows the same precedence.
+	title := "Add repository"
+	switch {
+	case org:
+		title = "Import a GitHub organization"
+	case bulk:
+		title = "Bulk import repositories"
+	}
 	s.render(w, r, "repo_new.html", map[string]any{
-		"Bulk": r.FormValue("bulk") != "",
-		"Org":  r.FormValue("org") != "",
+		"Bulk":       bulk,
+		"Org":        org,
+		pageTitleKey: title,
 	})
 }
 
@@ -2219,13 +2407,14 @@ func (s *Server) repoBranches(w http.ResponseWriter, r *http.Request) {
 }
 
 // repoBulkCreate accepts a newline-separated list of repository URLs,
-// creates each one that is not already in the database, and enqueues the
-// default skill for every new row. Duplicates and unparseable lines are
-// reported back via a flash toast rather than failing the whole submission;
+// creates missing repositories, and optionally rescans existing ones.
+// Duplicates and unparseable lines are reported in a toast;
 // partial success is the expected case for a pasted list.
 func (s *Server) repoBulkCreate(w http.ResponseWriter, r *http.Request) {
 	raw := r.FormValue("urls")
 	lines := strings.Split(raw, "\n")
+	rescan := r.FormValue("rescan_existing") == "1"
+	seen := make(map[RepoInput]bool)
 	var created, queued, skipped int
 	var invalid []string
 	for _, line := range lines {
@@ -2234,22 +2423,27 @@ func (s *Server) repoBulkCreate(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		input, err := ParseRepoInput(line)
+		if err == nil {
+			input.SubPath, err = worker.CleanSubPath(input.SubPath)
+		}
 		if err != nil {
 			invalid = append(invalid, line)
 			continue
 		}
-		_, isNew, err := s.createOrTriageRepo(r.Context(), input, r.FormValue("model"), true)
+		if seen[input] {
+			skipped++
+			continue
+		}
+		isNew, scanQueued, err := s.bulkImportRepo(r.Context(), input, r.FormValue("model"), rescan)
 		if err != nil {
 			invalid = append(invalid, line)
 			continue
 		}
+		seen[input] = true
 		switch {
 		case isNew:
 			created++
-		case input.SubPath != "" || input.Branch != "":
-			// The repo already existed, but a sub-package or branch scan was
-			// still enqueued (createOrTriageRepo only no-ops a bare re-add), so
-			// this line did do something — don't report it as "already present".
+		case scanQueued:
 			queued++
 		default:
 			skipped++
@@ -2267,19 +2461,47 @@ func (s *Server) repoBulkCreate(w http.ResponseWriter, r *http.Request) {
 	s.redirect(w, r, "/")
 }
 
-// createOrTriageRepo is the shared path for both single-add and bulk-add.
-// It FirstOrCreates the Repository row and, when the row is new and triage
-// is true, enqueues the default skill. isNew reports whether the repo was
+// createOrTriageRepo creates the Repository row through createRepoRow, then
+// enqueues the default skill when triage is true and the row is new or is a
+// scanless dependency it just promoted. isNew reports whether the repo was
 // actually created (so callers can distinguish "queued" from "already present").
-func (s *Server) createOrTriageRepo(ctx context.Context, input RepoInput, model string, triage bool) (db.Repository, bool, error) {
+func (s *Server) createOrTriageRepo(ctx context.Context, input RepoInput, model string, triage bool, origin string) (db.Repository, bool, error) {
+	repo, isNew, promoted, err := s.createRepoRow(ctx, &input, origin)
+	if err != nil || !triage {
+		return repo, isNew, err
+	}
+	if !isNew && input.Branch == "" && input.SubPath == "" && !s.promotedWithoutScans(repo, promoted) {
+		return repo, false, nil
+	}
+	_, err = s.enqueueDefaultTriage(ctx, repo, input, model, false)
+	return repo, isNew, err
+}
+
+// promotedWithoutScans reports a dependency promoted by hand that has never
+// been scanned, so it needs triage like a new repo.
+func (s *Server) promotedWithoutScans(repo db.Repository, promoted bool) bool {
+	if !promoted {
+		return false
+	}
+	var n int64
+	if err := s.DB.Model(&db.Scan{}).Where("repository_id = ?", repo.ID).Count(&n).Error; err != nil {
+		s.Log.Warn("count scans for promoted repo", "repo", repo.ID, "err", err)
+		return false
+	}
+	return n == 0
+}
+
+// createRepoRow cleans input.SubPath in place so the caller's triage scan uses
+// the same sub-path as the stored subproject.
+func (s *Server) createRepoRow(ctx context.Context, input *RepoInput, origin string) (repo db.Repository, isNew, promoted bool, err error) {
 	if input.Local {
 		path := strings.TrimPrefix(input.CloneURL, LocalScheme)
 		info, err := os.Stat(path)
 		if err != nil {
-			return db.Repository{}, false, fmt.Errorf("local path %s: %w", path, err)
+			return db.Repository{}, false, false, fmt.Errorf("local path %s: %w", path, err)
 		}
 		if !info.IsDir() {
-			return db.Repository{}, false, fmt.Errorf("local path %s is not a directory", path)
+			return db.Repository{}, false, false, fmt.Errorf("local path %s is not a directory", path)
 		}
 	}
 	// Reject a traversal attempt in a submitted sub-path (repo#../x) before it
@@ -2287,28 +2509,27 @@ func (s *Server) createOrTriageRepo(ctx context.Context, input RepoInput, model 
 	// dedupe.
 	cleanedSub, err := worker.CleanSubPath(input.SubPath)
 	if err != nil {
-		return db.Repository{}, false, err
+		return db.Repository{}, false, false, err
 	}
 	input.SubPath = cleanedSub
-	existing := int64(0)
-	s.DB.Model(&db.Repository{}).Where("url = ?", input.CloneURL).Count(&existing)
 	// Owner, FullName, and HTMLURL seed from ParseRepoInput so the orgs
 	// view groups newly added repos and finding-location links work before
 	// the metadata job has run; the metadata job later overwrites them
 	// with the canonical forge values.
-	repo := db.Repository{
+	repo = db.Repository{
 		URL:     input.CloneURL,
 		Name:    input.Name,
 		Owner:   input.Owner,
 		HTMLURL: DefaultHTMLURL(input.CloneURL),
+		Origin:  origin,
 	}
 	if input.Owner != "" {
 		repo.FullName = input.Owner + "/" + input.Name
 	}
-	if err := s.DB.Where(db.Repository{URL: input.CloneURL}).FirstOrCreate(&repo).Error; err != nil {
-		return repo, false, err
+	isNew, promoted, err = s.createRepositoryWithAudit(ctx, &repo)
+	if err != nil {
+		return repo, false, false, err
 	}
-	isNew := existing == 0
 	// Eagerly warm the ecosyste.ms cache for a freshly added remote repo, in
 	// parallel with the triage enqueue below. Local repos have no
 	// upstream entry; the goroutine is best-effort and detached from ctx.
@@ -2325,29 +2546,42 @@ func (s *Server) createOrTriageRepo(ctx context.Context, input RepoInput, model 
 			s.Log.Warn("ensure submitted subproject", "repo", repo.ID, "path", input.SubPath, "err", err)
 		}
 	}
-	if !triage {
-		return repo, isNew, nil
-	}
-	if !isNew && input.Branch == "" && input.SubPath == "" {
-		return repo, false, nil
-	}
+	return repo, isNew, promoted, nil
+}
+
+func (s *Server) enqueueDefaultTriage(ctx context.Context, repo db.Repository, input RepoInput, model string, skipOpen bool) (bool, error) {
 	var skill db.Skill
 	if err := s.DB.Where("name = ? AND active = ?", defaultSkillName, true).First(&skill).Error; err != nil {
 		s.Log.Warn("default skill not found, repo added with no scans", "skill", defaultSkillName)
-		return repo, isNew, nil
+		return false, nil
 	}
 	if repo.IsLocal() && skill.RequiresRemote {
 		s.Log.Info("default skill requires remote, skipping for local repo", "skill", skill.Name, "repo", repo.URL)
-		return repo, isNew, nil
+		return false, nil
+	}
+	if skipOpen {
+		s.agentEnqueueMu.Lock()
+		defer s.agentEnqueueMu.Unlock()
+		var open db.Scan
+		result := s.DB.WithContext(ctx).Select("id").
+			Where("repository_id = ? AND skill_id = ? AND finding_id IS NULL", repo.ID, skill.ID).
+			Where("COALESCE(ref, '') = ? AND COALESCE(sub_path, '') = ?", input.Branch, input.SubPath).
+			Where("status IN ?", inFlightScanStatuses()).Limit(1).Find(&open)
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected > 0 {
+			return false, nil
+		}
 	}
 	if _, err := s.enqueueSkillWith(ctx, repo.ID, skill.ID, ScanOpts{
 		Model:   model,
 		SubPath: input.SubPath,
 		Ref:     input.Branch,
 	}); err != nil {
-		return repo, isNew, err
+		return false, err
 	}
-	return repo, isNew, nil
+	return true, nil
 }
 
 func bulkToastCategory(created, queued int, invalid []string) string {
@@ -2430,6 +2664,8 @@ func (s *Server) repoShow(w http.ResponseWriter, r *http.Request) {
 	latest, tmScan := s.repoPrimaryScans(scans)
 	view := s.loadRepoShowView(repo, scans, latest, tmScan, r.URL.Query())
 	data := view.renderData()
+	data[pageTitleKey] = repo.Name
+	data["EcosystemsRefresh"] = s.ecosystemsEnrichment && s.prefetchEcosystems != nil && !repo.IsLocal()
 	if convs, err := db.ConversationsFor(s.DB, repo.ID, nil); err != nil {
 		s.Log.Warn("load repo conversations", "repo", repo.ID, "err", err)
 	} else {
@@ -2448,6 +2684,7 @@ type repoShowView struct {
 	Inventory        repoInventoryView
 	Subprojects      repoSubprojectView
 	Maintainers      []db.Maintainer
+	Compliance       []db.ComplianceControl
 	Alternatives     []db.PackageAlternative
 	ShowAlternatives bool
 	IgnoredPaths     []string
@@ -2465,6 +2702,8 @@ type repoShowView struct {
 	// GlobalScanSchedule is the settings-level default schedule, shown on
 	// the repo page so "inherit" spells out what it inherits.
 	GlobalScanSchedule string
+	// ScanEgressPolicies feeds the Run skill form's egress policy picker.
+	ScanEgressPolicies []string
 }
 
 func (s *Server) loadRepoShowView(
@@ -2478,6 +2717,8 @@ func (s *Server) loadRepoShowView(
 	deps := s.loadRepoDependencyView(repo.ID, query.Get("deps") == "all")
 	inventory := s.loadRepoInventoryView(repo.ID, deps.Groups)
 	maintainers := s.repoMaintainers(repo.ID)
+	var compliance []db.ComplianceControl
+	s.DB.Where("repository_id = ?", repo.ID).Order("level, control_id").Find(&compliance)
 	evidenceComplete, err := db.RepositoryHealthEvidenceComplete(s.DB, repo.ID)
 	if err != nil {
 		s.Log.Error("repository health evidence", "repo", repo.ID, "err", err)
@@ -2504,6 +2745,7 @@ func (s *Server) loadRepoShowView(
 		Inventory:          inventory,
 		Subprojects:        s.loadRepoSubprojectView(repo.ID),
 		Maintainers:        maintainers,
+		Compliance:         compliance,
 		Alternatives:       alternatives,
 		ShowAlternatives:   showPackageAlternatives(repo, alternatives),
 		IgnoredPaths:       ignoredPaths,
@@ -2519,6 +2761,7 @@ func (s *Server) loadRepoShowView(
 		PausedScans:        int(pausedScans),
 		TotalCost:          repoTotalCost(s.DB, repo.ID),
 		GlobalScanSchedule: globalSchedule,
+		ScanEgressPolicies: s.ScanEgressPolicies,
 	}
 }
 
@@ -2529,6 +2772,7 @@ func (v repoShowView) renderData() map[string]any {
 		"Latest":                v.Latest,
 		"Findings":              v.Findings.DeepDive,
 		"FindingsTotal":         v.Findings.DeepDiveTotal,
+		"OpenBySeverity":        v.Findings.OpenBySeverity,
 		"ScannerFindings":       v.Findings.Scanners,
 		"ScannerFindingsTotal":  v.Findings.ScannersTotal,
 		"ScanSkill":             v.Findings.ScanSkill,
@@ -2555,6 +2799,7 @@ func (v repoShowView) renderData() map[string]any {
 		"AdvisoriesTotal":    v.Inventory.AdvisoriesTotal,
 		"AdvisoryAudits":     v.Inventory.AdvisoryAudits,
 		"Maintainers":        v.Maintainers,
+		"Compliance":         v.Compliance,
 		"Alternatives":       v.Alternatives,
 		"ShowAlternatives":   v.ShowAlternatives,
 		"IgnoredPaths":       v.IgnoredPaths,
@@ -2572,6 +2817,7 @@ func (v repoShowView) renderData() map[string]any {
 		"Uncategorized":      UncategorizedCWE,
 		"TabRowCap":          int64(tabRowCap),
 		"GlobalScanSchedule": v.GlobalScanSchedule,
+		"ScanEgressPolicies": v.ScanEgressPolicies,
 	}
 }
 
@@ -2599,9 +2845,10 @@ func repoTotalCost(gdb *gorm.DB, repoID uint) float64 {
 }
 
 func (s *Server) repoMaintainers(repoID uint) []db.Maintainer {
-	var maintainers []db.Maintainer
-	s.DB.Joins("JOIN repository_maintainers ON repository_maintainers.maintainer_id = maintainers.id").
-		Where("repository_maintainers.repository_id = ?", repoID).Find(&maintainers)
+	maintainers, err := db.RepositoryMaintainers(s.DB, repoID)
+	if err != nil {
+		s.Log.Error("load repository maintainers", "repo", repoID, "err", err)
+	}
 	return maintainers
 }
 
@@ -2620,8 +2867,9 @@ func loadRepoLatestScans(gdb *gorm.DB, repoID uint) []db.Scan {
 // prompt) they don't. TestRepoScansFragment_rowMatchesTheFullPage fails if this
 // projection ever falls behind the template.
 const scanRowColumns = `s.id, s.repository_id, s.skill_id, s.skill_name, s.kind, s.ref,
-	s.sub_path, s.rescan_mode, s.status, s.max_turns_hit, s.refusal_audit_warning,
-	s.findings_count, s.model, s.cost_usd, s."commit", s.started_at, s.finished_at`
+	s.sub_path, s.focus_area, s.scan_group, s.rescan_mode, s.status, s.max_turns_hit, s.cost_capped, s.refusal_audit_warning,
+	s.findings_count, s.model, s.cost_usd, s.input_tokens, s.output_tokens, s.cache_read_tokens,
+	s.cache_write_tokens, s."commit", s.started_at, s.finished_at`
 
 // loadRepoLatestScanRows is loadRepoLatestScans projected down to what the Scans
 // table renders. The repo page itself still needs whole rows (repoPrimaryScans
@@ -2634,16 +2882,15 @@ func loadRepoLatestScanRows(gdb *gorm.DB, repoID uint) []db.Scan {
 
 func loadRepoLatestScansSelect(gdb *gorm.DB, repoID uint, columns string) []db.Scan {
 	var scans []db.Scan
-	// Per (skill_name, sub_path) we want just the latest scan — the repo
-	// page should read like "this is the state of each job on this repo",
-	// not a scroll of every historical attempt. Older runs are still
-	// reachable via /scans/{id} and the global /scans index.
+	// Show the latest attempt per skill, sub-path and focus area. Separate
+	// areas in a batch are independent jobs, not retries of one another.
 	gdb.Raw(`
 		SELECT `+columns+` FROM scans s
 		JOIN (
-			SELECT COALESCE(skill_name, '') AS sn, COALESCE(sub_path, '') AS sp, MAX(id) AS max_id
-			FROM scans WHERE repository_id = ?
-			GROUP BY sn, sp
+			SELECT COALESCE(skill_name, '') AS sn, COALESCE(sub_path, '') AS sp,
+			       COALESCE(focus_area, '') AS fa, MAX(id) AS max_id
+			FROM scans WHERE repository_id = ? AND candidate_of_scan_id IS NULL
+			GROUP BY sn, sp, fa
 		) latest ON latest.max_id = s.id
 		ORDER BY s.id DESC
 	`, repoID).Scan(&scans)
@@ -2773,8 +3020,8 @@ func (s *Server) loadRepoSubprojectView(repoID uint) repoSubprojectView {
 		SubPath string
 		N       int
 	}, 0)
-	s.DB.Raw(`SELECT sub_path, COUNT(*) AS n FROM scans
-		WHERE repository_id = ? AND sub_path != '' GROUP BY sub_path`,
+	s.DB.Raw(`SELECT COALESCE(sub_path, '') AS sub_path, COUNT(*) AS n FROM scans
+		WHERE repository_id = ? GROUP BY COALESCE(sub_path, '')`,
 		repoID).Scan(&rows)
 	for _, r := range rows {
 		view.ScanCount[r.SubPath] = r.N
@@ -2783,9 +3030,6 @@ func (s *Server) loadRepoSubprojectView(repoID uint) repoSubprojectView {
 }
 
 func countFailedScans(scans []db.Scan) int {
-	// Count failed scans in the latest-per-skill set: same scope as the
-	// retry-failed handler would act on for this repo. Drives the
-	// "Retry failed" button on the Scans tab.
 	total := 0
 	for _, sc := range scans {
 		if sc.Status == db.ScanFailed {
@@ -2824,8 +3068,13 @@ func (s *Server) repoScan(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	groupMax, err := parseMaxCostUSD(r.FormValue("group_max_cost_usd"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
 	if strings.TrimSpace(r.FormValue("rescan_mode")) == db.ScanRescanModeDiff {
-		s.repoDiffScan(w, r, repo)
+		s.repoDiffScan(w, r, repo, groupMax)
 		return
 	}
 	// The "New scan" button enqueues the deep-dive skill; everything else is
@@ -2836,20 +3085,36 @@ func (s *Server) repoScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.enqueueSkillWith(r.Context(), repo.ID, skill.ID, ScanOpts{
-		Model:      r.FormValue("model"),
-		SubPath:    strings.TrimSpace(r.FormValue("sub_path")),
-		RescanMode: strings.TrimSpace(r.FormValue("rescan_mode")),
-		ScanGroup:  uuid.NewString(),
+		Model:           r.FormValue("model"),
+		SubPath:         strings.TrimSpace(r.FormValue("sub_path")),
+		RescanMode:      strings.TrimSpace(r.FormValue("rescan_mode")),
+		ScanGroup:       uuid.NewString(),
+		GroupMaxCostUSD: groupMax,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.promoteScanned(r.Context(), repo.ID)
 	s.redirect(w, r, fmt.Sprintf("/repositories/%d", repo.ID))
 }
 
-func (s *Server) repoDiffScan(w http.ResponseWriter, r *http.Request, repo db.Repository) {
-	queued, err := s.enqueueDiffRescanGroup(r.Context(), repo.ID,
-		r.FormValue("model"), strings.TrimSpace(r.FormValue("sub_path")))
+// promoteScanned marks a dependency as added by the user once a scan of it was
+// queued. A failure is logged and never fails the request.
+func (s *Server) promoteScanned(ctx context.Context, repoID uint) {
+	if _, err := promoteOrigin(s.DB.WithContext(ctx), repoID); err != nil {
+		s.Log.Warn("promote repository origin", "repo", repoID, "err", err)
+	}
+}
+
+func (s *Server) repoDiffScan(w http.ResponseWriter, r *http.Request, repo db.Repository, groupMax float64) {
+	model, subPath := r.FormValue("model"), strings.TrimSpace(r.FormValue("sub_path"))
+	if r.FormValue("confirm_full") == "" {
+		if c, ok := s.diffRescanFallbacks(r.Context(), repo, model, subPath, groupMax); ok {
+			s.diffRescanConfirm(w, r, c)
+			return
+		}
+	}
+	queued, err := s.enqueueDiffRescanGroup(r.Context(), repo.ID, model, subPath, groupMax)
 	if err != nil {
 		if errors.Is(err, errDeepDiveMissing) {
 			http.Error(w, err.Error(), http.StatusPreconditionFailed)
@@ -2858,35 +3123,122 @@ func (s *Server) repoDiffScan(w http.ResponseWriter, r *http.Request, repo db.Re
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if queued > 0 {
+		s.promoteScanned(r.Context(), repo.ID)
+	}
 	setFlash(w, Flash{Category: successKey, Title: fmt.Sprintf("Diff rescan queued %d scan(s)", queued)})
 	s.redirect(w, r, fmt.Sprintf("/repositories/%d#rt3", repo.ID))
 }
 
+// diffRescanPreview is the "this diff rescan would cost a full scan" step.
+type diffRescanPreview struct {
+	RepoID    uint
+	Model     string
+	SubPath   string
+	GroupMax  float64
+	Fallbacks []string
+	Err       string
+}
+
+// diffRescanPreviewTimeout caps the clone-cache fetch and git diffs the
+// preview runs inside the request, which also hold the repository's cache
+// lock. It is longer than branchListTimeout because a first preview clones.
+const diffRescanPreviewTimeout = 30 * time.Second
+
+// diffRescanFallbacks measures, before anything is enqueued, whether the
+// diff-rescan group's scans would fall back to full scans. ok is false when
+// every scan would scan the diff.
+func (s *Server) diffRescanFallbacks(ctx context.Context, repo db.Repository, model, subPath string, groupMax float64) (diffRescanPreview, bool) {
+	var active []string
+	s.DB.Model(&db.Skill{}).Where("name IN ? AND active = ?", diffRescanSkillNames, true).
+		Order("id").Pluck("name", &active)
+	targets := make([]worker.DiffRescanTarget, 0, len(active))
+	for _, name := range active {
+		targets = append(targets, worker.DiffRescanTarget{Skill: name, Label: name})
+	}
+	var deepDives int64
+	s.DB.Model(&db.Skill{}).Where("name = ? AND active = ?", deepDiveSkillName, true).Count(&deepDives)
+	if deepDives > 0 && slices.Contains(active, threatModelSkillName) {
+		targets = append(targets, deepDiveTargets(repo.ScanConfig)...)
+	}
+	c := diffRescanPreview{RepoID: repo.ID, Model: model, SubPath: subPath, GroupMax: groupMax}
+	ctx, cancel := context.WithTimeout(ctx, diffRescanPreviewTimeout)
+	defer cancel()
+	fallbacks, err := s.Worker.DiffRescanFallbacks(ctx, repo, subPath, targets)
+	if err != nil {
+		c.Err = err.Error()
+		return c, true
+	}
+	c.Fallbacks = fallbacks
+	return c, len(fallbacks) > 0
+}
+
+// deepDiveTargets lists the deep-dives a completed threat-model fans out to:
+// one per configured focus area, or one unscoped scan when none is configured.
+// An invalid scan config fans out nothing. Each inherits the threat-model's
+// rescan mode.
+func deepDiveTargets(scanConfig string) []worker.DiffRescanTarget {
+	config, err := repoconfig.Parse(scanConfig)
+	if err != nil {
+		return nil
+	}
+	if len(config.FocusAreas) == 0 {
+		return []worker.DiffRescanTarget{{Skill: deepDiveSkillName, Label: deepDiveSkillName, Parent: threatModelSkillName}}
+	}
+	var targets []worker.DiffRescanTarget
+	for _, area := range fanOutFocusAreas(config) {
+		raw, err := repoconfig.EncodeFocusAreaJSON(area)
+		if err != nil {
+			continue
+		}
+		targets = append(targets, worker.DiffRescanTarget{
+			Skill: deepDiveSkillName, FocusArea: raw, Label: deepDiveSkillName + " (" + area.Name + ")", Parent: threatModelSkillName,
+		})
+	}
+	return targets
+}
+
+// diffRescanConfirm renders the confirmation step: an OOB panel on the repo
+// page for htmx clients, a standalone page for plain form posts.
+func (s *Server) diffRescanConfirm(w http.ResponseWriter, r *http.Request, c diffRescanPreview) {
+	if !isHX(r) {
+		s.render(w, r, "diff_rescan_confirm.html", map[string]any{"Confirm": c})
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpl.ExecuteTemplate(w, "diff-rescan-confirm-oob", c); err != nil {
+		s.Log.Error("render diff-rescan-confirm-oob", "err", err)
+	}
+}
+
 var errDeepDiveMissing = errors.New(deepDiveSkillName + " skill is not installed")
 
+var diffRescanSkillNames = []string{reconSkillName, historySkillName, "embedded-native", threatModelSkillName, "semgrep", "betterleaks"}
+
 // enqueueDiffRescanGroup enqueues recon, history, embedded-native, threat-model,
-// and semgrep as one diff-rescan group. A completed threat-model fans out the
-// deep-dive scans.
+// semgrep, and betterleaks as one diff-rescan group. A completed threat-model
+// fans out the deep-dive scans.
 // Missing auxiliary skills are tolerated; a missing deep-dive is
 // errDeepDiveMissing, checked before the first enqueue so the group is
 // all-or-nothing. Shared by the "Diff rescan" button and the scheduler.
-func (s *Server) enqueueDiffRescanGroup(ctx context.Context, repoID uint, model, subPath string) (int, error) {
+func (s *Server) enqueueDiffRescanGroup(ctx context.Context, repoID uint, model, subPath string, groupMax float64) (int, error) {
 	var deepDive db.Skill
 	if err := s.DB.Where("name = ? AND active = ?", deepDiveSkillName, true).First(&deepDive).Error; err != nil {
 		return 0, errDeepDiveMissing
 	}
 	group := uuid.NewString()
 	queued := 0
-	for _, name := range []string{reconSkillName, historySkillName, "embedded-native", threatModelSkillName, "semgrep"} {
+	for _, name := range diffRescanSkillNames {
 		var skill db.Skill
 		if err := s.DB.Where("name = ? AND active = ?", name, true).First(&skill).Error; err != nil {
 			continue
 		}
 		if _, err := s.enqueueSkillWith(ctx, repoID, skill.ID, ScanOpts{
-			Model:      model,
-			SubPath:    subPath,
-			RescanMode: db.ScanRescanModeDiff,
-			ScanGroup:  group,
+			Model:           model,
+			SubPath:         subPath,
+			RescanMode:      db.ScanRescanModeDiff,
+			ScanGroup:       group,
+			GroupMaxCostUSD: groupMax,
 		}); err != nil {
 			return queued, err
 		}
@@ -2916,30 +3268,41 @@ func (s *Server) repoScanAll(w http.ResponseWriter, r *http.Request) {
 	s.DB.Where("repository_id = ?", repo.ID).Order("path").Find(&subprojects)
 
 	model := r.FormValue("model")
+	groupMax, err := parseMaxCostUSD(r.FormValue("group_max_cost_usd"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
 	// One shared group across the whole fan-out: every subproject deep-dive
 	// enqueued by this click is a sibling, so each can read the others'
 	// findings via ?scan_group= while they run in parallel.
 	group := uuid.NewString()
 	var queued, skipped, errored int
 	for _, sub := range subprojects {
+		subPath := sub.ScanSubPath()
 		var inflight int64
-		s.DB.Model(&db.Scan{}).
+		db.ProductionScans(s.DB.Model(&db.Scan{})).
 			Where("repository_id = ? AND sub_path = ? AND skill_id = ? AND status IN ?",
-				repo.ID, sub.Path, skill.ID, []db.ScanStatus{db.ScanQueued, db.ScanRunning}).
+				repo.ID, subPath, skill.ID, []db.ScanStatus{db.ScanQueued, db.ScanRunning}).
+			Where("COALESCE(focus_area, '') = '' AND COALESCE(exploration_mode, '') = ''").
 			Count(&inflight)
 		if inflight > 0 {
 			skipped++
 			continue
 		}
 		if _, err := s.enqueueSkillWith(r.Context(), repo.ID, skill.ID, ScanOpts{
-			Model:     model,
-			SubPath:   sub.Path,
-			ScanGroup: group,
+			Model:           model,
+			SubPath:         subPath,
+			ScanGroup:       group,
+			GroupMaxCostUSD: groupMax,
 		}); err != nil {
 			errored++
 			continue
 		}
 		queued++
+	}
+	if queued > 0 {
+		s.promoteScanned(r.Context(), repo.ID)
 	}
 	setFlash(w, scanAllToast(queued, skipped, errored))
 	// Land on the Scans tab so the operator can watch the jobs run.
@@ -2992,11 +3355,19 @@ func (s *Server) repoDelete(w http.ResponseWriter, r *http.Request) {
 
 	deleted, err := s.deleteRepository(repo)
 	if err != nil {
-		if errors.Is(err, errRepositoryDeleteInFlight) {
-			http.Error(w, err.Error(), http.StatusConflict)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			setFlash(w, Flash{Category: warningKey, Title: "Repository not found", Description: "The repository has already been deleted."})
+			s.redirect(w, r, "/")
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		message := "The repository could not be deleted. Check the server logs for details."
+		if errors.Is(err, errRepositoryDeleteInFlight) {
+			message = err.Error()
+		} else {
+			s.Log.Error("delete repository", "repo", repo.ID, "err", err)
+		}
+		setFlash(w, Flash{Category: errorKey, Title: "Repository not deleted", Description: message})
+		s.redirect(w, r, fmt.Sprintf("/repositories/%d", repo.ID))
 		return
 	}
 	s.removeRepositoryArtifacts(deleted)
@@ -3012,24 +3383,18 @@ type deletedRepository struct {
 	ConversationIDs []uint
 }
 
-var errRepositoryDeleteInFlight = errors.New("repository has queued, running, or paused scans")
+var errRepositoryDeleteInFlight = errors.New("repository has queued or running scans, or a linked paused scan on another repository")
 
 func (s *Server) deleteRepository(repo db.Repository) (deletedRepository, error) {
 	deleted := deletedRepository{Repo: repo}
 
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
-		// Match scans by the *finding's* repo, not the scan's own: a finding-
-		// scoped scan can in principle live on a different repository_id than
-		// the finding it points at, and any scan referencing a doomed finding
-		// must have its NO ACTION link cleared or the finding delete 787s.
-		var inFlight int64
-		if err := tx.Model(&db.Scan{}).
-			Where("(repository_id = ? OR "+findingsOfRepo+") AND status IN ?", repo.ID, repo.ID, inFlightScanStatuses()).
-			Count(&inFlight).Error; err != nil {
+		if err := tx.Where("id = ?", repo.ID).First(&repo).Error; err != nil {
 			return err
 		}
-		if inFlight > 0 {
-			return fmt.Errorf("%w; cancel or wait for %d linked scan(s) before deleting", errRepositoryDeleteInFlight, inFlight)
+		deleted.Repo = repo
+		if err := checkRepositoryDeleteInFlight(tx, repo.ID); err != nil {
+			return err
 		}
 		// Collected before the transaction deletes the scan rows: each scan's
 		// per-scan workspace and claude session store under DataDir are reclaimed
@@ -3050,9 +3415,18 @@ func (s *Server) deleteRepository(repo db.Repository) (deletedRepository, error)
 		if err := deleteFindingChildren(tx, repo.ID); err != nil {
 			return err
 		}
+		if err := tx.Where("sbom_upload_id IN (SELECT id FROM sbom_uploads WHERE repository_id = ?)", repo.ID).
+			Delete(&db.SBOMPackage{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("scan_id IN (SELECT id FROM scans WHERE repository_id = ?)", repo.ID).Delete(&db.ScanPreflightReceipt{}).Error; err != nil {
+			return err
+		}
 		for _, child := range []any{
 			&db.Finding{}, &db.Scan{}, &db.Subproject{}, &db.Dependency{},
-			&db.Dependent{}, &db.Package{}, &db.Advisory{}, &db.SBOMUpload{},
+			&db.Dependent{}, &db.Package{}, &db.Advisory{}, &db.AdvisoryAudit{}, &db.SBOMUpload{},
+			&db.PackageAlternative{}, &db.ExpectedFinding{}, &db.ComplianceControl{}, &db.ScanGroupBudget{}, &db.ImportArtifact{},
+			&db.CandidateAssessment{},
 		} {
 			if err := tx.Where("repository_id = ?", repo.ID).Delete(child).Error; err != nil {
 				return err
@@ -3074,12 +3448,35 @@ func (s *Server) deleteRepository(repo db.Repository) (deletedRepository, error)
 		if err := reopenRepoInterchangeRecords(tx, repo.ID); err != nil {
 			return err
 		}
-		return tx.Delete(&repo).Error
+		return deleteRepositoryWithAudit(tx, repo)
 	})
 	if err != nil {
 		return deletedRepository{}, err
 	}
 	return deleted, nil
+}
+
+// checkRepositoryDeleteInFlight matches scans by the *finding's* repo, not the
+// scan's own: a finding-scoped scan can in principle live on a different
+// repository_id than the finding it points at, and any scan referencing a
+// doomed finding must have its NO ACTION link cleared or the finding delete 787s.
+//
+// Paused scans owned by this repo are removed in this transaction.
+// Resume uses a conditional UPDATE, so it cannot resurrect a deleted
+// scan. A paused scan on another repo survives this deletion and must
+// retain its finding until it finishes, just like other in-flight work.
+func checkRepositoryDeleteInFlight(tx *gorm.DB, repoID uint) error {
+	var inFlight int64
+	if err := tx.Model(&db.Scan{}).
+		Where("(repository_id = ? OR "+findingsOfRepo+") AND status IN ?", repoID, repoID, inFlightScanStatuses()).
+		Where("NOT (repository_id = ? AND status = ?)", repoID, db.ScanPaused).
+		Count(&inFlight).Error; err != nil {
+		return err
+	}
+	if inFlight > 0 {
+		return fmt.Errorf("%w; finish or cancel active scans (resume paused scans first) before deleting; %d linked scan(s) remain", errRepositoryDeleteInFlight, inFlight)
+	}
+	return nil
 }
 
 func (s *Server) removeRepositoryArtifacts(deleted deletedRepository) {
@@ -3127,10 +3524,10 @@ func (s *Server) deleteFinding(finding db.Finding) (deletedFinding, error) {
 		if err := tx.Exec("DELETE FROM finding_labels_join WHERE finding_id = ?", finding.ID).Error; err != nil {
 			return err
 		}
-		for _, child := range []any{
-			&db.FindingNote{}, &db.FindingCommunication{}, &db.FindingReference{},
-			&db.FindingHistory{}, &db.FindingDependent{}, &db.FindingReview{},
-		} {
+		if err := deleteReviewConfirmations(tx, "finding_id = ?", finding.ID); err != nil {
+			return err
+		}
+		for _, child := range findingChildModels() {
 			if err := tx.Where("finding_id = ?", finding.ID).Delete(child).Error; err != nil {
 				return err
 			}
@@ -3164,22 +3561,44 @@ func (s *Server) removeFindingArtifacts(deleted deletedFinding) {
 const findingsOfRepo = "finding_id IN (SELECT id FROM findings WHERE repository_id = ?)"
 
 // deleteFindingChildren removes the rows hanging off a repository's findings.
-// notes/comms/refs/history cascade from the finding delete, but are removed
-// explicitly too so the cleanup stays correct even when foreign_keys happens
-// to be off on the connection serving the delete.
+// These normally cascade from the finding delete, but are removed explicitly
+// so cleanup stays correct even when foreign_keys happens to be off on the
+// connection serving the delete.
 func deleteFindingChildren(tx *gorm.DB, repoID uint) error {
 	if err := tx.Exec("DELETE FROM finding_labels_join WHERE "+findingsOfRepo, repoID).Error; err != nil {
 		return err
 	}
-	for _, child := range []any{
-		&db.FindingNote{}, &db.FindingCommunication{}, &db.FindingReference{},
-		&db.FindingHistory{}, &db.FindingDependent{}, &db.FindingReview{},
-	} {
+	if err := deleteReviewConfirmations(tx, findingsOfRepo, repoID); err != nil {
+		return err
+	}
+	for _, child := range findingChildModels() {
 		if err := tx.Where(findingsOfRepo, repoID).Delete(child).Error; err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// deleteReviewConfirmations removes confirmations that rely on the reviews of
+// the findings matched by where. A confirmation's finding_id is the revalidated
+// finding, not the reviewed one, so deleting children by finding_id alone would
+// orphan confirmations that point at a deleted review. It must run before the
+// reviews themselves are deleted.
+func deleteReviewConfirmations(tx *gorm.DB, where string, args ...any) error {
+	return tx.Exec("DELETE FROM feedback_confirmations WHERE review_id IN (SELECT id FROM finding_reviews WHERE "+where+")", args...).Error
+}
+
+// findingChildModels is shared by repository and individual finding deletion
+// so both paths remain complete when a new finding-owned table is introduced.
+// Validations precede attempts because they reference them independently of
+// the finding relationship.
+func findingChildModels() []any {
+	return []any{
+		&db.FindingNote{}, &db.FindingCommunication{}, &db.FindingReference{},
+		&db.FindingHistory{}, &db.FindingDependent{}, &db.FindingReview{}, &db.FeedbackConfirmation{}, &db.DisclosureSubmission{},
+		&db.FindingVerification{}, &db.FindingAttackPath{}, &db.FindingObservation{}, &db.FindingPoC{}, &db.ImportArtifact{},
+		&db.RemediationValidation{}, &db.RemediationAttempt{},
+	}
 }
 
 // deleteRepoConversations removes a repository's chat conversations and their
@@ -3222,7 +3641,7 @@ func (s *Server) repoDisclosureChannel(w http.ResponseWriter, r *http.Request) {
 	// Not trimmed here: SetDisclosureChannel trims, and it has to, since the
 	// comparison that decides whether to re-stamp the route record's
 	// verified_at is made against the trimmed value.
-	if err := db.SetDisclosureChannel(s.DB, repo.ID, r.FormValue("disclosure_channel")); err != nil {
+	if err := db.SetDisclosureChannel(s.DB, repo.ID, r.FormValue("disclosure_channel"), db.SourceAnalyst, ""); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -3278,6 +3697,13 @@ func (s *Server) repoScheduleUpdate(w http.ResponseWriter, r *http.Request) {
 // enqueue signature from drifting into an unreadable positional list as
 // new options (SubPath, FindingID, Model) accumulate.
 type ScanOpts struct {
+	// AuditRetry marks operator retries only, not automatic child scans or reruns.
+	AuditRetry bool
+	// AuditDisclosure marks launches of the external-reporting skills (disclose,
+	// report-upstream and public-issue) from the browser or the skill API.
+	AuditDisclosure bool
+	// AuditSource is who launched an audited run; empty means the analyst.
+	AuditSource db.FindingSource
 	Model       string
 	Effort      string
 	FindingID   *uint
@@ -3296,6 +3722,18 @@ type ScanOpts struct {
 	ScopeMode string
 	Ref       string
 	Profile   string
+	// EgressPolicy names a scan_egress_policies entry. It is operator-only:
+	// only the repository page form and the operator retry paths fill it.
+	// It must never be filled from the skill API or a follow-up hook, except
+	// autoEnqueueCandidateScans, which copies it from the baseline row.
+	EgressPolicy string
+	// MaxCostUSD is the optional per-scan spend cap in USD. 0 means no cap.
+	// Negative, NaN and infinite values are rejected with ErrInvalidMaxCost.
+	MaxCostUSD float64
+	// GroupMaxCostUSD is the optional spend cap shared by every scan in
+	// ScanGroup. Only the launch that creates the group sets it; scans that join
+	// later inherit it by group. 0 means no cap. Validated like MaxCostUSD.
+	GroupMaxCostUSD float64
 	// RescanMode requests full or diff coverage. Empty preserves the existing
 	// full-scan behavior. A requested diff scan can fall back to full coverage
 	// once the worker resolves the clone and baseline.
@@ -3309,10 +3747,11 @@ type ScanOpts struct {
 	ScanGroup string
 	// FocusArea is the complete audit focus serialized as JSON. It is an
 	// internal orchestration input, not an operator-supplied API field.
-	FocusArea       string
-	TriageScanID    *uint
-	ExplorationMode string
-	ExplorationPath string
+	FocusArea          string
+	TriageScanID       *uint
+	FallbackFromScanID *uint
+	ExplorationMode    string
+	ExplorationPath    string
 	// SessionID and ResumedFromScanID carry a failed scan's claude session
 	// into its retry so the new run continues the conversation with
 	// `claude -p --resume` instead of restarting from turn 0. Both empty
@@ -3325,14 +3764,21 @@ type ScanOpts struct {
 	// rerun chain stays walkable hop by hop. Nil on a first-time enqueue.
 	ParentScanID         *uint
 	VerificationFeedback string
-	// ImportPayload is the raw uploaded report for an ingest-skill run
-	// created by the /v1/import fallback; the worker stages it into the
-	// workspace at import/report. Empty for every other enqueue.
+	// ImportPayload is an ingest report or a retained reflection snapshot;
+	// the worker stages it at import/report. Empty for other enqueues.
 	ImportPayload []byte
+	// Candidate marks the scan as a candidate experiment run. Only
+	// autoEnqueueCandidateScans sets it, and enqueueSkillWith overwrites it
+	// from the parent row whenever ParentScanID is set. A form or the skill
+	// API never fills it.
+	Candidate *CandidateLink
 }
 
-func (s *Server) enqueueSkill(ctx context.Context, repoID, skillID uint, model string) (uint, error) {
-	return s.enqueueSkillWith(ctx, repoID, skillID, ScanOpts{Model: model})
+// CandidateLink is the candidate marker written once onto a new scan row.
+type CandidateLink struct {
+	Experiment   string
+	OfScanID     uint
+	ConfigSHA256 string
 }
 
 // enqueueSkillScoped is a thin shim preserved for call sites that already
@@ -3398,18 +3844,17 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 	default:
 		return 0, fmt.Errorf("%w: %q", ErrInvalidRescanMode, opts.RescanMode)
 	}
-	if err := worker.ValidateGitRef(opts.Ref); err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrInvalidRef, err)
+	if err := validateEnqueueInputs(opts); err != nil {
+		return 0, err
 	}
-	if strings.TrimSpace(opts.FocusArea) != "" {
-		area, err := repoconfig.DecodeFocusAreaJSON(opts.FocusArea)
-		if err != nil {
-			return 0, fmt.Errorf("invalid scan focus area: %w", err)
-		}
-		opts.FocusArea, err = repoconfig.EncodeFocusAreaJSON(area)
-		if err != nil {
-			return 0, fmt.Errorf("encode scan focus area: %w", err)
-		}
+	if opts.EgressPolicy != "" && !slices.Contains(s.ScanEgressPolicies, opts.EgressPolicy) {
+		return 0, fmt.Errorf("%w: %q", ErrUnknownEgressPolicy, opts.EgressPolicy)
+	}
+	if err := s.resolveCandidateEnqueue(&opts, sk); err != nil {
+		return 0, err
+	}
+	if err := normalizeFocusArea(&opts); err != nil {
+		return 0, err
 	}
 	if err := s.refuseClaimedOutreach(ctx, opts, sk, hasSkill); err != nil {
 		return 0, err
@@ -3454,12 +3899,15 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 		ScanGroup:            opts.ScanGroup,
 		FocusArea:            opts.FocusArea,
 		TriageScanID:         opts.TriageScanID,
+		FallbackFromScanID:   opts.FallbackFromScanID,
 		ExplorationMode:      opts.ExplorationMode,
 		ExplorationPath:      opts.ExplorationPath,
 		Ref:                  opts.Ref,
 		RescanMode:           opts.RescanMode,
 		DiffBaseScanID:       opts.DiffBaseScanID,
 		Profile:              opts.Profile,
+		EgressPolicy:         opts.EgressPolicy,
+		MaxCostUSD:           opts.MaxCostUSD,
 		SessionID:            opts.SessionID,
 		ResumedFromScanID:    opts.ResumedFromScanID,
 		ParentScanID:         opts.ParentScanID,
@@ -3467,6 +3915,10 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 		ImportPayload:        opts.ImportPayload,
 		SkillsRepoSHA:        s.SkillsRepoSHA,
 		APIToken:             NewAPIToken(),
+	}
+	if c := opts.Candidate; c != nil {
+		of := c.OfScanID
+		scan.CandidateExperiment, scan.CandidateOfScanID, scan.CandidateConfigSHA256 = c.Experiment, &of, c.ConfigSHA256
 	}
 	if err := s.validateExploratoryEnqueue(&scan, &sk); err != nil {
 		return 0, err
@@ -3482,7 +3934,7 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 		if err := tx.Create(&scan).Error; err != nil {
 			return err
 		}
-		if err := checkExploratoryDuplicate(tx, &scan); err != nil {
+		if err := prepareCreatedScan(tx, &scan, opts); err != nil {
 			return err
 		}
 		var live db.Repository
@@ -3492,7 +3944,7 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 		if live.FederationOptedOut() {
 			return ErrRepoFederationOptOut
 		}
-		return nil
+		return logScanCreated(ctx, tx, scan, opts)
 	}); err != nil {
 		return 0, err
 	}
@@ -3501,24 +3953,40 @@ func (s *Server) enqueueSkillWith(ctx context.Context, repoID, skillID uint, opt
 		prio = worker.PrioFinding
 	}
 	if err := s.Queue.Enqueue(ctx, kind, scan.ID, prio); err != nil {
-		enqueueErr := fmt.Errorf("enqueue scan %d: %w", scan.ID, err)
-		now := time.Now()
-		if markErr := s.DB.Model(&db.Scan{}).Where("id = ?", scan.ID).Updates(map[string]any{
-			"status":          db.ScanFailed,
-			"status_priority": db.StatusPriorityFor(db.ScanFailed),
-			"error":           enqueueErr.Error(),
-			"finished_at":     &now,
-		}).Error; markErr != nil {
-			return 0, errors.Join(enqueueErr, fmt.Errorf("mark scan failed: %w", markErr))
-		}
-		return 0, enqueueErr
+		return 0, s.scanEnqueueFailure(scan, err, opts.AuditRetry)
 	}
-	s.DB.Model(&db.Repository{}).Where("id = ?", repoID).Update("updated_at", time.Now())
+	if opts.Candidate == nil {
+		s.DB.Model(&db.Repository{}).Where("id = ?", repoID).Update("updated_at", time.Now())
+	}
 	// Published without the scan ID on purpose: no open page holds a row for a
 	// scan that did not exist a moment ago, so the lists re-fetch their table
 	// rather than trying to swap a row that is not there.
 	s.publishScanList(repoID)
 	return scan.ID, nil
+}
+
+func normalizeFocusArea(opts *ScanOpts) error {
+	if strings.TrimSpace(opts.FocusArea) == "" {
+		return nil
+	}
+	area, err := repoconfig.DecodeFocusAreaJSON(opts.FocusArea)
+	if err != nil {
+		return fmt.Errorf("invalid scan focus area: %w", err)
+	}
+	opts.FocusArea, err = repoconfig.EncodeFocusAreaJSON(area)
+	if err != nil {
+		return fmt.Errorf("encode scan focus area: %w", err)
+	}
+	return nil
+}
+
+// prepareCreatedScan runs the checks and writes that must land in the same
+// transaction as the new scan row.
+func prepareCreatedScan(tx *gorm.DB, scan *db.Scan, opts ScanOpts) error {
+	if err := checkExploratoryDuplicate(tx, scan); err != nil {
+		return err
+	}
+	return db.SetScanGroupBudget(tx, scan.ScanGroup, scan.RepositoryID, opts.GroupMaxCostUSD)
 }
 
 func (s *Server) skillEnqueuePreflight(repo db.Repository, skillID uint, opts ScanOpts) (db.Skill, bool, error) {
@@ -3713,36 +4181,55 @@ const cspPolicy = "default-src 'self'; " +
 	"frame-ancestors 'none'; " +
 	"object-src 'none'"
 
-// localHost reports whether the request Host is the loopback name or address
-// the web server is bound to. Extracted from securityHeaders so a route can
-// distinguish "a caller on the host, no credential needed" from "a caller that
-// cannot satisfy the host check and must authenticate instead"; see
-// openAPISpecHandler.
-func localHost(host string) bool {
+// allowedHost reports whether the request Host is the loopback name or address
+// the web server is bound to, or one of AllowedHosts. Extracted from
+// securityHeaders so a route can distinguish "a caller on the host, no
+// credential needed" from "a caller that cannot satisfy the host check and
+// must authenticate instead"; see openAPISpecHandler.
+func (s *Server) allowedHost(host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	host = strings.Trim(host, "[]")
-	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return slices.ContainsFunc(s.AllowedHosts, func(a string) bool {
+		if ip != nil {
+			return ip.Equal(net.ParseIP(a))
+		}
+		return strings.EqualFold(a, host)
+	})
 }
 
 // securityHeaders enforces T3 mitigations: host header check to prevent DNS
 // rebinding, Sec-Fetch-Site check on POST to prevent cross-origin CSRF, and
 // a CSP that prevents stored XSS in any rendered content from executing JS.
-func securityHeaders(h http.Handler) http.Handler {
+func (s *Server) securityHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", cspPolicy)
-		if !localHost(r.Host) {
+		if !s.allowedHost(r.Host) {
 			http.Error(w, "forbidden: invalid host", http.StatusForbidden)
 			return
 		}
 		if r.Method == http.MethodPost {
 			fetchSite := r.Header.Get("Sec-Fetch-Site")
-			// Browsers always send Sec-Fetch-Site; its absence means a non-browser
-			// client (curl, etc) which is fine. But "cross-site" means CSRF.
-			if fetchSite == "cross-site" {
-				http.Error(w, "forbidden: cross-site POST", http.StatusForbidden)
+			// "same-site" covers another port on localhost or a sibling of an
+			// allowed_hosts name, and the SameSite=Strict operator cookie travels
+			// with it.
+			if fetchSite == "cross-site" || fetchSite == "same-site" {
+				http.Error(w, "forbidden: "+fetchSite+" POST", http.StatusForbidden)
 				return
+			}
+			// Browsers send Sec-Fetch-Site only to HTTPS and loopback origins, so a
+			// plain-HTTP allowed_hosts name gets a browser POST without it, while
+			// curl and bearer clients send neither header.
+			if origin := r.Header.Get("Origin"); fetchSite == "" && origin != "" {
+				if u, err := url.Parse(origin); err != nil || !strings.EqualFold(u.Host, r.Host) {
+					http.Error(w, "forbidden: cross-origin POST", http.StatusForbidden)
+					return
+				}
 			}
 		}
 		h.ServeHTTP(w, r)

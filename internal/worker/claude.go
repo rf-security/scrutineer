@@ -9,18 +9,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/alpha-omega-security/harness"
 
+	"scrutineer/internal/coverage"
 	"scrutineer/internal/db"
 )
 
 // DefaultSkillMaxTurns is the turn cap applied when neither the skill's
 // metadata nor the global config set a value.
 const DefaultSkillMaxTurns = 30
-
-const resumePromptNoFreshFallbackText = "not restarting repair prompt fresh"
 
 // MaxTurnsReachedError is returned when claude-code exits after hitting the
 // --max-turns cap. The caller should treat this as a soft completion.
@@ -74,6 +72,7 @@ type SkillJob struct {
 	IsolationKey string
 	WorkRoot     string
 	SubPath      string
+	FocusArea    string
 	Model        string
 	Name         string
 	SkillDir     string // host absolute path to the staged skill directory
@@ -96,10 +95,22 @@ type SkillJob struct {
 	// runner image. Only the container runner honours this; the local
 	// runner ignores it (no per-profile image to swap to).
 	Profile string
+	// EgressPolicy is the operator-selected scan_egress_policies name for this
+	// scan, copied from the scan row. Empty means none. Only the container
+	// runner can enforce it, so the local runner refuses a job that has one.
+	EgressPolicy string
 	// RequiresProfile pins the skill to a named profile. When set, the
 	// runner fails the scan if the resolved profile does not match.
 	// Empty means no constraint. Mirrors db.Skill.RequiresProfile.
-	RequiresProfile string
+	RequiresProfile  string
+	RequiresCommands []string
+	RequiresFeatures []string
+	DegradedMode     bool
+	// RecordPreflight persists worker-owned evidence before the first model turn.
+	RecordPreflight func(coverage.Preflight) error
+	// Shared by job copies used for whole-tree fallback and repair runs.
+	preflight    *capabilityPreflightState
+	checkBackend func(context.Context, []byte, func(context.Context) coverage.BackendProbe) error
 	// ResumeSessionID, when non-empty, makes the runner invoke
 	// `claude -p --resume <id>` so a retried scan continues the previous
 	// conversation with full history instead of restarting from turn 0.
@@ -109,6 +120,10 @@ type SkillJob struct {
 	// prompt. It lets callers resume the same conversation with targeted
 	// corrective instructions, such as rewriting an invalid report.json.
 	ResumePrompt string
+	// restoredReport is the partial output file restoreResumeReport wrote
+	// into the workspace before the run, or empty. Follow-up runs on the same
+	// workspace clear it through followup.
+	restoredReport string
 	// Prompt, when non-empty, replaces the default skill-activation prompt on
 	// a fresh (non-resume) run, letting a caller drive the agent with an
 	// arbitrary instruction instead of "use the <skill> skill": the chat
@@ -168,9 +183,11 @@ type SkillResult struct {
 	// belongs to a different agent CLI and starts fresh instead of passing
 	// e.g. a codex thread id to claude --resume.
 	Backend string
+	// BackendVersion is the version the agent CLI reports, "" when unknown.
+	BackendVersion string
 	// Provider is the provider prefix selected from an OpenCode model id.
-	// RunnerImage and RunnerImageDigest identify the provider base image before
-	// any repository language profile is layered on it.
+	// RunnerImage and RunnerImageDigest identify the base image before any
+	// repository language profile is layered on it.
 	Provider          string
 	RunnerImage       string
 	RunnerImageDigest string
@@ -202,6 +219,9 @@ func (LocalClaude) Backend() string { return HarnessName(ClaudeHarness{}) }
 //	{DataDir}/scan-{id}/.claude/skills/NAME staged skill (read by claude-code)
 //	{DataDir}/scan-{id}/OutputFile          where the skill writes, if any
 func (l LocalClaude) RunSkill(ctx context.Context, sj SkillJob, emit func(Event)) (SkillResult, error) {
+	if sj.EgressPolicy != "" {
+		return SkillResult{}, fmt.Errorf("scan egress policy %q cannot be enforced by the local runner (no container to confine)", sj.EgressPolicy)
+	}
 	var src string
 	if sj.SrcReady {
 		src = filepath.Join(sj.WorkRoot, "src")
@@ -219,50 +239,40 @@ func (l LocalClaude) RunSkill(ctx context.Context, sj SkillJob, emit func(Event)
 		return SkillResult{Commit: commit}, fmt.Errorf("skill %q requires profile %q, not supported by the local runner", sj.Name, sj.RequiresProfile)
 	}
 
+	if err := sj.checkCapabilities(ctx, nil, true, emit); err != nil {
+		return SkillResult{Commit: commit}, err
+	}
+	if err := l.checkBackendPreflight(ctx, sj); err != nil {
+		return SkillResult{Commit: commit}, err
+	}
+
 	var outPath string
 	if sj.OutputFile != "" {
 		outPath = filepath.Join(work, sj.OutputFile)
-		_ = os.Remove(outPath)
+		sj.clearStaleOutput(outPath)
 	}
 
 	emit(Event{Kind: KindText, Text: "$ claude -p <skill:" + sj.Name + ">"})
 	accountErrText := ""
 	var rateLimitReset *RateLimitInfo
 	wrappedEmit := func(e Event) {
-		accountErrText = preferAccountErrText(accountErrText, ClaudeHarness{}.AccountErrorText(e.Text))
+		accountErrText = preferAccountErrText(accountErrText, ClaudeHarness{}.AccountErrorText(accountErrorSource(e)))
 		if e.Kind == KindRateLimit && e.RateLimit != nil {
 			rateLimitReset = preferRateLimitReset(rateLimitReset, e.RateLimit)
 		}
 		emit(e)
 	}
-	args := ClaudeHarness{}.Args(sj.toJob(l.Effort, l.MaxTurns, ""))
-	hitMaxTurns, sessionID, waitErr := l.runClaudeOnce(ctx, args, work, wrappedEmit)
-
-	if waitErr != nil && sj.ResumeSessionID != "" && sessionID == "" && accountErrText == "" {
-		if sj.ResumePrompt != "" && sj.Prompt == "" {
-			// A bare resume prompt is a corrective nudge ("rewrite the invalid
-			// report.json") that means nothing to a fresh agent, and there is
-			// no fresh framing to fall back on.
-			emit(Event{Kind: KindText, Text: "resume of session " + sj.ResumeSessionID + " failed; " + resumePromptNoFreshFallbackText})
-			return SkillResult{Commit: commit}, fmt.Errorf("claude exited: %w", waitErr)
-		}
-		// The resume never produced a session event, so claude could not
-		// load the saved conversation (expired or pruned). Restart fresh in
-		// the same workspace so the retry lineage isn't permanently wedged
-		// on a dead session id.
-		emit(Event{Kind: KindText, Text: "resume of session " + sj.ResumeSessionID + " failed; restarting fresh"})
-		fresh := sj
-		fresh.ResumeSessionID = ""
-		args = ClaudeHarness{}.Args(fresh.toJob(l.Effort, l.MaxTurns, ""))
-		hitMaxTurns, sessionID, waitErr = l.runClaudeOnce(ctx, args, work, wrappedEmit)
+	run := func(ctx context.Context, j harness.Job, emit func(Event)) error {
+		return l.runClaudeOnce(ctx, ClaudeHarness{}.Args(j), work, emit)
 	}
+	session, waitErr := harness.RunSession(ctx, run, sj.toJob(l.Effort, l.MaxTurns, ""), wrappedEmit)
 
-	res := SkillResult{Commit: commit, SessionID: sessionID}
+	res := SkillResult{Commit: commit, SessionID: session.ID}
 	if outPath != "" {
 		res.Report = readCappedReport(outPath, emit)
 	}
 	if waitErr != nil {
-		if hitMaxTurns {
+		if session.MaxTurns {
 			return res, &MaxTurnsReachedError{}
 		}
 		if accountErrText != "" {
@@ -274,38 +284,24 @@ func (l LocalClaude) RunSkill(ctx context.Context, sj SkillJob, emit func(Event)
 }
 
 // runClaudeOnce starts one `claude -p` invocation in work, streams its
-// output through emit, and reports the wait error, whether the run hit the
-// max-turns cap, and the session id from the init event (empty when no init
-// event arrived, e.g. a --resume that could not find the conversation).
-func (l LocalClaude) runClaudeOnce(ctx context.Context, args []string, work string, emit func(Event)) (hitMaxTurns bool, sessionID string, waitErr error) {
+// output through emit, and returns the wait error.
+func (l LocalClaude) runClaudeOnce(ctx context.Context, args []string, work string, emit func(Event)) error {
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = work
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return false, "", err
+		return err
 	}
 	cmd.Stderr = cmd.Stdout
-	if err := cmd.Start(); err != nil {
-		return false, "", fmt.Errorf("start claude: %w", err)
+	terminate, err := startSupervised(cmd)
+	if err != nil {
+		return fmt.Errorf("start claude: %w", err)
 	}
+	defer terminate()
 
-	wrappedEmit := func(e Event) {
-		switch {
-		case e.Kind == KindError && e.Text == "hit max turns":
-			hitMaxTurns = true
-		case e.Kind == KindSession && e.SessionID != "":
-			sessionID = e.SessionID
-		}
-		emit(e)
-	}
-	ClaudeHarness{}.ParseStream(stdout, wrappedEmit)
-	waitErr = cmd.Wait()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	}
-	return hitMaxTurns, sessionID, waitErr
+	ClaudeHarness{}.ParseStream(stdout, emit)
+	return cmd.Wait()
 }
 
 // maxReportBytes caps how much of a skill's report.json scrutineer will
@@ -438,4 +434,18 @@ func buildLoggedPrompt(skill *db.Skill, backend string) string {
 	})
 	return prompt +
 		"\n\n--- SKILL.md ---\n\n" + renderSkillMD(skill)
+}
+
+// followup is for repair, finalize and audit runs, which must not keep the restored report.
+func (sj SkillJob) followup() SkillJob {
+	sj.restoredReport = ""
+	return sj
+}
+
+// clearStaleOutput keeps a restored report, which is the resumed agent's input.
+func (sj SkillJob) clearStaleOutput(outPath string) {
+	if sj.restoredReport != "" {
+		return
+	}
+	_ = os.Remove(outPath)
 }

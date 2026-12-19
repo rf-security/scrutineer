@@ -2,6 +2,8 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -38,16 +40,17 @@ func (s *Server) skillShow(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.render(w, r, "skill_show.html", map[string]any{"S": skill})
+	s.render(w, r, "skill_show.html", map[string]any{"S": skill, pageTitleKey: skill.Name})
 }
 
 func (s *Server) skillNew(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "skill_form.html", map[string]any{
-		"S":      db.Skill{Active: true, Source: "ui"},
-		"Action": "/skills",
-		"Verb":   "Create",
-		"Models": Models,
-		"Tiers":  ModelTiers,
+		pageTitleKey: "New skill",
+		"S":          db.Skill{Active: true, Source: "ui"},
+		"Action":     "/skills",
+		"Verb":       "Create",
+		"Models":     Models,
+		"Tiers":      ModelTiers,
 	})
 }
 
@@ -59,11 +62,12 @@ func (s *Server) skillEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, r, "skill_form.html", map[string]any{
-		"S":      skill,
-		"Action": "/skills/" + strconv.Itoa(int(skill.ID)),
-		"Verb":   "Save",
-		"Models": Models,
-		"Tiers":  ModelTiers,
+		pageTitleKey: "Edit " + skill.Name,
+		"S":          skill,
+		"Action":     "/skills/" + strconv.Itoa(int(skill.ID)),
+		"Verb":       "Save",
+		"Models":     Models,
+		"Tiers":      ModelTiers,
 	})
 }
 
@@ -186,6 +190,22 @@ func parseSkillModel(s string) string {
 	return s
 }
 
+// parseMaxCostUSD reads the optional max_cost_usd form value. Empty means no cap.
+func parseMaxCostUSD(raw string) (float64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q is not a number", ErrInvalidMaxCost, raw)
+	}
+	if err := validateMaxCostUSD(v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
 // skillRun enqueues a skill-backed scan for a repo. Accepts skill_id and
 // optional model as form fields; posted from the repo page's skill picker.
 func (s *Server) skillRun(w http.ResponseWriter, r *http.Request) {
@@ -200,7 +220,20 @@ func (s *Server) skillRun(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "skill not found or inactive", http.StatusNotFound)
 		return
 	}
-	scanID, err := s.enqueueSkill(r.Context(), uint(repoID), uint(skillID), r.FormValue("model"))
+	maxCost, err := parseMaxCostUSD(r.FormValue("max_cost_usd"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	scanID, err := s.enqueueSkillWith(r.Context(), uint(repoID), uint(skillID), ScanOpts{
+		Model:        r.FormValue("model"),
+		EgressPolicy: strings.TrimSpace(r.FormValue("egress_policy")),
+		MaxCostUSD:   maxCost,
+	})
+	if errors.Is(err, ErrUnknownEgressPolicy) || errors.Is(err, ErrInvalidMaxCost) {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

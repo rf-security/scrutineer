@@ -18,11 +18,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/alpha-omega-security/harness"
+
+	"scrutineer/internal/egressgrant"
 )
 
 const DefaultRunnerImage = "ghcr.io/alpha-omega-security/scrutineer-runner:latest"
@@ -60,7 +64,7 @@ type ContainerRunner struct {
 	// read-only rootfs, no-new-privileges, and the post-clone workspace cap --
 	// WITHOUT the per-scan --internal network. This is the fallback when a host
 	// cannot support the sidecar needed for full --hardened. The always-on
-	// baseline (--cap-drop ALL, non-root --user, the /tmp tmpfs) applies
+	// baseline (--cap-drop ALL, the /tmp tmpfs, --user except on Windows) applies
 	// regardless of this field. --hardened already implies all of these. The
 	// read-only rootfs can break
 	// custom profile images that write outside /work and /tmp.
@@ -86,6 +90,31 @@ type ContainerRunner struct {
 	// a short-lived in-process proxy for one configured OpenCode provider. The
 	// process-wide proxy never receives provider-specific hosts.
 	ProviderProxy ScopedEgressProxyConfig
+	// EgressPolicies are the per-skill egress grants, keyed by skill name.
+	// They come from operator config only and apply under --hardened.
+	EgressPolicies map[string][]EgressGrant
+	// ScanEgressPolicies are the named per-scan egress grants an operator can
+	// attach to one scan, keyed by policy name. SkillJob.EgressPolicy selects
+	// one and its grants are added to the skill's own.
+	ScanEgressPolicies map[string][]EgressGrant
+	// PackageEnv is KEY=VALUE package manager settings from
+	// package_repositories, applied to every scan container.
+	PackageEnv []string
+	// PackageConfigDir is a host directory of package manager config files
+	// written from package_repositories. It is mounted read-only at
+	// PackageConfigMountDir in every scan container. Empty means no mount.
+	PackageConfigDir string
+	// MavenRepository is the package_repositories maven URL, mirrored for
+	// central in the per-scan Maven settings. Empty means no mirror.
+	MavenRepository string
+	// ScanConfigRoot is a host directory under which each scan gets a private
+	// directory of generated config files, mounted read-only at
+	// ScanConfigMountDir and removed when the scan ends. Empty uses the system
+	// temp directory.
+	ScanConfigRoot string
+	// scanConfigDir is this scan's generated config directory, set by
+	// prepareScanConfig. Empty means nothing is mounted at ScanConfigMountDir.
+	scanConfigDir string
 	// OpencodeProviders contains provider-scoped images, credentials, state,
 	// config, and egress resolved from the operator's YAML configuration.
 	OpencodeProviders map[string]OpencodeProviderConfig
@@ -95,6 +124,19 @@ type ContainerRunner struct {
 	// Its semaphore serializes Codex execution because the CLI can rotate
 	// auth.json.
 	CodexAccountAuth *CodexAccountAuth
+	// CodexCyberAccessProgram, when set, is passed to every codex exec as
+	// --cyber-access-program (the Responses API's access_programs.cyber).
+	// Ignored by non-codex harnesses.
+	CodexCyberAccessProgram string
+	// ModelProxy, when set, keeps ANTHROPIC_API_KEY on the host. Each RunSkill
+	// issues a scan token the container presents to ModelProxyURL instead.
+	ModelProxy *ModelProxy
+	// ModelProxyURL is the base URL containers use to reach ModelProxy through
+	// the egress proxy.
+	ModelProxyURL string
+	// modelProxyToken is this scan's proxy token, set by issueModelProxyToken
+	// and threaded into the container's ANTHROPIC_API_KEY by containerProcessEnv.
+	modelProxyToken string
 	// detectProfile lets tests stub profile auto-detection without a container
 	// runtime. nil means DetectProfile.
 	detectProfile func(ctx context.Context, rt ContainerRuntime, runnerImage, srcDir string, relabel bool) Profile
@@ -120,6 +162,10 @@ type EgressSidecarConfig struct {
 	// reach the host skill API. Required: an empty value means the sidecar
 	// cannot reach the host, so setupHardenedNetwork fails the scan closed.
 	GatewayIP string
+	// Grants are the per-skill egress grants for this scan. The sidecar reaches
+	// each granted host on its declared ports only. Set per scan by
+	// applyEgressPolicy on a copy of the runner, never on the shared config.
+	Grants []EgressGrant
 }
 
 // ScopedEgressProxyConfig is the non-secret startup information needed to
@@ -238,21 +284,13 @@ type containerRunErrorState struct {
 }
 
 func (s *containerRunErrorState) observe(event Event, h Harness, opencodeProviderID string) {
-	s.accountText = preferAccountErrText(s.accountText, h.AccountErrorText(event.Text))
+	s.accountText = preferAccountErrText(s.accountText, h.AccountErrorText(accountErrorSource(event)))
 	if opencodeProviderID != "" && event.Kind == KindError && event.Text != "hit max turns" {
 		s.providerText = event.Text
 	}
 	if event.Kind == KindRateLimit && event.RateLimit != nil {
 		s.rateLimit = preferRateLimitReset(s.rateLimit, event.RateLimit)
 	}
-}
-
-// resumeRetryable gates the "session gone, restart fresh" fallback. Only an
-// account error (auth/quota) blocks it: a configured-provider error event may
-// be the harness reporting the missing session itself, which is exactly the
-// condition the fallback exists for.
-func (s containerRunErrorState) resumeRetryable() bool {
-	return s.accountText == ""
 }
 
 func (s containerRunErrorState) failure(provider opencodeProvider, runtimeName string, waitErr error) error {
@@ -265,21 +303,58 @@ func (s containerRunErrorState) failure(provider opencodeProvider, runtimeName s
 	return fmt.Errorf("%s exited: %w", runtimeName, waitErr)
 }
 
+// prepareExecution runs RunSkill's setup steps that each carry their own
+// cleanup (the OpenCode provider proxy, the skill's egress policy and, when
+// configured, the model proxy token) then merges them into a single cleanup
+// func that releases them in reverse order. Split out of RunSkill so its own
+// top level only threads through one setup call and one error check for all
+// of them, keeping RunSkill's cognitive complexity down as these toggles
+// accumulate.
+func (d ContainerRunner) prepareExecution(ctx context.Context, sj SkillJob, emit func(Event)) (ContainerRunner, opencodeProvider, SkillResult, func(), error) {
+	noop := func() {}
+	// With an egress policy, applyEgressPolicy starts the single scoped proxy,
+	// so the OpenCode step only widens the allowlists.
+	d, provider, result, cleanupProviderProxy, err := d.prepareOpencodeExecution(ctx, sj.Model, d.hasEgressPolicy(sj))
+	if err != nil {
+		return d, provider, result, noop, err
+	}
+	d, cleanupPolicy, err := d.applyEgressPolicy(sj, emit)
+	if err != nil {
+		cleanupProviderProxy()
+		return d, provider, result, noop, err
+	}
+	d, revokeModelToken, err := d.issueModelProxyToken(ctx)
+	if err != nil {
+		cleanupPolicy()
+		cleanupProviderProxy()
+		return d, provider, result, noop, err
+	}
+	return d, provider, result, func() {
+		revokeModelToken()
+		cleanupPolicy()
+		cleanupProviderProxy()
+	}, nil
+}
+
 // RunSkill runs a skill inside an ephemeral container. The whole workspace
 // (clone + staged .claude/skills + context.json + output) is mounted at
 // /work read-write so claude can read the skill files and write its output.
 // Egress is routed through scrutineer's allowlisting proxy on the host;
 // see EgressProxy. tmpfs/cap-drop rules mirror the local runner's intent.
 func (d ContainerRunner) RunSkill(ctx context.Context, sj SkillJob, emit func(Event)) (SkillResult, error) {
+	stableProxy := d.ProxyURL
 	if HarnessName(d.harness()) == "codex" && d.CodexAccountAuth != nil && sj.StateDir == "" {
 		return SkillResult{}, errors.New("codex account auth requires a per-job state directory")
 	}
 
-	d, provider, result, cleanupProviderProxy, err := d.prepareOpencodeExecution(ctx, sj.Model)
+	d, provider, result, cleanupExecution, err := d.prepareExecution(ctx, sj, emit)
 	if err != nil {
 		return result, err
 	}
-	defer cleanupProviderProxy()
+	defer cleanupExecution()
+	h := d.harness()
+	result.RunnerImage = d.image()
+	result.RunnerImageDigest = runnerImageContentDigest(ctx, d.Runtime, d.image())
 
 	var src string
 	if sj.SrcReady {
@@ -299,15 +374,18 @@ func (d ContainerRunner) RunSkill(ctx context.Context, sj SkillJob, emit func(Ev
 	work := sj.WorkRoot
 	absWork, _ := filepath.Abs(work)
 
-	profile, image := d.resolveProfile(ctx, sj.Profile, src, sj.SubPath, emit)
+	profile, image, err := d.resolveSkillProfile(ctx, sj, src, emit)
 	result.Profile = profile
-	if sj.RequiresProfile != "" && profile != sj.RequiresProfile {
-		got := profile
-		if got == "" {
-			got = "default"
-		}
-		return result, fmt.Errorf("skill %q requires profile %q, resolved %q", sj.Name, sj.RequiresProfile, got)
+	if err != nil {
+		return result, err
 	}
+	// A profile build pulls the registry runner, so its CLI can be newer than
+	// the local base image's.
+	digest := result.RunnerImageDigest
+	if image != d.image() {
+		digest = runnerImageContentDigest(ctx, d.Runtime, image)
+	}
+	result.BackendVersion = backendVersion(ctx, d.Runtime, image, digest, h.Binary())
 	d.injectProfileGuide(profile, absWork, emit)
 
 	hnet, cleanupNetwork, err := d.setupHardenedNetwork(sj, image)
@@ -318,19 +396,23 @@ func (d ContainerRunner) RunSkill(ctx context.Context, sj SkillJob, emit func(Ev
 	// record before teardown removes the ephemeral sidecar.
 	defer d.teardownHardenedScan(sj, hnet, cleanupNetwork, emit)
 
+	d, cleanupScanConfig, err := d.prepareScanConfig(hnet)
+	if err != nil {
+		return result, err
+	}
+	defer cleanupScanConfig()
+
 	var outPath string
 	if sj.OutputFile != "" {
 		outPath = filepath.Join(work, sj.OutputFile)
-		_ = os.Remove(outPath)
+		sj.clearStaleOutput(outPath)
 	}
 
-	absConfig, digest, err := d.prepareHarnessState(ctx, sj.StateDir, provider, absWork, image, hnet)
-	result.RunnerImageDigest = digest
+	absConfig, err := d.prepareHarnessState(ctx, sj.StateDir, provider, absWork, image, hnet)
 	if err != nil {
 		return result, err
 	}
 	runBase := d.buildRunArgsForProvider(absWork, image, hnet, absConfig, provider, "/work")
-	h := d.harness()
 	unlockCodexAuth := func() {}
 	if HarnessName(h) == "codex" {
 		unlockCodexAuth, err = d.CodexAccountAuth.acquire(ctx)
@@ -340,44 +422,34 @@ func (d ContainerRunner) RunSkill(ctx context.Context, sj SkillJob, emit func(Ev
 	}
 	defer unlockCodexAuth()
 
-	logLine := "$ " + runtimeBin(d.Runtime) + " run --rm " + image + " <skill:" + sj.Name + ">"
-	if d.ModelBaseURL != "" {
-		logLine += " [MODEL_BASE_URL=" + redactURLUserinfo(d.ModelBaseURL) + "]"
+	probeBase := append([]string{runtimeBin(d.Runtime)}, d.buildContainerBaseArgs(absWork, hnet, "/work")...)
+	probeBase = append(probeBase, "--", image)
+	if err := sj.checkCapabilities(ctx, probeBase, d.ProxyURL != "" || hnet.proxyEndpoint != "", emit); err != nil {
+		return result, err
 	}
-	emit(Event{Kind: KindText, Text: logLine})
+	if err := d.checkBackendPreflight(ctx, sj, image, hnet, provider, stableProxy); err != nil {
+		return result, err
+	}
+
+	emit(Event{Kind: KindText, Text: d.runLogLine(image, sj.Name)})
 
 	runErrors := containerRunErrorState{}
 	wrappedEmit := func(e Event) {
 		runErrors.observe(e, h, provider.ID)
 		emit(e)
 	}
-	hitMaxTurns, sessionID, waitErr := d.runContainerOnce(ctx, runBase, sj, provider.Env, wrappedEmit)
-
-	if waitErr != nil && sj.ResumeSessionID != "" && sessionID == "" && runErrors.resumeRetryable() {
-		if sj.ResumePrompt != "" && sj.Prompt == "" {
-			// A bare resume prompt is a corrective nudge ("rewrite the invalid
-			// report.json") that means nothing to a fresh agent, and there is
-			// no fresh framing to fall back on.
-			emit(Event{Kind: KindText, Text: "resume of session " + sj.ResumeSessionID + " failed; " + resumePromptNoFreshFallbackText})
-			return result, runErrors.failure(provider, runtimeBin(d.Runtime), waitErr)
-		}
-		// The resume produced no session event, so claude could not load the
-		// saved conversation (gone from the mounted store). Restart fresh in
-		// the same /work + config mount so the retry lineage isn't wedged on
-		// a dead session id.
-		emit(Event{Kind: KindText, Text: "resume of session " + sj.ResumeSessionID + " failed; restarting fresh"})
-		fresh := sj
-		fresh.ResumeSessionID = ""
-		hitMaxTurns, sessionID, waitErr = d.runContainerOnce(ctx, runBase, fresh, provider.Env, wrappedEmit)
+	run := func(ctx context.Context, j harness.Job, emit func(Event)) error {
+		return d.runContainerOnce(ctx, runBase, d.agentArgv(j), d.containerProcessEnv(provider.Env), emit)
 	}
+	session, waitErr := harness.RunSession(ctx, run, d.harnessJob(sj), wrappedEmit)
 
 	res := result
-	res.SessionID = sessionID
+	res.SessionID = session.ID
 	if outPath != "" {
 		res.Report = readCappedReport(outPath, emit)
 	}
 	if waitErr != nil {
-		if hitMaxTurns {
+		if session.MaxTurns {
 			return res, &MaxTurnsReachedError{}
 		}
 		return res, runErrors.failure(provider, runtimeBin(d.Runtime), waitErr)
@@ -385,43 +457,57 @@ func (d ContainerRunner) RunSkill(ctx context.Context, sj SkillJob, emit func(Ev
 	return res, nil
 }
 
-// runContainerOnce launches one container for the given skill job, appending
-// the in-container `claude` command to runBase, streaming its output
-// through emit, and reporting the wait error, whether the run hit the
-// max-turns cap, and the session id from the init event (empty when no init
-// event arrived, e.g. a --resume that could not find the conversation).
-func (d ContainerRunner) runContainerOnce(ctx context.Context, runBase []string, sj SkillJob, processEnv map[string]string, emit func(Event)) (hitMaxTurns bool, sessionID string, waitErr error) {
+// runLogLine builds RunSkill's announcement line for a scan: the runtime
+// invocation plus, when set, the redacted model base URL and whether a model
+// proxy is in play. Split out so its own branches (currently two, more as
+// toggles accumulate) don't count against RunSkill's cognitive complexity.
+func (d ContainerRunner) runLogLine(image, skillName string) string {
+	line := "$ " + runtimeBin(d.Runtime) + " run --rm " + image + " <skill:" + skillName + ">"
+	if d.ModelBaseURL != "" {
+		line += " [MODEL_BASE_URL=" + redactURLUserinfo(d.ModelBaseURL) + "]"
+	}
+	if d.ModelProxy != nil {
+		line += " [model proxy]"
+	}
+	return line
+}
+
+// runContainerOnce launches one container, appending the in-container agent
+// command argv to runBase, streaming its output through emit, and returns the
+// wait error.
+func (d ContainerRunner) runContainerOnce(ctx context.Context, runBase, argv []string, processEnv map[string]string, emit func(Event)) error {
 	h := d.harness()
-	runArgs := append(append([]string{}, runBase...), d.harnessArgv(sj)...)
+	runArgs := append(append([]string{}, runBase...), argv...)
+	// Killing the runtime CLI on cancellation leaves a --rm container running,
+	// so the scan container is named and force-removed once this run ends.
+	name := "scrutineer-scan-" + randomProbeID()
+	if delimiter := slices.Index(runArgs, "--"); delimiter >= 0 {
+		runArgs = slices.Insert(runArgs, delimiter, "--name", name)
+	}
 
 	cmd := exec.CommandContext(ctx, runtimeBin(d.Runtime), runArgs...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = environmentWith(os.Environ(), processEnv)
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), backendProbeCleanupTimeout)
+		defer cancel()
+		rm := exec.CommandContext(cleanupCtx, runtimeBin(d.Runtime), "rm", "--force", name)
+		rm.Env = cmd.Env
+		_ = rm.Run()
+	}()
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return false, "", err
+		return err
 	}
 	cmd.Stderr = cmd.Stdout
-	if err := cmd.Start(); err != nil {
-		return false, "", fmt.Errorf("start container: %w", err)
+	terminate, err := startSupervised(cmd)
+	if err != nil {
+		return fmt.Errorf("start container: %w", err)
 	}
+	defer terminate()
 
-	wrappedEmit := func(e Event) {
-		switch {
-		case e.Kind == KindError && e.Text == "hit max turns":
-			hitMaxTurns = true
-		case e.Kind == KindSession && e.SessionID != "":
-			sessionID = e.SessionID
-		}
-		emit(e)
-	}
-	h.ParseStream(stdout, wrappedEmit)
-	waitErr = cmd.Wait()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	}
-	return hitMaxTurns, sessionID, waitErr
+	h.ParseStream(stdout, emit)
+	return cmd.Wait()
 }
 
 // buildRunArgsForProvider assembles the container run flags for a skill invocation.
@@ -430,6 +516,112 @@ func (d ContainerRunner) runContainerOnce(ctx context.Context, runBase []string,
 // complexity manageable as new toggles (hardened mode, proxy, profiles)
 // accumulate.
 func (d ContainerRunner) buildRunArgsForProvider(absWork, image string, hnet hardenedNet, harnessStateDir string, provider opencodeProvider, workdir string) []string {
+	args := d.buildContainerBaseArgs(absWork, hnet, workdir)
+	// Agent credentials and resumable state are deliberately absent from probes.
+	args = append(args, d.harnessEnvArgs(provider)...)
+	keys := make([]string, 0, len(provider.Env))
+	for key := range provider.Env {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		args = append(args, "-e", key)
+	}
+	if harnessStateDir != "" {
+		args = append(args, "-v", bindMount(harnessStateDir, "/harness-state", d.SELinuxRelabel))
+		for _, e := range d.harness().StateEnv("/harness-state") {
+			args = append(args, "-e", e)
+		}
+		args = d.appendCodexAccountAuthArgs(args)
+	}
+	if HarnessName(d.harness()) == "opencode" {
+		args = d.appendOpencodeStateArgs(args, harnessStateDir, provider)
+	}
+	return append(args, "--", image)
+}
+
+// harnessEnvArgs returns the -e flags for the active harness's own env
+// (Harness.Env), skipping an OpenCode-inherited credential when a provider is
+// configured. When a ModelProxy is set, the claude credential and base-url
+// keys are skipped entirely and replaced with the proxy's own base URL plus a
+// bare ANTHROPIC_API_KEY passthrough; containerProcessEnv is what fills that
+// passthrough with the scan's proxy token instead of the host's real key.
+func (d ContainerRunner) harnessEnvArgs(provider opencodeProvider) []string {
+	var args []string
+	for _, e := range d.harness().Env(d.ModelBaseURL) {
+		if provider.Configured && opencodeInheritedCredential(e) {
+			continue
+		}
+		if d.ModelProxy != nil && modelProxyStripsKey(e) {
+			continue
+		}
+		args = append(args, "-e", e)
+	}
+	if d.ModelProxy != nil {
+		args = append(args, "-e", "ANTHROPIC_BASE_URL="+d.ModelProxyURL, "-e", "ANTHROPIC_API_KEY")
+	}
+	return args
+}
+
+// modelProxyCredentialEnv lists the claude credential and base-url env keys a
+// model-proxy scan must never receive from the harness's own Env():
+// harnessEnvArgs substitutes its own ANTHROPIC_BASE_URL and a bare
+// ANTHROPIC_API_KEY. CLAUDE_CODE_OAUTH_TOKEN and ANTHROPIC_AUTH_TOKEN have no
+// substitute because account/OAuth auth is out of scope for -model-proxy.
+var modelProxyCredentialEnv = []string{"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}
+
+// modelProxyStripsKey reports whether entry (a bare "KEY" or "KEY=VALUE"
+// harness env assignment) names a credential model-proxy mode withholds.
+func modelProxyStripsKey(entry string) bool {
+	key, _, _ := strings.Cut(entry, "=")
+	return slices.Contains(modelProxyCredentialEnv, key)
+}
+
+// issueModelProxyToken issues this scan's short-lived proxy token when a
+// ModelProxy is configured; the returned ContainerRunner carries the token,
+// and the caller must defer the revoke func so the token stops working the
+// moment the scan ends. Without a ModelProxy this is a no-op passthrough. With
+// one but no ModelProxyURL to reach it through, the scan is refused rather
+// than silently handing the container the real key.
+func (d ContainerRunner) issueModelProxyToken(ctx context.Context) (ContainerRunner, func(), error) {
+	noop := func() {}
+	if d.ModelProxy == nil {
+		return d, noop, nil
+	}
+	if d.ModelProxyURL == "" {
+		return d, noop, errors.New("model proxy is configured but ModelProxyURL is empty; refusing to run without a way to reach it")
+	}
+	var expires time.Time
+	if deadline, ok := ctx.Deadline(); ok {
+		expires = deadline
+	}
+	token, revoke := d.ModelProxy.Issue(expires)
+	d.modelProxyToken = token
+	return d, revoke, nil
+}
+
+// containerProcessEnv is the map runContainerOnce, the backend preflight probe
+// and the OpenCode readiness probe merge onto os.Environ() before starting
+// the runtime process. In model-proxy mode this is what stops the
+// runtime CLI copying the host's real ANTHROPIC_API_KEY into the bare
+// "-e ANTHROPIC_API_KEY" harnessEnvArgs appended: the override replaces it
+// with this scan's proxy token, or "" when none was issued, which fails
+// closed instead of falling back to the host key.
+func (d ContainerRunner) containerProcessEnv(providerEnv map[string]string) map[string]string {
+	if d.ModelProxy == nil {
+		return providerEnv
+	}
+	env := make(map[string]string, len(providerEnv)+1)
+	for k, v := range providerEnv {
+		env[k] = v
+	}
+	env["ANTHROPIC_API_KEY"] = d.modelProxyToken
+	return env
+}
+
+// buildContainerBaseArgs shares isolation, workspace, and network policy without
+// passing model credentials or mounting the agent's authentication/session store.
+func (d ContainerRunner) buildContainerBaseArgs(absWork string, hnet hardenedNet, workdir string) []string {
 	gwTarget := "host-gateway"
 	if d.Hardened {
 		// setupHardenedNetwork resolved the gateway once against this per-scan
@@ -445,28 +637,26 @@ func (d ContainerRunner) buildRunArgsForProvider(absWork, image string, hnet har
 	args := runtimeRunArgs(d.Runtime,
 		"--rm",
 		"--cap-drop", "ALL",
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+	)
+	args = append(args, containerUserArgs()...)
+	args = append(args,
 		"-e", "HOME=/tmp",
 		"-e", "SEMGREP_SEND_METRICS=off",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
 		"-v", bindMount(absWork, "/work", d.SELinuxRelabel),
 		"-w", workdir,
 	)
-	// Harness-specific env: model-API credential, base URL, and the
-	// harness's own telemetry / autoupdate suppressors.
-	for _, e := range d.harness().Env(d.ModelBaseURL) {
-		if provider.Configured && opencodeInheritedCredential(e) {
-			continue
-		}
-		args = append(args, "-e", e)
+	for _, entry := range d.PackageEnv {
+		args = append(args, "-e", entry)
 	}
-	keys := make([]string, 0, len(provider.Env))
-	for key := range provider.Env {
-		keys = append(keys, key)
+	if d.PackageConfigDir != "" {
+		args = append(args, "-v", bindMount(d.PackageConfigDir, PackageConfigMountDir, d.SELinuxRelabel, "ro"))
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		args = append(args, "-e", key)
+	if d.scanConfigDir != "" {
+		args = append(args,
+			"-v", bindMount(d.scanConfigDir, ScanConfigMountDir, d.SELinuxRelabel, "ro"),
+			"-e", "MAVEN_ARGS=--global-settings "+ScanConfigMountDir+"/"+mavenSettingsPath,
+		)
 	}
 	if supportsHostGatewayAddHost(d.Runtime) {
 		args = append(args, "--add-host", HostGatewayAlias+":"+gwTarget)
@@ -478,30 +668,14 @@ func (d ContainerRunner) buildRunArgsForProvider(absWork, image string, hnet har
 		// user back to the invoking host uid so output stays host-owned.
 		args = append(args, "--userns=keep-id")
 	}
-	if harnessStateDir != "" {
-		// Persist the harness's resumable session store outside the
-		// container. Without this it lands in the /tmp tmpfs and dies
-		// with the container, so a retry could not resume the agent
-		// loop. The bind mount stays writable even under hardened
-		// mode's --read-only rootfs. The mountpoint is fixed; each
-		// harness points its own state env var(s) at it via StateEnv.
-		args = append(args, "-v", bindMount(harnessStateDir, "/harness-state", d.SELinuxRelabel))
-		for _, e := range d.harness().StateEnv("/harness-state") {
-			args = append(args, "-e", e)
-		}
-		args = d.appendCodexAccountAuthArgs(args)
-	}
-	if HarnessName(d.harness()) == "opencode" {
-		args = d.appendOpencodeStateArgs(args, harnessStateDir, provider)
-	}
 	if d.Hardened || d.HardenedRuntimeOnly {
 		// Read-only rootfs + no-new-privileges close the residual paths a
 		// hostile skill could use to escalate inside the container. /work
 		// stays writable (skill output) and /tmp is the tmpfs declared above
 		// with HOME=/tmp redirecting claude session storage. These options have
 		// no network dependency, so --hardened-runtime-only can apply them
-		// without the verified network path. --cap-drop ALL and the non-root
-		// --user are already set in every mode.
+		// without the verified network path. --cap-drop ALL and, except on
+		// Windows, the non-root --user are already set in every mode.
 		args = append(args,
 			"--read-only",
 		)
@@ -515,22 +689,7 @@ func (d ContainerRunner) buildRunArgsForProvider(absWork, image string, hnet har
 		// where the verified network path is unavailable.
 		args = append(args, "--network", hnet.name)
 	}
-	// In sidecar mode the proxy is a per-scan container reached by name on the
-	// --internal network, so the proxy URL is built per scan from the sidecar's
-	// endpoint rather than the process-wide host-proxy URL.
-	proxyURL := d.ProxyURL
-	if hnet.proxyEndpoint != "" {
-		proxyURL = ProxyURLForEndpoint(d.Egress.Token, hnet.proxyEndpoint)
-	}
-	// Apple has no --add-host, so the proxy env must name the per-scan
-	// gateway directly. Under --hardened the runner attaches to its own
-	// --internal network, whose gateway differs from the default network the
-	// startup ProxyURL was built for, so rewrite the host to this scan's
-	// gateway. docker/podman instead keep a constant host.docker.internal
-	// that --add-host repoints per scan.
-	if d.Runtime.Bin == runtimeApple && d.Hardened && hnet.gatewayIP != "" {
-		proxyURL = proxyURLWithHost(d.ProxyURL, hnet.gatewayIP)
-	}
+	proxyURL := d.scanProxyURL(hnet)
 	if proxyURL != "" {
 		// Set both cases. Podman normally inherits both variants from its
 		// host, and curl prefers lowercase https_proxy over HTTPS_PROXY.
@@ -548,7 +707,30 @@ func (d ContainerRunner) buildRunArgsForProvider(absWork, image string, hnet har
 	} else if !d.Hardened {
 		args = append(args, "--network", "none")
 	}
-	return append(args, "--", image)
+	return args
+}
+
+// scanProxyURL is the egress proxy URL this scan's container uses: the
+// sidecar's endpoint when there is one, the Apple per-scan gateway under
+// --hardened, otherwise d.ProxyURL. "" means the scan has no egress proxy.
+func (d ContainerRunner) scanProxyURL(hnet hardenedNet) string {
+	// In sidecar mode the proxy is a per-scan container reached by name on the
+	// --internal network, so the proxy URL is built per scan from the sidecar's
+	// endpoint rather than the process-wide host-proxy URL.
+	proxyURL := d.ProxyURL
+	if hnet.proxyEndpoint != "" {
+		proxyURL = ProxyURLForEndpoint(d.Egress.Token, hnet.proxyEndpoint)
+	}
+	// Apple has no --add-host, so the proxy env must name the per-scan
+	// gateway directly. Under --hardened the runner attaches to its own
+	// --internal network, whose gateway differs from the default network the
+	// startup ProxyURL was built for, so rewrite the host to this scan's
+	// gateway. docker/podman instead keep a constant host.docker.internal
+	// that --add-host repoints per scan.
+	if d.Runtime.Bin == runtimeApple && d.Hardened && hnet.gatewayIP != "" {
+		proxyURL = proxyURLWithHost(d.ProxyURL, hnet.gatewayIP)
+	}
+	return proxyURL
 }
 
 func (d ContainerRunner) appendCodexAccountAuthArgs(args []string) []string {
@@ -691,12 +873,16 @@ func (d ContainerRunner) checkHardenedWorkspace(workRoot string) error {
 	if !d.Hardened && !d.HardenedRuntimeOnly {
 		return nil
 	}
+	return checkWorkspaceCap(workRoot, HardenedWorkspaceCapBytes)
+}
+
+func checkWorkspaceCap(workRoot string, limit int64) error {
 	size, err := dirSize(workRoot)
 	if err != nil {
 		return fmt.Errorf("workspace size check: %w", err)
 	}
-	if size > HardenedWorkspaceCapBytes {
-		return fmt.Errorf("workspace exceeds the %d-byte hardening cap after clone (got %d)", HardenedWorkspaceCapBytes, size)
+	if size > limit {
+		return fmt.Errorf("workspace exceeds the %d-byte hardening cap after clone (got %d)", limit, size)
 	}
 	return nil
 }
@@ -747,10 +933,26 @@ func (d ContainerRunner) harness() Harness { //nolint:ireturn // nil-default acc
 // harnessArgv builds the in-container agent command: the backend binary plus
 // the args its module derives from the resolved job.
 func (d ContainerRunner) harnessArgv(sj SkillJob) []string {
+	return d.agentArgv(d.harnessJob(sj))
+}
+
+// agentArgv is the backend binary plus its args for j, with runner-level
+// additions the harness module does not know about (codex's
+// --cyber-access-program). Every container exec path builds argv here.
+func (d ContainerRunner) agentArgv(j harness.Job) []string {
 	h := d.harness()
+	args := h.Args(j)
+	if HarnessName(h) == "codex" {
+		args = withCodexCyberAccessProgram(args, d.CodexCyberAccessProgram)
+	}
+	return append([]string{h.Binary()}, args...)
+}
+
+// harnessJob resolves sj with the runner's defaults.
+func (d ContainerRunner) harnessJob(sj SkillJob) harness.Job {
 	job := sj.toJob(d.Effort, d.MaxTurns, d.ModelBaseURL)
-	job.Effort = CappedEffort(h, job.Effort)
-	return append([]string{h.Binary()}, h.Args(job)...)
+	job.Effort = CappedEffort(d.harness(), job.Effort)
+	return job
 }
 
 // profileGuidePath returns the profile's on-disk PROFILE.md if present.
@@ -882,10 +1084,12 @@ func hardenedNetworkCreateArgs(rt ContainerRuntime, name string) []string {
 // EnsureHardenedNetwork creates an internal container network with the
 // given name if it does not already exist. --internal blocks routes
 // to external networks; the container can still reach the host via
-// the bridge gateway, so the egress proxy on the host remains the only
-// path out. The function is idempotent: a retry of a scan that crashed
-// after the network was created (but before the post-scan rm ran) will
-// reuse the existing network instead of failing.
+// the bridge gateway, which is how it reaches the host egress proxy, and on
+// Docker Engine it also reaches every host service bound to all interfaces,
+// which is why HardeningSupportError refuses --hardened there. The function
+// is idempotent: a retry of a scan that crashed after the network was created
+// (but before the post-scan rm ran) will reuse the existing network instead
+// of failing.
 func EnsureHardenedNetwork(rt ContainerRuntime, name string) error {
 	if out, err := exec.Command(runtimeBin(rt), "network", "inspect", "--", name).Output(); err == nil && len(out) > 0 {
 		return nil
@@ -964,9 +1168,10 @@ func (d ContainerRunner) setupHardenedNetwork(sj SkillJob, image string) (harden
 		hn.proxyName = proxySidecarName(sj.isolationKey())
 	}
 
-	// Docker Engine's bridge --internal is trusted, as is rootful podman's bridge
-	// in the host network namespace. Docker Desktop, rootless podman, and Apple
-	// need per-scan proof; see NeedsHardenedNetVerify.
+	// Rootful podman's bridge in the host network namespace is trusted, and
+	// Docker Engine never gets here because it refuses --hardened. Docker
+	// Desktop, rootless podman, and Apple need per-scan proof; see
+	// NeedsHardenedNetVerify.
 	if d.Runtime.NeedsHardenedNetVerify() {
 		if err := d.verifyHardenedNetwork(hn, image); err != nil {
 			cleanup()
@@ -1065,8 +1270,11 @@ func (d ContainerRunner) proxySidecarRunArgs(name, network string) []string {
 	for _, e := range EgressSidecarEnv(d.Egress, SidecarListenFirstIface+":"+proxySidecarPort) {
 		args = append(args, "-e", e)
 	}
-	return append(args, "--", d.image(), "scrutineer", "proxy",
-		"--require-capability="+ProxyCapabilityDenyAPIConnect)
+	capability := ProxyCapabilityDenyAPIConnect
+	if len(d.Egress.Grants) > 0 {
+		capability += "," + ProxyCapabilityEgressPortGrants
+	}
+	return append(args, "--", d.image(), "scrutineer", "proxy", "--require-capability="+capability)
 }
 
 // EgressSidecarEnv returns the SCRUTINEER_PROXY_* environment assignments the
@@ -1078,7 +1286,7 @@ func (d ContainerRunner) proxySidecarRunArgs(name, network string) []string {
 // --internal address at startup (the host cannot know it before the container
 // exists).
 func EgressSidecarEnv(cfg EgressSidecarConfig, listen string) []string {
-	return []string{
+	env := []string{
 		"SCRUTINEER_PROXY_TOKEN=" + cfg.Token,
 		"SCRUTINEER_PROXY_ALLOW=" + strings.Join(cfg.Allow, ","),
 		"SCRUTINEER_PROXY_API_HOST=" + cfg.GatewayIP,
@@ -1086,6 +1294,10 @@ func EgressSidecarEnv(cfg EgressSidecarConfig, listen string) []string {
 		"SCRUTINEER_PROXY_HOST_PORTS=" + strings.Join(cfg.HostPorts, ","),
 		"SCRUTINEER_PROXY_LISTEN=" + listen,
 	}
+	if len(cfg.Grants) > 0 {
+		env = append(env, "SCRUTINEER_PROXY_GRANTS="+egressgrant.Format(cfg.Grants))
+	}
+	return env
 }
 
 // teardownHardenedScan runs at the end of a hardened scan: it forwards the
@@ -1138,11 +1350,13 @@ func noteworthyProxyLogLine(line string) bool {
 // present locally yet (the first scan pulls it and the actual sidecar command
 // enforces the same capability), matching container.VerifyKeepID.
 // Only meaningful on the sidecar path; the caller checks the runtime trait.
-func VerifyProxyBinary(ctx context.Context, rt ContainerRuntime, image string) error {
+// The extra capabilities, such as ProxyCapabilityEgressPortGrants when the
+// operator configured egress policies, are required on top of the base one.
+func VerifyProxyBinary(ctx context.Context, rt ContainerRuntime, image string, extra ...string) error {
 	if image == "" || !imageExistsLocally(ctx, rt, image) {
 		return nil
 	}
-	args := proxyBinaryCheckArgs(rt, image)
+	args := proxyBinaryCheckArgs(rt, image, extra...)
 	out, err := exec.CommandContext(ctx, runtimeBin(rt), args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("runner image %q does not support the hardened egress proxy policy "+
@@ -1152,10 +1366,11 @@ func VerifyProxyBinary(ctx context.Context, rt ContainerRuntime, image string) e
 	return nil
 }
 
-func proxyBinaryCheckArgs(rt ContainerRuntime, image string) []string {
+func proxyBinaryCheckArgs(rt ContainerRuntime, image string, extra ...string) []string {
+	caps := append([]string{ProxyCapabilityDenyAPIConnect}, extra...)
 	return runtimeRunArgs(rt, "--rm", "--pull", "never",
 		"--", image, "scrutineer", "proxy",
-		"--require-capability="+ProxyCapabilityDenyAPIConnect, "-h")
+		"--require-capability="+strings.Join(caps, ","), "-h")
 }
 
 // verifyHardenedNetwork fails closed when the per-scan --internal network does

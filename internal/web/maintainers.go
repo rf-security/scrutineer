@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -39,7 +40,7 @@ func (s *Server) maintainersList(w http.ResponseWriter, r *http.Request) {
 	search := strings.TrimSpace(r.URL.Query().Get("q"))
 	if search != "" {
 		like := "%" + search + "%"
-		q = q.Where("login LIKE ? OR name LIKE ? OR email LIKE ? OR company LIKE ? OR notes LIKE ?",
+		q = q.Where("LOWER(login) LIKE LOWER(?) OR LOWER(name) LIKE LOWER(?) OR LOWER(email) LIKE LOWER(?) OR LOWER(company) LIKE LOWER(?) OR LOWER(notes) LIKE LOWER(?)",
 			like, like, like, like, like)
 	}
 
@@ -108,6 +109,26 @@ func (s *Server) maintainerDoNotContact(w http.ResponseWriter, r *http.Request) 
 	s.redirect(w, r, fmt.Sprintf("/maintainers/%d", m.ID))
 }
 
+func (s *Server) maintainerUpdate(w http.ResponseWriter, r *http.Request) {
+	m, ok := loadByID[db.Maintainer](s, w, r)
+	if !ok {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := db.UpdateMaintainerDetails(s.DB.WithContext(r.Context()), m.ID, r.PostForm); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, db.ErrInvalidMaintainerStatus) {
+			status = http.StatusUnprocessableEntity
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	s.redirect(w, r, fmt.Sprintf("/maintainers/%d", m.ID))
+}
+
 func (s *Server) maintainerShow(w http.ResponseWriter, r *http.Request) {
 	var m db.Maintainer
 	id, err := strconv.Atoi(r.PathValue("id"))
@@ -134,7 +155,12 @@ func (s *Server) maintainerShow(w http.ResponseWriter, r *http.Request) {
 			Order("id desc").Find(&findings)
 	}
 	reposByID := loadRepoMap(s.DB, findings, findingRepoID)
+	name := m.Name
+	if name == "" {
+		name = m.Login
+	}
 	s.render(w, r, "maintainer_show.html", map[string]any{
 		"M": m, "Findings": findings, "Repos": reposByID,
+		pageTitleKey: name,
 	})
 }

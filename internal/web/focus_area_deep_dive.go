@@ -8,6 +8,7 @@ import (
 
 	"scrutineer/internal/db"
 	"scrutineer/internal/repoconfig"
+	"scrutineer/internal/worker"
 )
 
 // autoEnqueueFocusAreaDeepDives turns a completed threat-model into one
@@ -56,7 +57,12 @@ func (s *Server) autoEnqueueFocusAreaDeepDives(scan *db.Scan) {
 		s.autoEnqueueExploratoryAudit(scan, skill.ID, group)
 		return
 	}
-	for _, area := range config.FocusAreas {
+	areas := fanOutFocusAreas(config)
+	if len(areas) < len(config.FocusAreas) {
+		s.Log.Warn("focus-area deep dives: stored config exceeds the focus-area cap; enqueueing the first N only",
+			"scan", scan.ID, "repo", scan.RepositoryID, "stored", len(config.FocusAreas), "cap", repoconfig.MaxFocusAreas)
+	}
+	for _, area := range areas {
 		raw, err := repoconfig.EncodeFocusAreaJSON(area)
 		if err != nil {
 			s.Log.Warn("focus-area deep dives: encode area", "scan", scan.ID, "area", area.Name, "err", err)
@@ -65,6 +71,16 @@ func (s *Server) autoEnqueueFocusAreaDeepDives(scan *db.Scan) {
 		s.enqueueFocusAreaDeepDive(scan, skill.ID, group, raw)
 	}
 	s.autoEnqueueExploratoryAudit(scan, skill.ID, group)
+}
+
+// fanOutFocusAreas returns the focus areas a completed threat-model fans out
+// to: the configured ones, truncated to repoconfig.MaxFocusAreas because a
+// legacy config may store more than new configurations accept.
+func fanOutFocusAreas(config repoconfig.Config) []repoconfig.FocusArea {
+	if len(config.FocusAreas) > repoconfig.MaxFocusAreas {
+		return config.FocusAreas[:repoconfig.MaxFocusAreas]
+	}
+	return config.FocusAreas
 }
 
 func (s *Server) enqueueFocusAreaDeepDive(parent *db.Scan, skillID uint, group, focusArea string) {
@@ -84,23 +100,30 @@ func (s *Server) enqueueFocusAreaDeepDive(parent *db.Scan, skillID uint, group, 
 	if existing > 0 {
 		return
 	}
+	var fallbackFrom *uint
+	if parent.Status == db.ScanFailed {
+		fallbackFrom = &parent.ID
+	}
 	if _, err := s.enqueueSkillWith(context.Background(), parent.RepositoryID, skillID, ScanOpts{
 		// parent.Model is the threat-model scan's already-resolved concrete
 		// id (high tier by default); passing it through would win precedence
 		// over the deep-dive skill's own scrutineer.model: max declaration.
 		// focusAreaDeepDiveModel therefore returns "" unless the operator
 		// explicitly picked a model for the parent run.
-		Model:          s.focusAreaDeepDiveModel(parent),
-		Effort:         parent.Effort,
-		Profile:        parent.Profile,
-		SubPath:        parent.SubPath,
-		ScopeMode:      parent.ScopeMode,
-		Ref:            parent.Ref,
-		RescanMode:     parent.RescanMode,
-		DiffBaseScanID: parent.DiffBaseScanID,
-		ScanGroup:      group,
-		FocusArea:      focusArea,
-		TriageScanID:   parent.TriageScanID,
+		Model: s.focusAreaDeepDiveModel(parent),
+		// DiffBaseScanID is not inherited either: the parent's baseline is a
+		// threat-model scan, which the worker rejects for a deep-dive, so
+		// each deep-dive resolves its own skill and focus-area baseline.
+		Effort:             parent.Effort,
+		Profile:            focusAreaProfile(parent, focusArea),
+		SubPath:            parent.SubPath,
+		ScopeMode:          parent.ScopeMode,
+		Ref:                parent.Ref,
+		RescanMode:         parent.RescanMode,
+		ScanGroup:          group,
+		FocusArea:          focusArea,
+		TriageScanID:       parent.TriageScanID,
+		FallbackFromScanID: fallbackFrom,
 	}); err != nil {
 		name := "repository"
 		if focusArea != "" {
@@ -136,4 +159,15 @@ func (s *Server) focusAreaDeepDiveModel(parent *db.Scan) string {
 		return "" // parent ran on its skill default — defer to the deep-dive's own pin
 	}
 	return parent.Model // explicit choice — honor and propagate it
+}
+
+func focusAreaProfile(parent *db.Scan, focusArea string) string {
+	if focusArea != "" && parent.Recipe != "" {
+		var recipe worker.ScanRecipe
+		if err := json.Unmarshal([]byte(parent.Recipe), &recipe); err == nil {
+			return recipe.Profile
+		}
+	}
+	// Older scans have no record separating overrides from detected profiles.
+	return parent.Profile
 }

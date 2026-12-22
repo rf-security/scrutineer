@@ -1289,6 +1289,20 @@ paths:
             text/markdown: {schema: {type: string}}
         '401': {$ref: '#/components/responses/PortalDownloadUnauthorized'}
         '404': {$ref: '#/components/responses/PortalDownloadNotFound'}
+  /findings/{id}/minimal-report.md:
+    get:
+      summary: Short maintainer-facing finding report (Markdown)
+      operationId: portalFindingMinimalReport
+      tags: [portal-downloads]
+      parameters:
+        - $ref: '#/components/parameters/PortalID'
+      responses:
+        '200':
+          description: OK
+          content:
+            text/markdown: {schema: {type: string}}
+        '401': {$ref: '#/components/responses/PortalDownloadUnauthorized'}
+        '404': {$ref: '#/components/responses/PortalDownloadNotFound'}
   /findings/{id}/csaf.json:
     get:
       summary: Finding as a CSAF 2.0 document
@@ -2429,6 +2443,7 @@ components:
         - critic_in_flight
         - disclose_in_flight
         - reattack_in_flight
+        - minimal_report_in_flight
         - has_dependents
         - has_disclosure_draft
         - disclosure_blocked
@@ -2451,6 +2466,11 @@ components:
             - 'null'
           format: int64
         reattack_in_flight:
+          type:
+            - integer
+            - 'null'
+          format: int64
+        minimal_report_in_flight:
           type:
             - integer
             - 'null'
@@ -2515,6 +2535,7 @@ components:
             - suggested_fix_commit
             - breaking_change
             - breaking_change_rationale
+            - minimal_report_stale
           properties:
             fingerprint:
               type: string
@@ -2572,6 +2593,27 @@ components:
             minimized_reproducer:
               type: string
               description: The minimize skill's confirmed smaller reproduction, kept beside validation.
+            minimal_report:
+              type: string
+              description: Maintainer-facing Markdown report from the minimal-report skill; empty until a run produces one.
+            minimal_report_commit:
+              type: string
+              description: Commit the minimal report was written against.
+            minimal_report_verification:
+              type: string
+              enum:
+                - ''
+                - verified
+                - poc_verified
+                - untested
+                - edited
+              description: What the skill ran for the report; edited once an analyst changes the text.
+            minimal_report_at:
+              type: string
+              format: date-time
+            minimal_report_stale:
+              type: boolean
+              description: A field the report restates (location, affected, CVE/GHSA id, suggested fix, reproducer) changed after the report was written.
             prior_art:
               type: string
             reach:
@@ -2692,6 +2734,8 @@ components:
               type: object
               properties:
                 report_md:
+                  $ref: '#/components/schemas/ExportLink'
+                minimal_report_md:
                   $ref: '#/components/schemas/ExportLink'
                 disclosure_md:
                   $ref: '#/components/schemas/ExportLink'

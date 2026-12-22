@@ -175,6 +175,20 @@ paths:
             text/markdown: { schema: { type: string } }
         '401': { $ref: '#/components/responses/PortalDownloadUnauthorized' }
         '404': { $ref: '#/components/responses/PortalDownloadNotFound' }
+  /findings/{id}/minimal-report.md:
+    get:
+      summary: Short maintainer-facing finding report (Markdown)
+      operationId: portalFindingMinimalReport
+      tags: [portal-downloads]
+      parameters:
+        - $ref: '#/components/parameters/PortalID'
+      responses:
+        '200':
+          description: OK
+          content:
+            text/markdown: { schema: { type: string } }
+        '401': { $ref: '#/components/responses/PortalDownloadUnauthorized' }
+        '404': { $ref: '#/components/responses/PortalDownloadNotFound' }
   /findings/{id}/csaf.json:
     get:
       summary: Finding as a CSAF 2.0 document

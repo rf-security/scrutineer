@@ -78,7 +78,13 @@ func (s *Server) applyFindingStatus(ctx context.Context, f db.Finding, in findin
 	case db.FindingNew, db.FindingEnriched, db.FindingTriaged, db.FindingReady,
 		db.FindingReported, db.FindingAcknowledged, db.FindingFixed, db.FindingPublished,
 		db.FindingRejected, db.FindingDuplicate, db.FindingNotSecurity:
-		return db.WriteFindingField(gdb, f.ID, statusKey, string(in.Status), db.SourceAnalyst, in.By)
+		if err := db.WriteFindingField(gdb, f.ID, statusKey, string(in.Status), db.SourceAnalyst, in.By); err != nil {
+			return err
+		}
+		if in.Status == db.FindingTriaged && f.Status != db.FindingTriaged {
+			s.enqueueMinimalReportForFinding(context.WithoutCancel(ctx), f.ID, "")
+		}
+		return nil
 	default:
 		return errInvalidFindingStatus
 	}

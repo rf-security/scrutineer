@@ -165,6 +165,11 @@ func (s *Server) bundleEntriesAt(f *db.Finding, repo *db.Repository, generatedAt
 	entries = append(entries, bundleEntry{Name: "report.md", Data: []byte(report)})
 	contents["report.md"] = "Human-readable markdown report for the recipient"
 
+	if f.MinimalReport != "" {
+		entries = append(entries, bundleEntry{Name: minimalReportFile, Data: []byte(f.MinimalReport + "\n")})
+		contents[minimalReportFile] = "Minimal report: description, proof of concept and patch"
+	}
+
 	if f.SuggestedFix != "" {
 		entries = append(entries, bundleEntry{Name: "patch.diff", Data: []byte(f.SuggestedFix)})
 		contents["patch.diff"] = "Suggested unified diff; applied to commit recorded in the OSV affected[] git range"

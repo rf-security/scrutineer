@@ -271,12 +271,51 @@
 
 <div class="tabs w-full">
   <nav role="tablist" aria-orientation="horizontal" aria-label="Finding sections">
-    <button type="button" role="tab" id="ft-analysis" aria-controls="fp-analysis" aria-selected="true">Analysis</button>
+    <button type="button" role="tab" id="ft-report" aria-controls="fp-report" aria-selected="{{if $f.MinimalReport}}true{{else}}false{{end}}"{{if not $f.MinimalReport}} tabindex="-1"{{end}}>Report</button>
+    <button type="button" role="tab" id="ft-analysis" aria-controls="fp-analysis" aria-selected="{{if $f.MinimalReport}}false{{else}}true{{end}}"{{if $f.MinimalReport}} tabindex="-1"{{end}}>Analysis</button>
     <button type="button" role="tab" id="ft-remediation" aria-controls="fp-remediation" aria-selected="false" tabindex="-1">Remediation</button>
     <button type="button" role="tab" id="ft-disclosure" aria-controls="fp-disclosure" aria-selected="false" tabindex="-1">Disclosure</button>
     <button type="button" role="tab" id="ft-activity" aria-controls="fp-activity" aria-selected="false" tabindex="-1">Activity</button>
   </nav>
-  <div role="tabpanel" id="fp-analysis" aria-labelledby="ft-analysis" class="pt-2">
+  <div role="tabpanel" id="fp-report" aria-labelledby="ft-report" class="pt-2"{{if not $f.MinimalReport}} hidden{{end}}>
+  {{with .MinimalReport}}
+  <div class="flex flex-wrap items-center gap-2 py-3">
+    {{if $f.MinimalReport}}
+    <span class="badge-outline">{{.Verification}}</span>
+    {{if .Stale}}<span class="badge-secondary" title="The finding changed after this report was written">Out of date</span>{{end}}
+    {{if $f.MinimalReportCommit}}<span class="text-xs text-muted-foreground">written against <code>{{short $f.MinimalReportCommit}}</code></span>{{end}}
+    {{else}}
+    <p class="text-sm text-muted-foreground">No minimal report yet. It condenses this finding to a short description, the smallest working PoC and a minimal patch.</p>
+    {{end}}
+    <div class="flex gap-2 ml-auto">
+      {{if $f.MinimalReport}}
+      <a href="/findings/{{$f.ID}}/minimal-report.md" class="btn-sm-outline"><i data-lucide="download"></i> Markdown</a>
+      {{end}}
+      {{if .InFlight}}
+      <button type="button" class="btn-sm-outline" disabled>Report in progress</button>
+      {{else}}
+      <form method="post" action="/findings/{{$f.ID}}/minimal-report">
+        <button type="submit" class="btn-sm-outline" data-model-job data-tooltip="Starts a model scan and uses tokens.{{if eq $f.MinimalReportVerification "edited"}} Replaces your edits.{{end}}">
+          <i data-lucide="file-text"></i> {{if $f.MinimalReport}}Regenerate{{else}}Generate minimal report{{end}} {{template "model_job_marker"}}
+        </button>
+      </form>
+      {{end}}
+    </div>
+  </div>
+  {{end}}
+  {{if $f.MinimalReport}}
+  <article class="prose pb-4">{{md $f.MinimalReport}}</article>
+  <details class="border-t py-3">
+    <summary class="text-sm text-muted-foreground cursor-pointer">Edit report</summary>
+    <form method="post" action="/findings/{{$f.ID}}/minimal-report/edit" class="form grid gap-2 pt-3">
+      <label class="text-xs text-muted-foreground" for="minimal-report-{{$f.ID}}">Markdown. Saving marks the report as edited since it was tested.</label>
+      <textarea id="minimal-report-{{$f.ID}}" class="input font-mono text-xs min-h-96" name="minimal_report" rows="24">{{$f.MinimalReport}}</textarea>
+      <div class="flex justify-end"><button type="submit" class="btn-sm-outline">Save</button></div>
+    </form>
+  </details>
+  {{end}}
+  </div>
+  <div role="tabpanel" id="fp-analysis" aria-labelledby="ft-analysis" class="pt-2"{{if $f.MinimalReport}} hidden{{end}}>
   {{if not (or $f.Trace $f.Boundary $f.Validation $f.MinimizedReproducer $f.PriorArt $f.Reach $f.Rating .Observations .Verifications .AttackPaths .CWE)}}
   <p class="text-sm text-muted-foreground py-4">No analysis recorded for this finding yet.</p>
   {{end}}

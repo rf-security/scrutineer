@@ -393,6 +393,9 @@ func (s *Server) apiGetFinding(w http.ResponseWriter, r *http.Request) {
 	summary["mitigation"] = f.Mitigation
 	summary["mitigation_semgrep"] = f.MitigationSemgrep
 	summary["minimized_reproducer"] = f.MinimizedReproducer
+	summary["minimal_report"] = f.MinimalReport
+	summary["minimal_report_commit"] = f.MinimalReportCommit
+	summary["minimal_report_verification"] = f.MinimalReportVerification
 	var notes []db.FindingNote
 	if err := s.DB.Where("finding_id = ?", f.ID).Order("created_at desc").Find(&notes).Error; err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "load finding notes")

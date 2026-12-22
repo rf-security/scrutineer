@@ -116,6 +116,9 @@ func WriteFindingField(gdb *gorm.DB, findingID uint, field, newValue string, sou
 				return fmt.Errorf("clear federation claim: %w", err)
 			}
 		}
+		if field == minimalReportField {
+			return syncMinimalReport(tx, f.ID, newValue, source)
+		}
 		if field == "cvss_vector" {
 			return syncCVSSScore(tx, &f, newValue, source, by)
 		}
@@ -580,6 +583,7 @@ var findingFieldAccessors = map[string]func(*Finding) string{
 	"mitigation":                 func(f *Finding) string { return f.Mitigation },
 	"mitigation_semgrep":         func(f *Finding) string { return f.MitigationSemgrep },
 	"minimized_reproducer":       func(f *Finding) string { return f.MinimizedReproducer },
+	"minimal_report":             func(f *Finding) string { return f.MinimalReport },
 	"release_tag":                func(f *Finding) string { return f.ReleaseTag },
 	"release_url":                func(f *Finding) string { return f.ReleaseURL },
 	"last_revalidate_verdict":    func(f *Finding) string { return f.LastRevalidateVerdict },

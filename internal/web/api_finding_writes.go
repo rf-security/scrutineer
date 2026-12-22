@@ -23,11 +23,13 @@ import (
 // patch_gate after the applicability check and recorded as an immutable
 // RemediationAttempt; a scan that could set them directly would plant its
 // own patch for findingPatchDownload and the bundle's patch.diff to export.
-// minimized_reproducer is written only by the minimize parser after its checks.
+// minimized_reproducer and minimal_report are written only by their skills'
+// parsers after their checks.
 var scanWriteDeniedFields = []struct{ field, owner string }{
 	{"suggested_fix", "the host applicability gate owns it"},
 	{"suggested_fix_commit", "the host applicability gate owns it"},
 	{"minimized_reproducer", "only the minimize skill's parser writes it"},
+	{"minimal_report", "only the minimal-report skill's parser writes it"},
 }
 
 func (s *Server) apiPatchFinding(w http.ResponseWriter, r *http.Request) {

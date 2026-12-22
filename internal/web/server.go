@@ -132,6 +132,9 @@ type Server struct {
 
 	MaxAgentAPIOpenScansPerRepository int
 
+	// MinimalReportAuto queues a minimal report for each finding confirmed or triaged.
+	MinimalReportAuto bool
+
 	// AllowedHosts are the allowed_hosts entries securityHeaders accepts in
 	// the Host header besides the loopback set. That check wraps every route
 	// except the scan-token ones under /api/ and the model proxy.

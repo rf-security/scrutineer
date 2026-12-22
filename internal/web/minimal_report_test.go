@@ -127,6 +127,7 @@ func TestFindingMinimalReport_exports(t *testing.T) {
 func TestMinimalReportRunsAutomatically(t *testing.T) {
 	seed := func(t *testing.T) (*Server, uint, func(findingID uint) int64, func(string) *db.Finding, func()) {
 		s, done, _, newFinding := chainTestSetup(t)
+		s.MinimalReportAuto = true
 		skill := db.Skill{Name: minimalReportSkillName, OutputFile: "report.json", OutputKind: "minimal_report", Version: 1, Active: true}
 		s.DB.Create(&skill)
 		count := func(id uint) (n int64) {
@@ -148,6 +149,17 @@ func TestMinimalReportRunsAutomatically(t *testing.T) {
 		}
 		if n := count(f.ID); n != 1 {
 			t.Errorf("true positive queued %d reports, want 1", n)
+		}
+	})
+	t.Run("off by default", func(t *testing.T) {
+		s, _, count, newFinding, done := seed(t)
+		defer done()
+		s.MinimalReportAuto = false
+		f := newFinding("High")
+		s.autoChainVerifyAfterRevalidate(nil, f, "true_positive", "High")
+		postFindingForm(t, s, fmt.Sprintf("/findings/%d/status", f.ID), url.Values{"status": {string(db.FindingTriaged)}})
+		if n := count(f.ID); n != 0 {
+			t.Errorf("queued %d reports, want 0", n)
 		}
 	})
 	t.Run("skips stored reports and closed findings", func(t *testing.T) {

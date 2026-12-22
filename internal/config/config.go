@@ -264,6 +264,11 @@ type Config struct {
 	// process arguments.
 	VINCE   vince.Config   `yaml:"vince"`
 	Akrites akrites.Config `yaml:"akrites"`
+
+	// MinimalReportAuto queues the minimal-report skill whenever a finding is
+	// confirmed as a true positive or triaged. Off by default: each run costs
+	// model tokens. The finding page's button works either way.
+	MinimalReportAuto bool `yaml:"minimal_report_auto"`
 	// FederationPublicFeed is the git remote the public interchange feed is
 	// pushed to: opt-outs, disclosure routes and clean certificates, in the
 	// clear, for anyone to clone. Empty disables the public export.

@@ -55,10 +55,14 @@ func findingMinimalReportFilename(repo *db.Repository, f *db.Finding) string {
 }
 
 // enqueueMinimalReportForFinding queues a report for a finding that was
-// confirmed or triaged. A stored report is never replaced automatically: it may
-// carry an analyst's edits, and regenerating is one click. Closed findings and
-// a missing skill are skipped, and errors only logged, as for the other chains.
+// confirmed or triaged, when MinimalReportAuto is on. A stored report is never
+// replaced automatically: it may carry an analyst's edits, and regenerating is
+// one click. Closed findings and a missing skill are skipped, and errors only
+// logged, as for the other chains.
 func (s *Server) enqueueMinimalReportForFinding(ctx context.Context, findingID uint, profile string) {
+	if !s.MinimalReportAuto {
+		return
+	}
 	var f db.Finding
 	if err := s.DB.WithContext(ctx).Select("id", "repository_id", "status", "minimal_report").First(&f, findingID).Error; err != nil {
 		s.Log.Warn("auto-chain minimal report: load finding", "finding", findingID, "err", err)

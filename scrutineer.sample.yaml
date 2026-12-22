@@ -311,6 +311,11 @@
 # skill's enqueue through the scan API is refused. Default is 32.
 # max_agent_api_open_scans_per_repository: 32
 
+# Write a minimal report automatically whenever revalidate confirms a true
+# positive or an analyst marks a finding triaged. Each run costs model tokens.
+# Off by default; the finding page's button works either way.
+# minimal_report_auto: true
+
 # Wall-clock limit for one scan. Scans that exceed this are killed and
 # marked failed. Go duration syntax ("30m", "1h30m", "2h").
 # scan_timeout: 1h

@@ -123,6 +123,7 @@ var OutputKinds = map[string]bool{
 	"threat_model":    true,
 	"exposure":        true,
 	"report_style":    true,
+	"minimal_report":  true,
 }
 
 // ModelValidator gates the scrutineer.model metadata key. When non-nil, a

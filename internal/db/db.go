@@ -1091,6 +1091,16 @@ type Finding struct {
 	// MinimizedReproducer is the minimize skill's confirmed smaller reproduction, kept beside Validation.
 	MinimizedReproducer string `gorm:"type:text"`
 
+	// MinimalReport is the maintainer-facing report from the minimal-report
+	// skill: description, PoC and patch as Markdown. Analyst-editable.
+	// MinimalReportCommit is the sha the skill worked against,
+	// MinimalReportVerification says what backs the text (see the
+	// MinimalReport* constants) and MinimalReportAt is its last change.
+	MinimalReport             string `gorm:"type:text"`
+	MinimalReportCommit       string
+	MinimalReportVerification string
+	MinimalReportAt           *time.Time
+
 	// Summary is the audit agent's four-sentence paragraph stating the
 	// affected package and entry point, the minimum conditions, the bug and
 	// the proof of concept result. Empty for skills that do not emit it.

@@ -99,7 +99,7 @@ func openFindingPoC(workRoot, findingID string) (*os.Root, error) {
 
 // stagesFindingPoC reports whether a skill gets the captured PoC in ./poc/.
 func stagesFindingPoC(skill *db.Skill) bool {
-	return skill.Name == verifySkillName || skill.OutputKind == "minimize"
+	return skill.Name == verifySkillName || skill.OutputKind == "minimize" || skill.OutputKind == minimalReportKind
 }
 
 func (w *Worker) stageFindingPoC(workRoot string, scan *db.Scan, skill *db.Skill) error {

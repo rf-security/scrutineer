@@ -536,8 +536,8 @@ paths:
         Finding-scoped skills write with source=model_suggested; browser
         form edits use separate routes and write with source=analyst.
         suggested_fix and suggested_fix_commit are written by the host-side
-        patch applicability gate, and minimized_reproducer only by the minimize
-        skill's parser. Scan-token writes to any of these fields return 403.
+        patch applicability gate, and minimized_reproducer and minimal_report
+        only by the minimize and minimal-report skills' parsers. Scan-token writes to any of these fields return 403.
         Unknown field names are rejected.
       requestBody:
         required: true
@@ -2041,6 +2041,9 @@ components:
             mitigation:    { type: string, description: "Markdown body of operational mitigation guidance from the mitigate skill: workarounds, detection, optionally a semgrep rule (see mitigation_semgrep)." }
             mitigation_semgrep: { type: string, description: "Optional YAML semgrep rule from the mitigate skill. Empty when no rule was warranted." }
             minimized_reproducer: { type: string, description: "Smaller reproduction from the minimize skill, as Markdown with each file in a fence named `language filename=path`. Kept beside validation, which it never replaces. Empty until a minimize run confirms one." }
+            minimal_report: { type: string, description: "Maintainer-facing Markdown report from the minimal-report skill. Empty until a run produces one." }
+            minimal_report_commit: { type: string, description: "Commit the minimal report was written against." }
+            minimal_report_verification: { type: string, enum: ["", verified, poc_verified, untested, edited] }
             subsumed_by: { type: integer, format: int64, description: "Finding that currently subsumes this one, resolved from finding-dedup notes through later duplicate merges. Absent when none does." }
             verification:
               allOf:

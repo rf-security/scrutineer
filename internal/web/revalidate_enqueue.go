@@ -94,7 +94,8 @@ func (s *Server) hasOpenScan(scope string, args ...any) bool {
 }
 
 // autoChainVerifyAfterRevalidate is wired onto Worker.OnRevalidateVerdict.
-// Every true positive gets the static release-viability critic. The expensive
+// Every true positive gets the static release-viability critic and a minimal
+// report. The expensive
 // reproduction-running verify remains limited to High/Critical findings.
 // These chains are independent: an absent critic does not suppress verify.
 //
@@ -118,6 +119,7 @@ func (s *Server) autoChainVerifyAfterRevalidate(scan *db.Scan, f *db.Finding, ve
 	}
 	ctx := context.Background()
 	s.enqueueCriticForFinding(ctx, f, profile)
+	s.enqueueMinimalReportForFinding(ctx, f.ID, profile)
 	if db.SeverityAtLeast(severity, "High") {
 		s.enqueueVerifyForFinding(ctx, f, profile)
 	}

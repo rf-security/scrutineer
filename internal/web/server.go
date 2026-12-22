@@ -646,6 +646,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /findings/{id}/public-issue", s.findingPublicIssue)
 	mux.HandleFunc("POST /findings/{id}/mitigate", s.findingMitigate)
 	mux.HandleFunc("POST /findings/{id}/minimize", s.findingMinimize)
+	mux.HandleFunc("POST /findings/{id}/minimal-report", s.findingMinimalReportRun)
+	mux.HandleFunc("POST /findings/{id}/minimal-report/edit", s.findingMinimalReportSave)
+	mux.HandleFunc("GET /findings/{id}/minimal-report.md", s.findingMinimalReportMarkdown)
 	mux.HandleFunc("POST /findings/{id}/patch", s.findingPatchRun)
 	mux.HandleFunc("POST /findings/{id}/reattack", s.findingReattackRun)
 	mux.HandleFunc("POST /findings/{id}/exposure", s.findingExposureRun)
@@ -1760,6 +1763,9 @@ func (s *Server) findingStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid status", http.StatusUnprocessableEntity)
 		return
 	}
+	if status == db.FindingTriaged && f.Status != db.FindingTriaged {
+		s.enqueueMinimalReportForFinding(context.WithoutCancel(r.Context()), f.ID, "")
+	}
 	s.redirect(w, r, fmt.Sprintf("/findings/%d", f.ID))
 }
 
@@ -1818,6 +1824,9 @@ const reattackSkillName = "reattack"
 const mitigateSkillName = "mitigate"
 
 const minimizeSkillName = "minimize"
+
+// minimalReportSkillName writes the maintainer-facing report shown first on a finding.
+const minimalReportSkillName = "minimal-report"
 
 func (s *Server) findingVerify(w http.ResponseWriter, r *http.Request) {
 	if !parseVerificationFeedback(w, r) {
@@ -2254,6 +2263,7 @@ func (s *Server) findingShow(w http.ResponseWriter, r *http.Request) {
 		pageTitleKey:          f.Title + " · " + repo.Name,
 		"F":                   f,
 		"HasDisclosureDraft":  strings.TrimSpace(f.DisclosureDraft) != "",
+		"MinimalReport":       s.minimalReportState(f),
 		"Scan":                scan,
 		"Repo":                repo,
 		"Notes":               notes,

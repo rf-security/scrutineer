@@ -57,6 +57,7 @@ func TestUITriageQueuesMinimalReport(t *testing.T) {
 			defer done()
 			f := uiActSeed(t, s)
 			uiActSkill(t, s, minimalReportSkillName)
+			s.MinimalReportAuto = true
 			if w := triage(t, s, f.ID); w.Code != http.StatusOK {
 				t.Fatalf("status %d: %s", w.Code, w.Body)
 			}

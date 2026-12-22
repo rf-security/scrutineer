@@ -9,6 +9,7 @@ metadata:
   scrutineer.output_kind: minimal_report
   scrutineer.full_history: true
   scrutineer.max_turns: 120
+  scrutineer.model: mid
 ---
 
 # minimal-report

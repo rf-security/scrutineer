@@ -1,0 +1,331 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "minimal report",
+  "type": "object",
+  "required": [
+    "status",
+    "preflight",
+    "notes"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "not_reproduced",
+        "not_attempted"
+      ],
+      "description": "complete = the fields below describe the finding; not_reproduced = the PoC ran against ./src and did not trigger; not_attempted = the finding could not be loaded or analysed."
+    },
+    "preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "classification",
+        "justification"
+      ],
+      "properties": {
+        "classification": {
+          "type": "string",
+          "enum": [
+            "local-safe",
+            "external-reach"
+          ],
+          "description": "Classification of the reported PoC. An external-reach PoC must not be run."
+        },
+        "justification": {
+          "type": "string",
+          "description": "What in the PoC decided the classification.",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "title": {
+      "type": "string",
+      "description": "Bug class and component, at most 10 words.",
+      "maxLength": 160
+    },
+    "package": {
+      "type": "string",
+      "description": "Published package or product name.",
+      "maxLength": 200
+    },
+    "affected_versions": {
+      "type": "string",
+      "description": "Version range that was checked, or the commit when nothing was released.",
+      "maxLength": 200
+    },
+    "location": {
+      "type": "string",
+      "description": "path/file.ext:line relative to the repository root, numbered against ./src.",
+      "maxLength": 500
+    },
+    "public_id": {
+      "type": "string",
+      "description": "CVE, GHSA or upstream issue the maintainer can look up. Empty when there is none.",
+      "maxLength": 200
+    },
+    "description": {
+      "type": "string",
+      "description": "2-4 sentences: what is wrong, why, who controls the input, the effect.",
+      "maxLength": 2000
+    },
+    "poc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "language",
+        "code",
+        "result"
+      ],
+      "properties": {
+        "language": {
+          "type": "string",
+          "description": "Code block language, such as sh, python or rust.",
+          "maxLength": 40
+        },
+        "code": {
+          "type": "string",
+          "description": "The smallest self-contained reproducer.",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "setup": {
+          "type": "string",
+          "description": "One line of Markdown: commands that get, install or build what the PoC needs."
+        },
+        "run": {
+          "type": "string",
+          "description": "The bare command, without backticks. Empty when the code is itself the commands."
+        },
+        "result": {
+          "type": "string",
+          "description": "One line of Markdown: the observable outcome.",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      }
+    },
+    "patch": {
+      "type": "string",
+      "description": "Minimal unified diff from git diff against base_commit. Empty when no honest patch is possible."
+    },
+    "base_commit": {
+      "type": "string",
+      "description": "Full sha of ./src that the patch applies to."
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "poc",
+        "patch"
+      ],
+      "properties": {
+        "poc": {
+          "type": "string",
+          "enum": [
+            "reproduced",
+            "not_run"
+          ],
+          "description": "reproduced only when the reported commands were run and triggered the bug."
+        },
+        "patch": {
+          "type": "string",
+          "enum": [
+            "fixed",
+            "not_run"
+          ],
+          "description": "fixed only when the PoC and its variants were rerun on the patched tree and no longer trigger."
+        }
+      }
+    },
+    "corrections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "field",
+          "current",
+          "corrected",
+          "evidence"
+        ],
+        "properties": {
+          "field": {
+            "type": "string",
+            "description": "Finding field that is wrong.",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "current": {
+            "type": "string",
+            "description": "Value on the finding now."
+          },
+          "corrected": {
+            "type": "string",
+            "description": "Value the evidence supports.",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "evidence": {
+            "type": "string",
+            "description": "One sentence on what was checked.",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "string",
+      "description": "For the analyst: what was verified, authored or left out."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "complete"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "title",
+          "package",
+          "affected_versions",
+          "location",
+          "description",
+          "verification"
+        ],
+        "properties": {
+          "title": {
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "package": {
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "affected_versions": {
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "location": {
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "description": {
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "notes": {
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "preflight": {
+            "properties": {
+              "classification": {
+                "const": "external-reach"
+              }
+            },
+            "required": [
+              "classification"
+            ]
+          }
+        },
+        "required": [
+          "preflight"
+        ]
+      },
+      "then": {
+        "properties": {
+          "verification": {
+            "properties": {
+              "poc": {
+                "const": "not_run"
+              },
+              "patch": {
+                "const": "not_run"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "patch": {
+            "minLength": 1
+          }
+        },
+        "required": [
+          "patch"
+        ]
+      },
+      "then": {
+        "required": [
+          "base_commit"
+        ],
+        "properties": {
+          "base_commit": {
+            "pattern": "^[0-9a-f]{40,64}$"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "verification": {
+            "properties": {
+              "poc": {
+                "const": "reproduced"
+              }
+            },
+            "required": [
+              "poc"
+            ]
+          }
+        },
+        "required": [
+          "verification"
+        ]
+      },
+      "then": {
+        "required": [
+          "poc"
+        ]
+      },
+      "else": {
+        "properties": {
+          "verification": {
+            "properties": {
+              "patch": {
+                "const": "not_run"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -204,36 +204,47 @@ func (s *Server) writeUIScanStatus(w http.ResponseWriter, e Event, p uiEventPara
 	if !p.want(uiScanEvent) {
 		return
 	}
-	payload, disclosureFinding, ok := s.uiScanEventPayload(e.ScanID)
+	payload, written, ok := s.uiScanEventPayload(e.ScanID)
 	if !ok {
 		return
 	}
 	writeSSEJSON(w, uiScanEvent, payload)
-	if disclosureFinding != 0 && p.want(uiFindingEvent) && (p.sub.findingID == 0 || p.sub.findingID == disclosureFinding) {
+	if written.id != 0 && p.want(uiFindingEvent) && (p.sub.findingID == 0 || p.sub.findingID == written.id) {
 		writeSSEJSON(w, uiFindingEvent, map[string]any{
-			"id": disclosureFinding, repositoryIDKey: e.RepoID, uiEventChangeKey: uiChangeUpdated,
-			uiEventFieldsKey: []string{"disclosure_draft"},
+			"id": written.id, repositoryIDKey: e.RepoID, uiEventChangeKey: uiChangeUpdated,
+			uiEventFieldsKey: []string{written.field},
 		})
 	}
+}
+
+// uiWrittenFinding is the finding a terminal scan wrote prose to (id 0 when
+// none) and the field it wrote.
+type uiWrittenFinding struct {
+	id    uint
+	field string
 }
 
 // uiScanEventPayload is a fresh ScanRow plus the toast for a terminal scan.
 // The toast needs the report (disclosure drafts), so only terminal scans pay
 // for the full-row load the legacy stream always does.
-func (s *Server) uiScanEventPayload(scanID uint) (map[string]any, uint, bool) {
+func (s *Server) uiScanEventPayload(scanID uint) (map[string]any, uiWrittenFinding, bool) {
+	var written uiWrittenFinding
 	row, err := s.loadUIScanRow(scanID)
 	if err != nil {
-		return nil, 0, false
+		return nil, written, false
 	}
 	row[uiEventToastKey] = nil
-	var disclosureFinding uint
 	if status, _ := row[statusKey].(string); db.ScanStatus(status).Terminal() {
 		if st, ok := s.scanStatusData(scanID); ok && st.Toast != nil {
 			row[uiEventToastKey] = st.Toast
-			disclosureFinding = st.DisclosureFindingID
+			if st.DisclosureFindingID != 0 {
+				written = uiWrittenFinding{st.DisclosureFindingID, uiFieldDisclosureDraft}
+			} else if st.Scan.SkillName == minimalReportSkillName && st.Scan.FindingID != nil {
+				written = uiWrittenFinding{*st.Scan.FindingID, uiFieldMinimalReport}
+			}
 		}
 	}
-	return row, disclosureFinding, true
+	return row, written, true
 }
 
 // lastAssistantMessage is the chat-done payload's message, nil when none.

@@ -130,6 +130,7 @@ func (s *Server) uiFindingWorkflow(f db.Finding, scan db.Scan) map[string]any {
 	verify, verifyOK := s.openFindingSkillScan(f.ID, verifySkillName)
 	critic, criticOK := s.openFindingSkillScan(f.ID, criticSkillName)
 	disclose, discloseOK := s.openFindingSkillScan(f.ID, discloseSkillName)
+	minimal, minimalOK := s.openFindingSkillScan(f.ID, minimalReportSkillName)
 	var attemptID *uint
 	if attempt, err := db.LatestRemediationAttempt(s.DB, f.ID); err == nil && attempt != nil {
 		attemptID = &attempt.ID
@@ -165,6 +166,8 @@ func (s *Server) uiFindingWorkflow(f db.Finding, scan db.Scan) map[string]any {
 		"disclosure_blocked":   db.FindingDisclosureBlocked(f),
 		"vince":                map[string]any{"ready": vinceReady, "reason": vinceReason},
 		"akrites":              map[string]any{"enabled": s.Akrites.Enabled(), "has_submissions": akritesSubmissions > 0},
+
+		"minimal_report_in_flight": uiScanRef(minimal, minimalOK),
 	}
 }
 
@@ -203,7 +206,7 @@ func uiExportLink(path, filename string) map[string]string {
 func uiFindingExports(f db.Finding, repo db.Repository) map[string]any {
 	base := fmt.Sprintf("/findings/%d", f.ID)
 	day := todayStamp()
-	return map[string]any{
+	exports := map[string]any{
 		"report_md":       uiExportLink(base+"/report.md", findingReportFilename(&repo, &f)),
 		"disclosure_md":   uiExportLink(base+"/disclosure.md", findingDisclosureMarkdownFilename(&repo, &f)),
 		"disclosure_html": uiExportLink(base+"/disclosure.html", fmt.Sprintf("finding-%d-disclosure.html", f.ID)),
@@ -212,6 +215,10 @@ func uiFindingExports(f db.Finding, repo db.Repository) map[string]any {
 		"patch_diff":      uiExportLink(base+"/patch.diff", fmt.Sprintf("finding-%d.patch", f.ID)),
 		"bundle_tar_gz":   uiExportLink(base+"/bundle.tar.gz", fmt.Sprintf("scrutineer-finding-%d-disclosure-%s.tar.gz", f.ID, day)),
 	}
+	if f.MinimalReport != "" {
+		exports["minimal_report_md"] = uiExportLink(base+"/"+minimalReportFile, findingMinimalReportFilename(&repo, &f))
+	}
+	return exports
 }
 
 // uiCWEBrief is FindingRow.cwe_info (a CWEEntry: id, name, category), or
@@ -288,6 +295,11 @@ func (s *Server) uiFindingDetail(f db.Finding) map[string]any {
 	m["patch"] = s.uiPatchView(f.ID)
 	m["counts"] = s.uiFindingCounts(f)
 	m["exports"] = uiFindingExports(f, repo)
+	stale, err := db.MinimalReportStale(s.DB, f)
+	if err != nil {
+		s.Log.Warn("check minimal report age", "finding", f.ID, "err", err)
+	}
+	m["minimal_report_stale"] = stale
 	return m
 }
 

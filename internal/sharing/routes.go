@@ -87,6 +87,7 @@ var apiRoutes = []route{
 var downloadRoutes = []route{
 	{"GET /repositories/{id}/report.md", kindRepo},
 	{"GET /findings/{id}/report.md", kindFinding},
+	{"GET /findings/{id}/minimal-report.md", kindFinding},
 	{"GET /findings/{id}/csaf.json", kindFinding},
 	{"GET /findings/{id}/osv.json", kindFinding},
 	{"GET /findings/{id}/bundle.tar.gz", kindFinding},

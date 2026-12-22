@@ -67,6 +67,7 @@ const (
 var uiFindingListOmit = []string{
 	"snippet", "disclosure_draft", "mitigation", "mitigation_semgrep", "suggested_fix",
 	"boundary", "validation", "prior_art", "reach", "breaking_change_rationale", "exploited_in_wild_evidence",
+	uiFieldMinimalReport,
 }
 
 // uiFindingListParams are the parsed, validated filters of GET /ui/findings.

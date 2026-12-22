@@ -39,6 +39,7 @@ const (
 	uiFieldCVSSv4Vector    = "cvss_v4_vector"
 	uiFieldExploited       = "exploited_in_wild"
 	uiFieldExploitedEvid   = "exploited_in_wild_evidence"
+	uiFieldMinimalReport   = "minimal_report"
 
 	uiEventNotes          = "notes"
 	uiEventCommunications = "communications"
@@ -76,6 +77,7 @@ var uiFindingFieldGetters = map[string]func(*db.Finding) string{
 	"assignee":             func(f *db.Finding) string { return f.Assignee },
 	uiFieldExploited:       func(f *db.Finding) string { return f.ExploitedInWild },
 	uiFieldExploitedEvid:   func(f *db.Finding) string { return f.ExploitedInWildEvidence },
+	uiFieldMinimalReport:   func(f *db.Finding) string { return f.MinimalReport },
 }
 
 // ---------------------------------------------------------------- body decoding
@@ -145,7 +147,7 @@ func normalizeUIFindingFields(in map[string]string) (map[string]string, error) {
 			continue
 		}
 		v := strings.TrimSpace(raw)
-		if field == uiFieldDisclosureDraft {
+		if field == uiFieldDisclosureDraft || field == uiFieldMinimalReport {
 			v = strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n"))
 		}
 		if msg := uiFindingFieldInvalid(field, v); msg != "" {
@@ -301,6 +303,9 @@ func uiWrittenFieldValues(f db.Finding, requested map[string]string) map[string]
 	}
 	if _, ok := requested[uiFieldCVSSv4Vector]; ok {
 		out["cvss_v4_score"] = f.CVSSv4Score
+	}
+	if _, ok := requested[uiFieldMinimalReport]; ok {
+		out["minimal_report_verification"] = f.MinimalReportVerification
 	}
 	return out
 }

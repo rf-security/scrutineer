@@ -2961,7 +2961,7 @@ paths:
       operationId: runUIFindingAction
       tags:
       - ui-finding-actions
-      description: '**Enqueues model work.** 202 {scan_id}. verify, critic, disclose, reattack and revalidate are deduplicated:
+      description: '**Enqueues model work.** 202 {scan_id}. verify, critic, disclose, reattack, revalidate and minimal-report are deduplicated:
         an open scan of the same skill (and remediation attempt) answers 409 in_flight {scan_id}. 412 when the skill
         is not installed, the finding is NON_VIABLE (disclose, public-issue) or reattack has no gated patch / base
         commit; 409 federation_claimed {contacts} when a peer holds the finding for an outreach skill; 409 conflict
@@ -2984,6 +2984,7 @@ paths:
           - reattack
           - mitigate
           - revalidate
+          - minimal-report
         required: true
       requestBody:
         required: true
@@ -8862,6 +8863,7 @@ components:
       - critic_in_flight
       - disclose_in_flight
       - reattack_in_flight
+      - minimal_report_in_flight
       - has_dependents
       - has_disclosure_draft
       - disclosure_blocked
@@ -8884,6 +8886,11 @@ components:
           - 'null'
           format: int64
         reattack_in_flight:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        minimal_report_in_flight:
           type:
           - integer
           - 'null'
@@ -8948,6 +8955,7 @@ components:
         - suggested_fix_commit
         - breaking_change
         - breaking_change_rationale
+        - minimal_report_stale
         properties:
           fingerprint:
             type: string
@@ -9007,6 +9015,28 @@ components:
           minimized_reproducer:
             type: string
             description: The minimize skill's confirmed smaller reproduction, kept beside validation.
+          minimal_report:
+            type: string
+            description: Maintainer-facing Markdown report from the minimal-report skill; empty until a run produces one.
+          minimal_report_commit:
+            type: string
+            description: Commit the minimal report was written against.
+          minimal_report_verification:
+            type: string
+            enum:
+            - ''
+            - verified
+            - poc_verified
+            - untested
+            - edited
+            description: What the skill ran for the report; edited once an analyst changes the text.
+          minimal_report_at:
+            type: string
+            format: date-time
+          minimal_report_stale:
+            type: boolean
+            description: A field the report restates (location, affected, CVE/GHSA id, suggested fix, reproducer) changed after
+              the report was written.
           prior_art:
             type: string
           reach:
@@ -9127,6 +9157,8 @@ components:
             type: object
             properties:
               report_md:
+                $ref: '#/components/schemas/ExportLink'
+              minimal_report_md:
                 $ref: '#/components/schemas/ExportLink'
               disclosure_md:
                 $ref: '#/components/schemas/ExportLink'
